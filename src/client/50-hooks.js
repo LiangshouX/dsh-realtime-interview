@@ -18,33 +18,104 @@
       const [error, setError] = useState(undefined)
       const loaderRef = useRef(loader)
       loaderRef.current = loader
+      const revisionOfRef = useRef(revisionOf)
+      revisionOfRef.current = revisionOf
       const revisionRef = useRef(undefined)
+      const errorRef = useRef(undefined)
+      const generationRef = useRef(0)
+      const inFlightRef = useRef(undefined)
+      const queuedRef = useRef(undefined)
 
-      const refresh = useCallback(async () => {
-        try {
-          const value = await loaderRef.current()
-          if (typeof revisionOf === 'function') {
-            const next = revisionOf(value)
-            const previous = revisionRef.current
-            revisionRef.current = next
-            if (next !== undefined && previous !== undefined && next === previous) return
+      const run = useCallback(async (isManual = true) => {
+        const generation = generationRef.current
+        if (inFlightRef.current !== undefined && inFlightRef.current.generation === generation) {
+          // 轮询定时器遇到在途请求直接单飞跳过；手动 refresh 仅排一次尾随刷新，防并发堆叠。
+          if (!isManual) return inFlightRef.current.promise
+          if (queuedRef.current === undefined) {
+            let resolveQueued
+            const promise = new Promise(resolve => { resolveQueued = resolve })
+            queuedRef.current = { promise, resolve: resolveQueued }
           }
-          setData(value)
-          setError(undefined)
-        } catch (failure) {
-          setError(failure instanceof Error ? failure.message : String(failure))
+          return queuedRef.current.promise
         }
+        const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+        const promise = (async () => {
+          try {
+            const value = await loaderRef.current(controller?.signal)
+            if (generation !== generationRef.current || controller?.signal?.aborted) return
+            const revFn = revisionOfRef.current
+            if (typeof revFn === 'function') {
+              const next = revFn(value)
+              const previous = revisionRef.current
+              revisionRef.current = next
+              if (next !== undefined && previous !== undefined && next === previous) {
+                if (errorRef.current !== undefined) {
+                  errorRef.current = undefined
+                  setError(undefined)
+                }
+                return
+              }
+            }
+            setData(value)
+            if (errorRef.current !== undefined) {
+              errorRef.current = undefined
+              setError(undefined)
+            }
+          } catch (failure) {
+            if (generation !== generationRef.current || controller?.signal?.aborted) return
+            if (failure?.name === 'AbortError') return
+            const message = failure instanceof Error ? failure.message : String(failure)
+            errorRef.current = message
+            setError(message)
+          } finally {
+            if (inFlightRef.current?.promise === promise) {
+              inFlightRef.current = undefined
+            }
+            if (generation === generationRef.current && queuedRef.current !== undefined) {
+              const queued = queuedRef.current
+              queuedRef.current = undefined
+              void run(false).finally(() => queued.resolve())
+            }
+          }
+        })()
+        inFlightRef.current = { generation, controller, promise }
+        return promise
       }, deps ?? [])
 
+      const refresh = useCallback(() => run(true), [run])
+
       useEffect(() => {
-        void refresh()
-      }, [refresh])
+        // 切换依赖（如 sessionId）时立刻递增请求代数、重置 revisionRef 并中止在途旧会话请求。
+        generationRef.current += 1
+        revisionRef.current = undefined
+        if (queuedRef.current !== undefined) {
+          queuedRef.current.resolve()
+          queuedRef.current = undefined
+        }
+        if (inFlightRef.current !== undefined) {
+          try { inFlightRef.current.controller?.abort() } catch { /* 已中止 */ }
+          inFlightRef.current = undefined
+        }
+        void run(false)
+        return () => {
+          generationRef.current += 1
+          revisionRef.current = undefined
+          if (queuedRef.current !== undefined) {
+            queuedRef.current.resolve()
+            queuedRef.current = undefined
+          }
+          if (inFlightRef.current !== undefined) {
+            try { inFlightRef.current.controller?.abort() } catch { /* 已中止 */ }
+            inFlightRef.current = undefined
+          }
+        }
+      }, [run])
 
       useEffect(() => {
         if (intervalMs === null || intervalMs === undefined) return undefined
-        const timer = setInterval(() => { void refresh() }, intervalMs)
+        const timer = setInterval(() => { void run(false) }, intervalMs)
         return () => clearInterval(timer)
-      }, [refresh, intervalMs])
+      }, [run, intervalMs])
 
       return { data, error, refresh }
     }
@@ -210,21 +281,18 @@
       const [stream, setStream] = useState(undefined)
       const [error, setError] = useState(undefined)
       const [permission, setPermission] = useState({ camera: 'unknown', microphone: 'unknown' })
-      const [level, setLevel] = useState(0)
       const [busy, setBusy] = useState(false)
       const audioRef = useRef(undefined)
-      const rafRef = useRef(0)
+      const levelRef = useRef(0)
       const streamRef = useRef(undefined)
       const watchersRef = useRef([])
+      const watchEpochRef = useRef(0)
+      const mountedRef = useRef(true)
       /**
        * **正在进行的申请。**
        *
-       * 同一时刻只允许一条申请链在跑：权限放行触发的自动重连会调 `start()`，
-       * 而它常常和用户那一下点击的 `start()` 重叠。两条链各自
-       * `getUserMedia` 一次，就会拿到两条流——只有最后一条被留住，
-       * 另一条成了没人管的孤儿，摄像头指示灯就一直亮着。
-       *
-       * 让后来的那一次**复用**正在跑的那一条，两条链就合并成一条。
+       * 同一时刻只允许一条申请链在跑，并发调用复用同一个 Promise，
+       * 只申请一次、只留下一条流。
        */
       const pendingRef = useRef(undefined)
 
@@ -249,6 +317,41 @@
         mediaRegistry.streams.clear()
       }, [])
 
+      /** 关闭并释放硬件 AudioContext，防止暂停/继续循环泄漏音频上下文。 */
+      const closeAudioMeter = useCallback(() => {
+        levelRef.current = 0
+        const audio = audioRef.current
+        audioRef.current = undefined
+        if (audio !== undefined) {
+          try { audio.source?.disconnect() } catch { /* 已断开 */ }
+          try { audio.context.close().catch(() => {}) } catch { /* 已关闭 */ }
+        }
+      }, [])
+
+      /**
+       * 非响应式输入电平（0..1），恒定函数引用。
+       *
+       * 由叶子电平表组件在自己的 rAF 中直接读取并更新子 DOM，
+       * 严禁在每帧调用 setState 引发 LiveView 全树 60fps 重渲染。
+       */
+      const readLevel = useCallback(() => {
+        const entry = audioRef.current
+        if (entry === undefined) {
+          levelRef.current = 0
+          return 0
+        }
+        const { analyser, data } = entry
+        analyser.getByteTimeDomainData(data)
+        let peak = 0
+        for (let index = 0; index < data.length; index += 1) {
+          const value = Math.abs(data[index] - 128) / 128
+          if (value > peak) peak = value
+        }
+        const next = Math.min(1, peak * 1.8)
+        levelRef.current = next
+        return next
+      }, [])
+
       /** Read the current permission state for camera and microphone. */
       const probe = useCallback(async () => {
         if (typeof navigator === 'undefined' || navigator.permissions === undefined) return
@@ -262,51 +365,63 @@
         }
         const camera = await read('camera')
         const microphone = await read('microphone')
-        setPermission(previous => {
-          if (previous.camera === camera && previous.microphone === microphone) return previous
-          return { camera, microphone }
-        })
+        if (mountedRef.current) {
+          setPermission(previous => {
+            if (previous.camera === camera && previous.microphone === microphone) return previous
+            return { camera, microphone }
+          })
+        }
         return { camera, microphone }
       }, [])
 
-      /** Watch for permission changes so we can reconnect on our own. */
+      /**
+       * 监听权限状态变化以同步 UI 提示。
+       *
+       * 注意：异步 `permissions.query` 返回前可能已卸载或重入，必须核对代数与挂载态；
+       * 且绝不在 `status.state === 'granted'` 时无视会话状态自动强开摄像头/麦克风。
+       */
       const watch = useCallback(() => {
         if (typeof navigator === 'undefined' || navigator.permissions === undefined) return
-        // 先拆掉上一轮的监听，否则每次重试都会多挂一个 onchange。
+        const epoch = ++watchEpochRef.current
         for (const dispose of watchersRef.current) dispose()
         watchersRef.current = []
         const disposers = []
+        watchersRef.current = disposers
         for (const name of ['camera', 'microphone']) {
           try {
             navigator.permissions.query({ name }).then(status => {
-              status.onchange = () => {
-                setPermission(previous => ({ ...previous, [name]: status.state }))
-                // 用户在系统设置里放行了 → 自动重连，别让他再点一次。
-                if (status.state === 'granted') { void startRef.current?.() }
+              if (!mountedRef.current || epoch !== watchEpochRef.current) return
+              const onChange = () => {
+                if (!mountedRef.current || epoch !== watchEpochRef.current) return
+                setPermission(previous => (
+                  previous[name] === status.state ? previous : { ...previous, [name]: status.state }
+                ))
               }
-              disposers.push(() => { status.onchange = null })
+              if (typeof status.addEventListener === 'function') {
+                status.addEventListener('change', onChange)
+                disposers.push(() => {
+                  try { status.removeEventListener('change', onChange) } catch { /* ignore */ }
+                })
+              } else {
+                status.onchange = onChange
+                disposers.push(() => { status.onchange = null })
+              }
             }).catch(() => {})
           } catch {
             // 这个浏览器不认识这个权限名。
           }
         }
-        watchersRef.current = disposers
       }, [])
 
       /**
-       * 关掉摄像头与麦克风。
-       *
-       * **关的是登记过的每一条流**，不只是当前挂在 `streamRef` 上的那一条：
-       * 申请过程中可能拿到过好几条（权限放行触发的自动重连会多拿一条），
-       * 只关最后一条，漏掉的那几条会一直占着设备——指示灯不灭就是这么来的。
+       * 关掉摄像头与麦克风，并关闭用于测电平的 AudioContext。
        */
       const stop = useCallback(() => {
-        cancelFrame(rafRef.current)
+        closeAudioMeter()
         releaseOwned()
         streamRef.current = undefined
-        setStream(undefined)
-        setLevel(0)
-      }, [releaseOwned])
+        if (mountedRef.current) setStream(undefined)
+      }, [closeAudioMeter, releaseOwned])
 
       /**
        * 申请一块媒体。
@@ -509,61 +624,47 @@
             setError(undefined)
           }
 
-          // 音量条：示波器式的输入电平。
-          try {
-            const AudioCtx = window.AudioContext ?? window.webkitAudioContext
-            if (AudioCtx !== undefined) {
-              const context = new AudioCtx()
-              const source = context.createMediaStreamSource(media)
-              const analyser = context.createAnalyser()
-              analyser.fftSize = 512
-              source.connect(analyser)
-              const data = new Uint8Array(analyser.frequencyBinCount)
-              audioRef.current = { context, analyser, data }
-              const tick = () => {
-                analyser.getByteTimeDomainData(data)
-                let peak = 0
-                for (let index = 0; index < data.length; index += 1) {
-                  const value = Math.abs(data[index] - 128) / 128
-                  if (value > peak) peak = value
-                }
-                setLevel(Math.min(1, peak * 1.8))
-                rafRef.current = requestFrame(tick)
+          // 音量通道：只建分析器节点供 readLevel() 按需采样，不在 hook 内跑 setState 的 rAF 循环。
+          closeAudioMeter()
+          if (media.getAudioTracks().length > 0) {
+            try {
+              const AudioCtx = window.AudioContext ?? window.webkitAudioContext
+              if (AudioCtx !== undefined) {
+                const context = new AudioCtx()
+                context.resume?.().catch?.(() => {})
+                const source = context.createMediaStreamSource(media)
+                const analyser = context.createAnalyser()
+                analyser.fftSize = 512
+                source.connect(analyser)
+                const data = new Uint8Array(analyser.frequencyBinCount)
+                audioRef.current = { context, source, analyser, data }
               }
-              rafRef.current = requestFrame(tick)
+            } catch {
+              // 音量分析器失败不影响录音与识别。
             }
-          } catch {
-            // 音量条失败不影响录音与识别。
           }
           return media
         } catch (failure) {
           // 申请本身的失败已经被 `request()` 分类过了；能落到这里的，
           // 是拼流之类的意外（比如环境里没有 MediaStream 构造器）。
-          setError({
-            kind: 'other',
-            text: `打不开摄像头/麦克风：${failure instanceof Error ? failure.message : String(failure)}`,
-            action: '可以先用键盘继续面试。',
-          })
+          if (mountedRef.current) {
+            setError({
+              kind: 'other',
+              text: `打不开摄像头/麦克风：${failure instanceof Error ? failure.message : String(failure)}`,
+              action: '可以先用键盘继续面试。',
+            })
+          }
           return undefined
         } finally {
-          setBusy(false)
-          watch()
+          if (mountedRef.current) {
+            setBusy(false)
+            watch()
+          }
         }
-      }, [cameraBlockedError, own, probe, request, watch])
+      }, [cameraBlockedError, closeAudioMeter, own, probe, request, watch])
 
       /**
        * 申请摄像头与麦克风（对外唯一入口）。
-       *
-       * **同一时刻只跑一条申请链。**
-       *
-       * 权限从「未决」变成「已放行」时，`navigator.permissions` 会推一个事件，
-       * 插件据此自动重连（`watch()` 里那一句 `startRef.current?.()`）。
-       * 那次重连常常和用户那一下点击撞在一起——两条链各自 `getUserMedia`
-       * 一次，于是拿到两条流；最后只有一条被留住，另一条成了没人管的孤儿：
-       * **画面早就关了，摄像头的指示灯却一直亮着。**
-       *
-       * 让后来的那一次**复用**正在跑的那一条，两条链就合并成一条，
-       * 只申请一次、只留下一条流。
        */
       const start = useCallback(async () => {
         if (pendingRef.current !== undefined) return pendingRef.current
@@ -576,25 +677,21 @@
         }
       }, [acquire])
 
-      const startRef = useRef(undefined)
-      startRef.current = start
-
       useEffect(() => {
+        mountedRef.current = true
         void probe()
         watch()
         return () => {
-          cancelFrame(rafRef.current)
-          // **卸载要把登记过的每一条流都放掉**，不只是当前那一条：
-          // 申请过程中漏下的那几条会一直占着设备，指示灯不灭就是这么来的。
-          releaseOwned()
-          streamRef.current = undefined
-          const audio = audioRef.current
-          if (audio !== undefined) audio.context.close().catch(() => {})
+          // 卸载时仅拆掉权限监听与标记卸载；媒体流与 AudioContext 的停止顺序
+          // 统一由 LiveView.leaveRuntime 按「先停 MediaRecorder 等尾块上传 → 再停流」收尾。
+          mountedRef.current = false
+          watchEpochRef.current += 1
           for (const dispose of watchersRef.current) dispose()
+          watchersRef.current = []
         }
-      }, [probe, releaseOwned, watch])
+      }, [probe, watch])
 
-      return { stream, error, level, busy, permission, start, stop, probe }
+      return { stream, error, level: 0, readLevel, busy, permission, start, stop, probe }
     }
 
     /**
@@ -617,6 +714,7 @@
      */
     function useHostCamera() {
       const [state, setState] = useState({ active: false, busy: false, error: undefined, recording: false, epoch: 0 })
+      const mountedRef = useRef(true)
 
       /**
        * Ask the Host to open the camera.
@@ -627,38 +725,40 @@
         setState(previous => ({ ...previous, busy: true, error: undefined }))
         try {
           await apiPost('camera/start', {})
-          setState(previous => ({
-            ...previous,
-            active: true,
-            busy: false,
-            error: undefined,
-            recording: false,
-            // **每开一次就换一个号。**
-            // 预览那张 `<img>` 的地址是不变的（同一个路由），浏览器可能
-            // 沿用上一次的连接——那条连接早就断了，画面就停在退出前那一帧。
-            // 换个查询串 = 强制重新请求。
-            epoch: previous.epoch + 1,
-          }))
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              active: true,
+              busy: false,
+              error: undefined,
+              recording: false,
+              // **每开一次就换一个号。**
+              // 预览那张 `<img>` 的地址是不变的（同一个路由），浏览器可能
+              // 沿用上一次的连接——那条连接早就断了，画面就停在退出前那一帧。
+              // 换个查询串 = 强制重新请求。
+              epoch: (previous.epoch ?? 0) + 1,
+            }))
+          }
           return true
         } catch (error) {
           const text = error instanceof Error ? error.message : String(error)
-          // Host 已经把「为什么打不开」和「下一步怎么办」写在 message 里了。
-          // 这里只补一句不影响面试的兜底，**不要**再猜一个原因——上一版
-          // 无论什么错都提示「装一个 ffmpeg」，而 ffmpeg 明明已经找到了，
-          // 那种自相矛盾的提示比不给提示更糟。
           const needsFfmpeg = /ffmpeg|采集程序/i.test(text)
-          setState({
-            active: false,
-            busy: false,
-            error: {
-              kind: 'host-camera',
-              text,
-              action: needsFfmpeg
-                ? '宿主侧没有找到 ffmpeg：在「设置」里填它的路径，或让插件帮你装一个。'
-                  + '面试照常进行，语音提问、文字回答、录音都不受影响。'
-                : '原因与下一步见上一条。面试照常进行，语音提问、文字回答、录音都不受影响。',
-            },
-          })
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              active: false,
+              busy: false,
+              recording: false,
+              error: {
+                kind: 'host-camera',
+                text,
+                action: needsFfmpeg
+                  ? '宿主侧没有找到 ffmpeg：在「设置」里填它的路径，或让插件帮你装一个。'
+                    + '面试照常进行，语音提问、文字回答、录音都不受影响。'
+                  : '原因与下一步见上一条。面试照常进行，语音提问、文字回答、录音都不受影响。',
+              },
+            }))
+          }
           return false
         }
       }, [])
@@ -669,12 +769,22 @@
        * @returns {Promise<void>}
        */
       const stop = useCallback(async () => {
+        mediaRegistry.hostActive = false
+        mediaRegistry.hostStop = undefined
         try {
           await apiPost('camera/stop', {})
         } catch {
           // 停不掉也不要紧——宿主重启时会释放摄像头。
         }
-        setState({ active: false, busy: false, error: undefined, recording: false })
+        if (mountedRef.current) {
+          setState(previous => ({
+            ...previous,
+            active: false,
+            busy: false,
+            error: undefined,
+            recording: false,
+          }))
+        }
       }, [])
 
       // Host 摄像头也登记到 registry：离开面试间时要能关掉它（设备是独占的）。
@@ -693,17 +803,19 @@
         if (sessionId === '') return false
         try {
           await apiPost('camera/record/start', { sessionId })
-          setState(previous => ({ ...previous, recording: true }))
+          if (mountedRef.current) setState(previous => ({ ...previous, recording: true }))
           return true
         } catch (error) {
-          setState(previous => ({
-            ...previous,
-            error: {
-              kind: 'host-camera',
-              text: error instanceof Error ? error.message : String(error),
-              action: '录像开不了。画面本身不受影响，面试可以继续。',
-            },
-          }))
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              error: {
+                kind: 'host-camera',
+                text: error instanceof Error ? error.message : String(error),
+                action: '录像开不了。画面本身不受影响，面试可以继续。',
+              },
+            }))
+          }
           return false
         }
       }, [])
@@ -717,28 +829,31 @@
       const stopRecording = useCallback(async sessionId => {
         try {
           const result = await apiPost('camera/record/stop', { sessionId })
-          setState(previous => ({ ...previous, recording: false }))
+          if (mountedRef.current) setState(previous => ({ ...previous, recording: false }))
           return result
         } catch (error) {
-          setState(previous => ({
-            ...previous,
-            recording: false,
-            error: {
-              kind: 'host-camera',
-              text: error instanceof Error ? error.message : String(error),
-              action: '录像收尾没成功。面试可以继续。',
-            },
-          }))
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              recording: false,
+              error: {
+                kind: 'host-camera',
+                text: error instanceof Error ? error.message : String(error),
+                action: '录像收尾没成功。面试可以继续。',
+              },
+            }))
+          }
           return undefined
         }
       }, [])
 
-      useEffect(() => () => {
-        // 组件卸载时把摄像头还回去——不然它会一直被独占着。
-        // **登记也要清掉**：不然「离开面试间」的确认弹窗会一直以为设备还开着。
-        mediaRegistry.hostActive = false
-        mediaRegistry.hostStop = undefined
-        apiPost('camera/stop', {}).catch(() => {})
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          // 卸载时不抢跑 camera/stop（避免赶在 stopRecording 前杀掉录制进程），
+          // 统一由 LiveView.leaveRuntime 先 stopRecording 再 await hostCamera.stop()。
+          mountedRef.current = false
+        }
       }, [])
 
       return { ...state, start, stop, startRecording, stopRecording }
@@ -814,14 +929,14 @@
       const [state, setState] = useState({ recording: false, busy: false, error: undefined, bytes: 0 })
       const recorderRef = useRef(undefined)
       const nameRef = useRef('')
+      const activeSessionIdRef = useRef('')
       const queueRef = useRef(Promise.resolve())
       const bytesRef = useRef(0)
       const sessionRef = useRef(options.sessionId)
       sessionRef.current = options.sessionId
       const streamRef = useRef(options.stream)
       streamRef.current = options.stream
-      // 卸载时用：异步收尾不能依赖 props 的最新值。
-      const stoppedRef = useRef(true)
+      const mountedRef = useRef(true)
 
       /**
        * @param {MediaStream} [streamOverride] 刚申请到的流（`media.stream` 这一帧
@@ -831,97 +946,121 @@
       const start = useCallback(async streamOverride => {
         if (recorderRef.current !== undefined) return true
         const stream = streamOverride ?? streamRef.current
-        const sessionId = sessionRef.current
+        const lockedSessionId = sessionRef.current
         if (stream === undefined || typeof MediaRecorder === 'undefined') {
           const reason = '这个环境不支持录制（没有 MediaRecorder）。'
-          setState({ recording: false, busy: false, error: reason, bytes: 0 })
+          if (mountedRef.current) setState({ recording: false, busy: false, error: reason, bytes: 0 })
           return reason
         }
-        if (typeof sessionId !== 'string' || sessionId === '') return '还没有选中的面试场次。'
-        setState(previous => ({ ...previous, busy: true, error: undefined }))
+        if (typeof lockedSessionId !== 'string' || lockedSessionId === '') return '还没有选中的面试场次。'
+        if (mountedRef.current) setState(previous => ({ ...previous, busy: true, error: undefined }))
         try {
           const hasVideo = typeof stream.getVideoTracks === 'function' && stream.getVideoTracks().length > 0
-          const begun = await apiPost(`sessions/${sessionId}/recording/start`, {
+          const begun = await apiPost(`sessions/${lockedSessionId}/recording/start`, {
             kind: hasVideo ? 'video' : 'audio',
             tag: 'interview',
           })
-          const name = String(begun?.name ?? '')
-          if (name === '') throw new Error('宿主没有返回录像文件名')
+          const lockedName = String(begun?.name ?? '')
+          if (lockedName === '') throw new Error('宿主没有返回录像文件名')
           const mimeType = pickMimeType(stream)
           const recorder = mimeType === undefined ? new MediaRecorder(stream) : new MediaRecorder(stream, { mimeType })
-          nameRef.current = name
+          nameRef.current = lockedName
+          activeSessionIdRef.current = lockedSessionId
           bytesRef.current = 0
           queueRef.current = Promise.resolve()
+          let chunkIndex = 0
+          let consecutiveFailures = 0
+          let headerLost = false
           recorder.ondataavailable = event => {
             if (event.data === undefined || event.data.size === 0) return
             const blob = event.data
+            const currentIndex = chunkIndex
+            chunkIndex += 1
             // **串行上传**：并行 append 会让块顺序错乱，WebM 直接播不出来。
             queueRef.current = queueRef.current
               .then(async () => {
                 const dataBase64 = await blobToBase64(blob)
-                const result = await apiPost(`sessions/${sessionId}/recording/chunk`, {
-                  name: nameRef.current,
+                const result = await apiPost(`sessions/${lockedSessionId}/recording/chunk`, {
+                  name: lockedName,
                   dataBase64,
                 })
                 bytesRef.current += Number(result?.bytes ?? 0)
+                consecutiveFailures = 0
+                if (!headerLost && mountedRef.current) {
+                  setState(previous => (previous.error === undefined ? previous : { ...previous, error: undefined }))
+                }
               })
-              .catch(() => { /* 丢一块不致命：后面继续传，文件仍可播 */ })
+              .catch(chunkError => {
+                consecutiveFailures += 1
+                if (currentIndex === 0) headerLost = true
+                // 第 0 块携带 WebM EBML 容器头（丢了整份录像不可解码）；连续失败同样必须立即告知用户。
+                if ((currentIndex === 0 || consecutiveFailures >= 2) && mountedRef.current) {
+                  const detail = chunkError instanceof Error ? chunkError.message : String(chunkError)
+                  const reason = currentIndex === 0
+                    ? `首块写入失败（录像头丢失）：${detail}`
+                    : `连续 ${consecutiveFailures} 块上传失败：${detail}`
+                  setState(previous => ({ ...previous, error: reason }))
+                }
+              })
           }
           recorder.start(5000)
           recorderRef.current = recorder
-          stoppedRef.current = false
-          setState({ recording: true, busy: false, error: undefined, bytes: 0 })
+          if (mountedRef.current) setState({ recording: true, busy: false, error: undefined, bytes: 0 })
           return true
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
-          setState({ recording: false, busy: false, error: reason, bytes: 0 })
+          if (mountedRef.current) setState({ recording: false, busy: false, error: reason, bytes: 0 })
           return reason
         }
       }, [])
 
       /**
-       * 收尾：等最后一块落盘，回 `{ name, bytes }`。
-       * @returns {Promise<{name: string, bytes: number}|undefined>}
+       * 收尾：使用 start() 锁定的 sessionId 与文件名，等最后一块落盘后回 `{ name, bytes }`。
+       * @returns {Promise<{name: string, bytes: number, empty?: boolean}|undefined>}
        */
       const stop = useCallback(async () => {
         const recorder = recorderRef.current
         if (recorder === undefined) return undefined
-        stoppedRef.current = true
-        // 先让 MediaRecorder 吐出最后一块（在 Promise 执行器里同步调用 stop）。
-        await new Promise(resolve => {
-          recorder.onstop = () => resolve(undefined)
-          try { recorder.stop() } catch { resolve(undefined) }
-        })
         recorderRef.current = undefined
-        await queueRef.current
-        const name = nameRef.current
-        const sessionId = sessionRef.current
+        const lockedName = nameRef.current
+        const lockedSessionId = activeSessionIdRef.current
         nameRef.current = ''
-        if (typeof sessionId !== 'string' || sessionId === '' || name === '') {
-          setState({ recording: false, busy: false, error: undefined, bytes: bytesRef.current })
+        activeSessionIdRef.current = ''
+        // 先让 MediaRecorder 在流仍存活时吐出最后一块（在 Promise 执行器里同步调用 stop）。
+        if (recorder.state !== 'inactive') {
+          await new Promise(resolve => {
+            recorder.onstop = () => resolve(undefined)
+            try { recorder.stop() } catch { resolve(undefined) }
+          })
+        }
+        await queueRef.current
+        if (typeof lockedSessionId !== 'string' || lockedSessionId === '' || lockedName === '') {
+          if (mountedRef.current) setState({ recording: false, busy: false, error: undefined, bytes: bytesRef.current })
           return undefined
         }
         try {
-          const result = await apiPost(`sessions/${sessionId}/recording/finish`, { name })
+          const result = await apiPost(`sessions/${lockedSessionId}/recording/finish`, { name: lockedName })
           const bytes = Number(result?.bytes ?? bytesRef.current)
-          setState({ recording: false, busy: false, error: undefined, bytes })
-          return { name, bytes, empty: bytes === 0 }
+          if (mountedRef.current) setState({ recording: false, busy: false, error: undefined, bytes })
+          return { name: lockedName, bytes, empty: bytes === 0 }
         } catch (error) {
-          setState(previous => ({
-            ...previous,
-            recording: false,
-            busy: false,
-            error: error instanceof Error ? error.message : String(error),
-          }))
-          return { name, bytes: bytesRef.current }
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              recording: false,
+              busy: false,
+              error: error instanceof Error ? error.message : String(error),
+            }))
+          }
+          return { name: lockedName, bytes: bytesRef.current }
         }
       }, [])
 
-      useEffect(() => () => {
-        // 卸载：能停就停（上传的块已经落盘，收尾请求来不及也没关系）。
-        const recorder = recorderRef.current
-        if (recorder !== undefined && !stoppedRef.current) {
-          try { recorder.stop() } catch { /* 已停 */ }
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          // 移除无序卸载抢停，统一由 LiveView.leaveRuntime 按顺序等待尾块上传并调 finish。
+          mountedRef.current = false
         }
       }, [])
 
