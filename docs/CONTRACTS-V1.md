@@ -148,3 +148,15 @@
 | `60-voice.js`（WP-37） | `useSpeech(status, config)` | 签名不变；**读取 `config.sessionId`** 并随 `tts/speak`、`tts/stream` 请求体发送（单场音色覆盖生效）；浏览器音色朗读时 `readLevel()` 返回合成口型包络 | `83-live.js` 传 `{ ...config, sessionId }` |
 | `60-voice.js`（WP-37） | `useSegmentAsr(onText, options)` | 签名与返回字段不变；可新增 `realtime: { active, provider }`；`interim` 在准实时模式下返回当前部分识别文本 | `83-live.js` 可选读取 `segmentAsr.realtime?.active` |
 | `83-live.js`（WP-31） | `LiveView` props | 新增可选回调 `props.onRealtime?.(connected: boolean)`：SSE 连上/断开时通知面板，Gate 3 在 `90-panel.js` 据此放慢轮询 | `90-panel.js`（Gate 3） |
+
+---
+
+## 6. Wave 4 & Gate 5 跨文件契约（纵向对比、脱敏导出与双语收口）
+
+| 提供方 | 符号 | 签名 / 语义 | 消费方 |
+|---|---|---|---|
+| `src/host/exporter.js`（WP-41） | `compareProfileSessions(profile, sessionsData)` | 纯函数汇总同一岗位档案下多场面试的轮次进展、考点覆盖率、长停顿/语速趋势与未覆盖/薄弱考点清单 | `service.js` → `GET /interviewer/api/profiles/<id>/compare`（Gate 5） |
+| `src/host/exporter.js`（WP-41） | `exportSessionDossier(sessionBundle, options)` | `options: { format: 'html' \| 'md', redact?: boolean }` → `{ filename, mimeType, content, redactedCount }`；单文件离线可打印暗房排版 HTML（严格转义防 XSS）或 Markdown，内置手机号/邮箱/证件号/姓名/目标公司一键脱敏 | `service.js` → `POST /interviewer/api/sessions/<id>/export`（Gate 5） |
+| `src/client/87-compare-export.js`（WP-41） | `ProfileComparePanel` | `h(ProfileComparePanel, { profileId, currentSessionId, onSelectSession })`：按需请求 `GET profiles/<id>/compare`，零轮询展示同档案历场对比表与跳转 | `82-prepare.js` & `84-report.js`（Gate 5 以 `typeof ProfileComparePanel === 'function'` 挂载） |
+| `src/client/87-compare-export.js`（WP-41） | `SessionExportBar` | `h(SessionExportBar, { sessionId, sessionTitle, notify })`：提供「脱敏」勾选 + 「导出 HTML」/「导出 Markdown」按钮，触发浏览器 Blob 下载 | `84-report.js`（Gate 5 以 `typeof SessionExportBar === 'function'` 挂载） |
+| `src/client/20-locale.js`（WP-42） | `t(key, params?, langOverride?)` / `speechLocaleFor(lang)` | 优先读宿主/显式语种词典，**默认回退 `'zh'`**（保证既有中文自动化探针 100% 兼容）；`speechLocaleFor('en') === 'en-US'`、`speechLocaleFor('zh') === 'zh-CN'` | 全面板及英文面试语音识别/播报（Gate 5 可选透传） |
