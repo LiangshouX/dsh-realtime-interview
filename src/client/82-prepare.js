@@ -14,10 +14,33 @@
       const [naming, setNaming] = useState(undefined)
       // 重新生成底稿是破坏性操作：第一次点只是"上膛"。
       const [regenArm, setRegenArm] = useState(false)
+      const regenArmTimerRef = useRef(undefined)
       // 简历库默认收起：常驻版面只留计数与按钮。
       const [libraryOpen, setLibraryOpen] = useState(false)
+      // 简历库删除两步确认（「点第二次删」）。
+      const [deleteArmId, setDeleteArmId] = useState(undefined)
+      const deleteArmTimerRef = useRef(undefined)
       // 这场面试叫什么、在哪家、什么岗位——用户可以直接改。
       const [identity, setIdentity] = useState({ title: '', company: '', position: '' })
+
+      const clearRegenArmTimer = useCallback(() => {
+        if (regenArmTimerRef.current !== undefined) {
+          clearTimeout(regenArmTimerRef.current)
+          regenArmTimerRef.current = undefined
+        }
+      }, [])
+
+      const clearDeleteArmTimer = useCallback(() => {
+        if (deleteArmTimerRef.current !== undefined) {
+          clearTimeout(deleteArmTimerRef.current)
+          deleteArmTimerRef.current = undefined
+        }
+      }, [])
+
+      useEffect(() => () => {
+        clearRegenArmTimer()
+        clearDeleteArmTimer()
+      }, [clearRegenArmTimer, clearDeleteArmTimer])
       const profilesPoll = usePoll(
         () => apiGet('profiles'),
         10000,
@@ -39,7 +62,13 @@
       // 「面试 2026-11-17」）等于「还没填」，所以输入框里显示为空——让用户
       // 看到例子，而不是看到一串假的日期名字。
       const identityTouched = useRef(false)
-      useEffect(() => { identityTouched.current = false }, [session?.session?.id])
+      useEffect(() => {
+        identityTouched.current = false
+        clearRegenArmTimer()
+        setRegenArm(false)
+        clearDeleteArmTimer()
+        setDeleteArmId(undefined)
+      }, [session?.session?.id, clearRegenArmTimer, clearDeleteArmTimer])
       useEffect(() => {
         const meta = session?.session
         if (meta === undefined) return
@@ -405,6 +434,44 @@
         agentChipOf('agent-live', '面试', agentRoles.live),
       ]
 
+      const currentSavedIdentity = useMemo(() => {
+        const meta = session?.session
+        if (meta === undefined) return { title: '', company: '', position: '' }
+        const title = String(meta.title ?? '')
+        const company = String(meta.company ?? '')
+        const position = String(meta.position ?? '')
+        return {
+          title: isPlaceholderTitle(title) ? '' : title,
+          company: isPlaceholderCompany(company) ? '' : company,
+          position: isPlaceholderPosition(position) ? '' : position,
+        }
+      }, [session?.session?.title, session?.session?.company, session?.session?.position])
+
+      /** 用户在公司/岗位/标题改了字未点「保存」就直接出底稿或去面试时，自动先落盘。 */
+      const flushIdentityIfDirty = useCallback(async () => {
+        if (!identityTouched.current || sessionId === undefined) return true
+        const dirty = identity.title.trim() !== currentSavedIdentity.title.trim()
+          || identity.company.trim() !== currentSavedIdentity.company.trim()
+          || identity.position.trim() !== currentSavedIdentity.position.trim()
+        if (!dirty) {
+          identityTouched.current = false
+          return true
+        }
+        try {
+          await apiPost(`sessions/${sessionId}`, {
+            title: identity.title.trim(),
+            company: identity.company.trim(),
+            position: identity.position.trim(),
+          })
+          identityTouched.current = false
+          onChanged()
+          return true
+        } catch (failure) {
+          notify('元信息没存上', failure instanceof Error ? failure.message : String(failure), 'error')
+          return false
+        }
+      }, [sessionId, identity, currentSavedIdentity, onChanged, notify])
+
       const saveIdentity = useCallback(async () => {
         setBusy(true)
         try {
@@ -438,6 +505,8 @@
         }
         setBusy(true)
         try {
+          const identitySaved = await flushIdentityIfDirty()
+          if (!identitySaved) return
           const result = await apiPost('jd/request-agent', { sessionId, url: target })
           setJdUrl(previous => (previous.trim() === '' ? target : previous))
           // 成功不写常驻提示：下面那条 AgentTaskRow 才是「还在等」的真状态。
@@ -454,7 +523,7 @@
         } finally {
           setBusy(false)
         }
-      }, [jdUrl, session?.documents?.jdUrl, sessionId, notify, onChanged])
+      }, [jdUrl, session?.documents?.jdUrl, sessionId, flushIdentityIfDirty, notify, onChanged])
 
       // ── 让助手出底稿 ──────────────────────────────────────────────
       //
@@ -463,6 +532,8 @@
       const askChecklist = useCallback(async () => {
         setBusy(true)
         try {
+          const identitySaved = await flushIdentityIfDirty()
+          if (!identitySaved) return
           const result = await apiPost('agent/checklist', { sessionId })
           notify(
             '已让助手出底稿',
@@ -475,7 +546,22 @@
         } finally {
           setBusy(false)
         }
-      }, [sessionId, notify, onChanged])
+      }, [sessionId, flushIdentityIfDirty, notify, onChanged])
+
+      const goLive = useCallback(async () => {
+        if (!identityTouched.current) {
+          props.onGoLive?.()
+          return
+        }
+        setBusy(true)
+        let saved = false
+        try {
+          saved = await flushIdentityIfDirty()
+        } finally {
+          setBusy(false)
+        }
+        if (saved) props.onGoLive?.()
+      }, [flushIdentityIfDirty, props.onGoLive])
 
       /** 清掉一条「等助手」的提示（助手那边照常跑，只是不再占版面）。 */
       const dismissTask = useCallback(async kind => {
@@ -540,7 +626,11 @@
       // **简历库：存一次，之后每场直接选。**
       // 常驻版面只有一个计数 + 一个按钮；列表点开才出现，点别处收起。
       useEffect(() => {
-        if (!libraryOpen) return undefined
+        if (!libraryOpen) {
+          clearDeleteArmTimer()
+          setDeleteArmId(undefined)
+          return undefined
+        }
         const close = event => {
           const target = event.target
           if (target !== null && target !== undefined && typeof target.closest === 'function'
@@ -558,7 +648,7 @@
             document.removeEventListener('keydown', onKey)
           }
         }
-      }, [libraryOpen])
+      }, [libraryOpen, clearDeleteArmTimer])
 
       const libraryToggle = h('button', {
         key: 'lib',
@@ -628,12 +718,33 @@
             ]),
             h(IconBtn, {
               key: 'del',
-              label: '从简历库删掉',
-              title: '从简历库删掉（已经用过的面试里存的快照不受影响）',
+              wide: deleteArmId === item.id,
+              label: deleteArmId === item.id ? '点第二次删' : '从简历库删掉',
+              title: deleteArmId === item.id
+                ? '再点一次确认从简历库删掉（已用过的面试快照不受影响）'
+                : '从简历库删掉（点第二次删；已经用过的面试里存的快照不受影响）',
               tone: 'tally',
-              style: { flex: '0 0 auto' },
-              onClick: () => { void deleteResume(item.id) },
-            }, '×'),
+              style: {
+                flex: '0 0 auto',
+                ...(deleteArmId === item.id
+                  ? { background: TONES.tally.wash, borderColor: TONES.tally.edge, padding: '4px 8px' }
+                  : {}),
+              },
+              onClick: () => {
+                if (deleteArmId !== item.id) {
+                  clearDeleteArmTimer()
+                  setDeleteArmId(item.id)
+                  deleteArmTimerRef.current = setTimeout(() => {
+                    deleteArmTimerRef.current = undefined
+                    setDeleteArmId(current => (current === item.id ? undefined : current))
+                  }, 4000)
+                  return
+                }
+                clearDeleteArmTimer()
+                setDeleteArmId(undefined)
+                void deleteResume(item.id)
+              },
+            }, deleteArmId === item.id ? '点第二次删' : '×'),
           ])),
           // 这场已经有一份简历、但还没进库时的补录入口。
           // 放在库的弹层里，而不是常驻卡片上——常驻按钮会把这一版又变成一排按钮。
@@ -916,9 +1027,9 @@
                 : h('div', { key: 'next', style: { ...S.row, marginTop: 14 } }, [
                   h('button', {
                     key: 'go',
-                    style: S.btn('primary', false),
+                    style: S.btn('primary', busy),
                     // 「去面试」而不是「进入面试中」：动词 + 目的地，是动作不是状态。
-                    onClick: () => props.onGoLive?.(),
+                    onClick: () => { void goLive() },
                   }, '去面试 →'),
                   h('button', {
                     key: 're',
@@ -928,10 +1039,15 @@
                     onClick: () => {
                       if (checklistWaiting) return
                       if (!regenArm) {
+                        clearRegenArmTimer()
                         setRegenArm(true)
-                        setTimeout(() => setRegenArm(false), 5000)
+                        regenArmTimerRef.current = setTimeout(() => {
+                          regenArmTimerRef.current = undefined
+                          setRegenArm(false)
+                        }, 5000)
                         return
                       }
+                      clearRegenArmTimer()
                       setRegenArm(false)
                       void askChecklist()
                     },

@@ -160,36 +160,59 @@
      * 面板外的一次点击，是不是**宿主的窗口陈设**？
      *
      * 保护只该拦「离开面试间」的动作——换场次、切到别的插件面板。
-     * 而侧栏的**折叠/展开**、窗口那一排图标、顶部标签，点完人还在面试间里，
-     * 拦下来纯属误伤（用户点一下「收起侧栏」，却弹出一个「确定要离开？」）。
+     * 而侧栏的**折叠/展开**按钮、窗口标题栏控制按钮，点完人还在面试间里，放行。
      *
-     * 三条判据：
-     *   ① 窗口顶部那一条（y ≤ 44）：宿主的标题栏按钮都在这里；
-     *   ② 语义容器：header / titlebar / topbar / sidebar 头部；
-     *   ③ 文案语义：aria-label / title / data-testid 里有「收起 / 展开 /
-     *      折叠 / 侧栏 / sidebar / collapse / toggle」。不同 DSH 版本起名
-     *      不一样，所以按语义认，不写死某一个 id。
+     * 三条边界：
+     *   ① 不再用 `closest('[aria-label]...')` 匹配到整个 `<aside data-testid="sidebar">`；
+     *   ② 不再用 `event.clientY <= 44` 放过键盘回车（`clientX === 0 && clientY === 0` 且 `detail === 0`）；
+     *   ③ 只认明确的窗口标题栏与侧栏折叠/展开控件本身。
      *
      * @param {MouseEvent} event
      */
-    const HOST_CHROME_HINT = /收起|展开|折叠|侧栏|侧边栏|sidebar|collapse|expand|toggle|collapse-panel/i
+    const HOST_CHROME_BTN_HINT = /收起|展开|折叠|切换侧(?:边)?栏|最小化|最大化|还原|关闭窗口|collapse|expand|sidebar[-_]?toggle|toggle[-_]?sidebar|panel[-_]?toggle|toggle[-_]?panel|collapse[-_]?panel|window[-_]?(?:min|max|close)/i
+    function isKeyboardClickEvent(event) {
+      return event?.detail === 0 && (event?.clientX ?? 0) === 0 && (event?.clientY ?? 0) === 0
+    }
     function isHostChromeClick(event) {
-      if (typeof event.clientY === 'number' && event.clientY <= 44) return true
-      const target = event.target
+      const target = event?.target
       if (target === null || target === undefined || typeof target.closest !== 'function') return false
-      const container = target.closest(
+      const titlebar = target.closest(
         'header, [role="banner"], [data-dsh-titlebar], [class*="titlebar"], [class*="title-bar"], '
-        + '[class*="topbar"], [class*="top-bar"], [class*="app-header"], '
-        + '[class*="sidebar-header"], [class*="sidebar-head"], [class*="side-bar-head"]',
+        + '[class*="topbar"], [class*="top-bar"], [class*="app-header"], [class*="window-control"]',
       )
-      if (container !== null) return true
-      const labelled = target.closest('[aria-label], [title], [data-testid], [data-tooltip]')
-      if (labelled === null || typeof labelled.getAttribute !== 'function') return false
-      const text = ['aria-label', 'title', 'data-testid', 'data-tooltip']
-        .map(name => labelled.getAttribute(name))
+      if (titlebar !== null) return true
+      if (!isKeyboardClickEvent(event)
+        && typeof event.clientY === 'number' && event.clientY > 0 && event.clientY <= 32
+        && target.closest('aside, nav, [role="navigation"]') === null) {
+        return true
+      }
+      const control = target.closest('button, a, [role="button"], [role="switch"]') ?? target
+      const tag = typeof control.tagName === 'string' ? control.tagName.toUpperCase() : ''
+      if (tag === 'ASIDE' || tag === 'NAV' || tag === 'MAIN' || tag === 'SECTION' || tag === 'BODY' || tag === 'HTML') {
+        return false
+      }
+      const nodes = control === target ? [control] : [target, control]
+      const text = nodes
+        .flatMap(node => (typeof node.getAttribute === 'function'
+          ? ['aria-label', 'title', 'data-testid', 'data-tooltip'].map(name => node.getAttribute(name))
+          : []))
         .filter(item => typeof item === 'string' && item !== '')
         .join(' ')
-      return text !== '' && HOST_CHROME_HINT.test(text)
+      return text !== '' && HOST_CHROME_BTN_HINT.test(text)
+    }
+
+    /** 过滤宿主侧栏空白区/分组标题/滚动条等非导航点击，防止误弹离开守卫。 */
+    function findHostNavTarget(target) {
+      if (target === null || target === undefined || typeof target.closest !== 'function') return null
+      const candidate = target.closest(
+        'a[href], button, [role="button"], [role="tab"], [role="menuitem"], '
+        + '[role="treeitem"], [role="option"], [role="link"], '
+        + '[data-route], [data-panel], [data-nav], [tabindex]:not([tabindex="-1"])',
+      )
+      if (candidate === null) return null
+      const tag = typeof candidate.tagName === 'string' ? candidate.tagName.toUpperCase() : ''
+      if (tag === 'ASIDE' || tag === 'NAV' || tag === 'MAIN' || tag === 'BODY' || tag === 'HTML') return null
+      return candidate
     }
 
     /** The whole panel. */
@@ -285,11 +308,27 @@
       const [guard, setGuard] = useState(undefined)
       // 删除要两步：第一次点只是"上膛"，四秒内再点才真删。
       const [pendingDelete, setPendingDelete] = useState(undefined)
-      // 哪一行的「⋯」菜单是打开的（同一时刻只开一个）。
+      const pendingDeleteTimerRef = useRef(undefined)
+      // 哪一行的「⋯」菜单是打开的（同一时刻只开一个，存 { id, spot }）。
       const [rowMenu, setRowMenu] = useState(undefined)
       // 记录清理（批量删场次 + 空场次清理）与重置确认：两个弹层。
       const [managerOpen, setManagerOpen] = useState(false)
       const [resetTarget, setResetTarget] = useState(undefined)
+      // 页签切换保活：访问过面试中且处于 running 或有未提交草稿时保活 LiveView。
+      const [liveVisitedId, setLiveVisitedId] = useState(undefined)
+      const [liveHasDraft, setLiveHasDraft] = useState(false)
+      const [liveLeaving, setLiveLeaving] = useState(false)
+      const keepLiveMountedRef = useRef(false)
+      const liveWrapRef = useRef(null)
+
+      const clearPendingDeleteTimer = useCallback(() => {
+        if (pendingDeleteTimerRef.current !== undefined) {
+          clearTimeout(pendingDeleteTimerRef.current)
+          pendingDeleteTimerRef.current = undefined
+        }
+      }, [])
+
+      useEffect(() => () => { clearPendingDeleteTimer() }, [clearPendingDeleteTimer])
       const settingsPoll = usePoll(() => apiGet('settings'), 8000, [])
       const guardQuiet = settingsPoll.data?.settings?.guardQuiet === true
       // 保护总开关：关掉后不再弹确认，但**设备仍然在离开时释放**。
@@ -406,9 +445,38 @@
         setLivePaused(previous => (previous === pausedNow ? previous : pausedNow))
       }, [session])
 
-      /** 带保护的跳转：设备开着且没勾「不再提醒」时先弹确认。 */
+      useEffect(() => {
+        setLiveHasDraft(false)
+      }, [selected])
+
+      useEffect(() => {
+        const sid = session?.session?.id
+        if (tab === 'live' && sid !== undefined && liveVisitedId !== sid) {
+          setLiveVisitedId(sid)
+        }
+      }, [tab, session?.session?.id, liveVisitedId])
+
+      /** 通知当前 LiveView 优雅退出运行时（先同步收录制并上传收尾，再断流）。 */
+      const gracefulExitLive = useCallback(async () => {
+        if (!mediaInUse().any) return
+        if (keepLiveMountedRef.current) {
+          setLiveLeaving(true)
+          const deadline = Date.now() + 1500
+          while (mediaInUse().any && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
+        }
+        await releaseAllMedia()
+        setLiveLeaving(false)
+      }, [])
+
+      /** 带保护的跳转：设备开着且没勾「不再提醒」时先弹确认；关闭提醒时仍先优雅收录制再断流。 */
       const guardRun = useCallback((label, action) => {
-        if (!mediaInUse().any || guardQuiet || !guardEnabled) { action(); return }
+        if (!mediaInUse().any) { action(); return }
+        if (guardQuiet || !guardEnabled) {
+          void gracefulExitLive().then(() => action())
+          return
+        }
         setGuard({
           label,
           action,
@@ -416,7 +484,7 @@
           second: false,
           inInterview: session?.session?.status === 'running',
         })
-      }, [guardEnabled, guardQuiet, session?.session?.status])
+      }, [guardEnabled, guardQuiet, session?.session?.status, gracefulExitLive])
 
       /**
        * 会话不见了 —— 多半是**换了卷宗库**，原来那一场不在新目录里了。
@@ -495,6 +563,7 @@
             notify('删不掉', `${result.error ?? ''}${result.hint !== undefined ? ` ${result.hint}` : ''}`, 'error')
             return
           }
+          clearPendingDeleteTimer()
           setPendingDelete(undefined)
           if (selected === id) setSelected(undefined)
           notify('已删除', `${result.title ?? id} 的卷宗目录已从磁盘删除。`, 'ok')
@@ -502,7 +571,7 @@
         } catch (failure) {
           notify('删不掉', failure instanceof Error ? failure.message : String(failure), 'error')
         }
-      }, [notify, refreshAll, selected])
+      }, [clearPendingDeleteTimer, notify, refreshAll, selected])
 
       /**
        * 续接一场**已结束**的面试（AGENTS §6.14）。
@@ -669,11 +738,19 @@
           if (!mediaInUse().any || guardStateRef.current.quiet || !guardStateRef.current.enabled) return
           const root = pageRef.current
           if (root === null || root === undefined || typeof root.getBoundingClientRect !== 'function') return
-          // 只拦**面板左侧**的点击（DSH 侧栏是导航入口）；顶部菜单与面板内放行。
+          const target = event.target
+          // 面板内部点击（含键盘回车触发的 clientX=0, clientY=0）绝不作为宿主外部导航拦截。
+          if (typeof root.contains === 'function' && target !== null && target !== undefined && root.contains(target)) {
+            return
+          }
+          const keyboard = isKeyboardClickEvent(event)
           const rect = root.getBoundingClientRect()
-          if (event.clientX >= rect.left) return
-          // 宿主的窗口陈设（折叠侧栏、标题栏图标、顶部标签）不会离开面试间——放行。
+          if (!keyboard && event.clientX >= rect.left) return
+          // 宿主的窗口陈设（明确的折叠侧栏按钮、窗口标题栏按钮）不会离开面试间——放行。
           if (isHostChromeClick(event)) return
+          // 过滤宿主侧栏空白区/分组标题/滚动条等非导航点击防误弹。
+          const navTarget = findHostNavTarget(target)
+          if (navTarget === null) return
           event.preventDefault()
           event.stopPropagation()
           const point = { x: event.clientX, y: event.clientY }
@@ -683,14 +760,18 @@
             second: false,
             inInterview: guardStateRef.current.running,
             action: () => {
-              // 确认后把这次点击重放回原位置，用户不用再点一次。
+              // 确认后把这次导航动作重放回原控件（兼容键盘回车与指针点击）。
               setTimeout(() => {
                 try {
-                  const target = typeof document.elementFromPoint === 'function'
+                  if (navTarget.isConnected !== false && typeof navTarget.click === 'function') {
+                    navTarget.click()
+                    return
+                  }
+                  const hit = !keyboard && typeof document.elementFromPoint === 'function'
                     ? document.elementFromPoint(point.x, point.y)
                     : null
-                  if (target === null) return
-                  target.dispatchEvent(new MouseEvent('click', {
+                  if (hit === null) return
+                  hit.dispatchEvent(new MouseEvent('click', {
                     bubbles: true, cancelable: true, view: window,
                     clientX: point.x, clientY: point.y,
                   }))
@@ -763,10 +844,14 @@
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             padding: '6px 10px',
           },
-          onClick: () => guardRun(item.guard, () => setTab(item.key)),
+          onClick: () => {
+            if (tab === item.key) return
+            guardRun(item.guard, () => setTab(item.key))
+          },
           onKeyDown: event => {
             if (event.key !== 'Enter' && event.key !== ' ') return
             event.preventDefault()
+            if (tab === item.key) return
             guardRun(item.guard, () => setTab(item.key))
           },
         }, item.label)),
@@ -829,7 +914,7 @@
           background: 'transparent', border: `1px solid ${C.ruleSoft}`, color: C.boneFaint,
           fontFamily: F.ui,
         },
-        onClick: pickWorkspaceRoot,
+        onClick: () => guardRun('更换卷宗库', () => { void pickWorkspaceRoot() }),
       }, [
         h(Meta, {
           key: 'p',
@@ -848,15 +933,19 @@
       /** 删除是两步：第一次只是「上膛」，四秒内再点才真删。 */
       const armDelete = row => {
         if (pendingDelete === row.id) {
+          clearPendingDeleteTimer()
           void deleteSession(row.id)
           return
         }
+        clearPendingDeleteTimer()
         setPendingDelete(row.id)
-        setTimeout(() => setPendingDelete(current => (current === row.id ? undefined : current)), 4000)
+        pendingDeleteTimerRef.current = setTimeout(() => {
+          pendingDeleteTimerRef.current = undefined
+          setPendingDelete(current => (current === row.id ? undefined : current))
+        }, 4000)
       }
 
-      // 菜单打开时，点别处就收起。捕获阶段监听，且**不拦事件**（只观察），
-      // 所以不会影响别处本来要处理的点击。
+      // 菜单打开时，点别处、Esc、列表滚动或窗口改尺寸就收起（菜单为 position: fixed 防裁切）。
       useEffect(() => {
         if (rowMenu === undefined) return undefined
         const close = event => {
@@ -866,17 +955,56 @@
           setRowMenu(undefined)
         }
         const onKey = event => { if (event.key === 'Escape') setRowMenu(undefined) }
+        const onMove = event => {
+          const target = event?.target
+          if (target !== null && target !== undefined && typeof target.closest === 'function'
+            && target.closest('[data-iv-rowmenu]') !== null) return
+          setRowMenu(undefined)
+        }
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
           document.addEventListener('click', close, true)
           document.addEventListener('keydown', onKey)
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('scroll', onMove, true)
+          window.addEventListener('resize', onMove)
         }
         return () => {
           if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
             document.removeEventListener('click', close, true)
             document.removeEventListener('keydown', onKey)
           }
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('scroll', onMove, true)
+            window.removeEventListener('resize', onMove)
+          }
         }
       }, [rowMenu])
+
+      const toggleRowMenu = (rowId, event) => {
+        if (rowMenu?.id === rowId) {
+          setRowMenu(undefined)
+          return
+        }
+        let spot = { position: 'fixed', right: 16, top: 80, zIndex: 140 }
+        const trigger = event?.currentTarget
+        if (trigger !== null && trigger !== undefined && typeof trigger.getBoundingClientRect === 'function'
+          && typeof window !== 'undefined' && typeof window.innerHeight === 'number') {
+          const rect = trigger.getBoundingClientRect()
+          const menuWidth = 148
+          const left = Math.min(
+            Math.max(8, rect.right - menuWidth),
+            Math.max(8, (window.innerWidth || 800) - menuWidth - 8),
+          )
+          const below = window.innerHeight - rect.bottom
+          // 靠近底部时向上展开，彻底避免被滚动容器与底部「管理面试记录」栏裁切。
+          const flip = below < 210 && rect.top > below
+          spot = flip
+            ? { position: 'fixed', left, bottom: window.innerHeight - rect.top + 4, zIndex: 140 }
+            : { position: 'fixed', left, top: rect.bottom + 4, zIndex: 140 }
+        }
+        setRowMenu({ id: rowId, spot })
+      }
 
       /** 菜单里的一项：淡底、悬停提亮，危险项用自己的语气色。 */
       const menuItemStyle = () => ({
@@ -897,7 +1025,7 @@
       const sessionRow = row => {
         const active = row.id === selected
         const armed = pendingDelete === row.id
-        const open = rowMenu === row.id
+        const open = rowMenu?.id === row.id
         return h('div', {
           key: row.id,
           className: 'iv-row',
@@ -914,8 +1042,6 @@
           h('button', {
             key: 'b',
             type: 'button',
-            // 标题被省略号截断时，悬停要能看全——这是「可点击的岗位按钮」
-            // 唯一能自证身份的地方（原生 title 悬浮框不会被侧栏的滚动裁掉）。
             title: row.title,
             'aria-current': active ? 'true' : undefined,
             style: {
@@ -923,7 +1049,10 @@
               padding: '8px 4px 8px 10px', border: 'none', background: 'transparent',
               fontFamily: F.ui, color: active ? C.bone : C.boneDim,
             },
-            onClick: () => guardRun('切换面试', () => setSelected(row.id)),
+            onClick: () => {
+              if (selected === row.id) return
+              guardRun('切换面试', () => setSelected(row.id))
+            },
           }, [
             h('div', {
               key: 't',
@@ -955,32 +1084,33 @@
                 background: open ? C.ink700 : 'transparent',
                 color: open || active ? C.boneDim : C.boneFaint,
               },
-              onClick: () => setRowMenu(open ? undefined : row.id),
+              onClick: event => toggleRowMenu(row.id, event),
             }, h('span', {
               key: 'g',
               'aria-hidden': true,
-              style: { fontFamily: F.mono, fontSize: 13, lineHeight: 1, letterSpacing: 0 },
+              style: { fontFamily: F.mono, fontSize: TYPE.body.fontSize, lineHeight: 1, letterSpacing: 0 },
             }, '⋯')),
             open
               ? h('div', {
                 key: 'menu',
                 role: 'menu',
                 style: {
-                  position: 'absolute', right: 0, top: 'calc(100% + 2px)', zIndex: 40,
-                  minWidth: 132, padding: 4, display: 'flex', flexDirection: 'column', gap: 2,
+                  ...(rowMenu?.spot ?? { position: 'fixed', right: 16, top: 80, zIndex: 140 }),
+                  minWidth: 144, padding: 4, display: 'flex', flexDirection: 'column', gap: 2,
                   ...S.surface('stage'), boxShadow: C.elev4,
                   animation: 'ivRise 160ms var(--iv-ease) backwards',
                 },
               }, [
-                // 续接：只有「已结束」的场次才有这一步。它不重开一轮——
-                // 转录、底稿、计时都接着上一轮走（AGENTS §6.14）。
                 row.status === 'done'
                   ? h('button', {
                     key: 'cont',
                     type: 'button',
                     title: '接着这场面试继续（转录与底稿都保留）',
                     style: menuItemStyle(),
-                    onClick: () => { setRowMenu(undefined); void continueSession(row) },
+                    onClick: () => {
+                      setRowMenu(undefined)
+                      guardRun('续接面试', () => { void continueSession(row) })
+                    },
                   }, '续接面试')
                   : null,
                 h('button', {
@@ -988,10 +1118,11 @@
                   type: 'button',
                   title: '清掉这一轮面试的记录（转录 / 报告 / 录音），保留简历、JD 与底稿',
                   style: menuItemStyle(),
-                  onClick: () => { setRowMenu(undefined); setResetTarget(row) },
+                  onClick: () => {
+                    setRowMenu(undefined)
+                    guardRun('重置这一轮', () => setResetTarget(row))
+                  },
                 }, '重置这一轮…'),
-                // 批量整理（删除 / 空场次 / 归档副本）——单行菜单里也留一个入口，
-                // 免得用户只记得「删这一场」而找不到「管理所有记录」。
                 h('button', {
                   key: 'mgr',
                   type: 'button',
@@ -1045,7 +1176,10 @@
               padding: '7px 8px', border: 'none', background: 'transparent',
               fontFamily: F.ui, color: active ? C.bone : C.boneDim,
             },
-            onClick: () => guardRun('切换面试', () => setSelected(row.id)),
+            onClick: () => {
+              if (selected === row.id) return
+              guardRun('切换面试', () => setSelected(row.id))
+            },
           }, [
             h('div', {
               key: 't',
@@ -1092,6 +1226,46 @@
           ]),
         ])
       }
+
+      const currentSessionId = session?.session?.id
+      const keepLiveMounted = session !== undefined && (
+        tab === 'live'
+        || (currentSessionId !== undefined
+          && liveVisitedId === currentSessionId
+          && (session?.session?.status === 'running' || liveHasDraft || liveLeaving))
+      )
+      keepLiveMountedRef.current = keepLiveMounted
+      const liveSession = liveLeaving && session?.session !== undefined
+        ? { ...session, session: { ...session.session, status: 'leaving' } }
+        : session
+
+      useEffect(() => {
+        const wrap = liveWrapRef.current
+        if (wrap === null || wrap === undefined || typeof wrap.querySelector !== 'function') return
+        const area = wrap.querySelector('textarea')
+        if (area !== null) {
+          const has = String(area.value ?? '').trim() !== ''
+          setLiveHasDraft(previous => (previous === has ? previous : has))
+        }
+      }, [session?.transcriptTotal, tab])
+
+      useEffect(() => {
+        const wrap = liveWrapRef.current
+        if (wrap === null || wrap === undefined || typeof wrap.querySelector !== 'function') return
+        if (tab === 'live') {
+          const parked = wrap.querySelector('[data-iv-stage-parked]')
+          if (parked !== null) {
+            parked.removeAttribute('data-iv-stage-parked')
+            parked.setAttribute('data-iv-stage', '1')
+          }
+        } else {
+          const activeStage = wrap.querySelector('[data-iv-stage]')
+          if (activeStage !== null) {
+            activeStage.removeAttribute('data-iv-stage')
+            activeStage.setAttribute('data-iv-stage-parked', '1')
+          }
+        }
+      }, [tab, keepLiveMounted, session?.revision])
 
       return h('div', {
         ref: pageRef,
@@ -1478,7 +1652,7 @@
                 },
                 onClick: () => setManagerOpen(true),
               }, [
-                h('span', { key: 'g', 'aria-hidden': true, style: { fontFamily: F.mono, fontSize: 12 } }, '⌦'),
+                h('span', { key: 'g', 'aria-hidden': true, style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize } }, '⌦'),
                 h('span', { key: 't', style: { flex: '1 1 auto', minWidth: 0 } }, '管理面试记录'),
                 h(Meta, { key: 'c', tone: 'faint' }, `${rows.length} 场`),
               ]),
@@ -1489,35 +1663,39 @@
             key: 'k24',
             style: {
               ...S.main,
-              // 窄：内边距收一点，把宽度还给舞台。
               ...(narrow ? { padding: 14 } : {}),
-              // 面试页**吃满视口**：舞台撑开，速记在右栏内部滚。
-              // 整页滚动会把视频区缩成一条——那正是这一版要消灭的。
-              //
-              // 这里必须用 `overflowY` 长写，**不能**再叠一个 `overflow` 简写：
-              // 简写和长写同时出现在一个 style 里，React 每次重渲染都要
-              // 报一条 warning——而「React 警告 0 条」是这一版的红线。
               ...(tab === 'live' ? { display: 'flex', flexDirection: 'column', overflowY: 'hidden' } : {}),
             },
           }, [
-            // 设置页**不依赖「当前有一场面试」**：卷宗库路径、语音、保护开关
-            // 都是插件级的事实。刚装好、一场都还没建的时候，这一页正是
-            // 用户要进的地方——所以它排在最前面，不受 session 判空影响。
+            keepLiveMounted
+              ? h('div', {
+                key: 'live-wrap',
+                ref: liveWrapRef,
+                onChange: event => {
+                  if (event?.target?.tagName === 'TEXTAREA') {
+                    const has = String(event.target.value ?? '').trim() !== ''
+                    setLiveHasDraft(previous => (previous === has ? previous : has))
+                  }
+                },
+                style: tab === 'live'
+                  ? { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0 }
+                  : { display: 'none' },
+              }, h(LiveView, {
+                key: `live-${currentSessionId ?? 'current'}`,
+                session: liveSession,
+                config,
+                onChanged: refreshAll,
+                notify,
+              }))
+              : null,
             tab === 'settings'
               ? h(SettingsView, {
                 key: 'settings',
                 session,
                 config,
                 notify,
-                // 「管理面试记录」在设置页也留一个入口（左栏底部是主入口）。
                 onManageRecords: () => setManagerOpen(true),
-                // **设置页存完，面板手里那份有效配置要跟上。**
-                // 面板读的是 `config` 端点的有效值（面试官形象、播报服务、录像
-                // 开关都在那儿），而它启动时只取一次——不接这一声，面试间就一直
-                // 拿着旧的那份：改了面试官形象，舞台上的脸纹丝不动。
                 onChanged: refreshConfig,
-                // 主题的开关在面板这一层（它要驱动整页的样式变量），
-                // 设置页只是它的一个面板——所以状态通过 props 透传。
                 theme,
                 themeFollow,
                 hostScheme,
@@ -1525,9 +1703,6 @@
                 onChangeThemeFollow: setThemeFollow,
               })
               : session === undefined
-                // 空场次时**左栏已经有「还没有面试场次 + 新建面试」**了，
-                // 主区不再放第二个一模一样的空状态——同一个信息不写两遍。
-                // 这里只留一条状态：「现在没有可看的场次」。
                 ? h('div', {
                   key: 'k25',
                   style: { padding: '48px 0', display: 'flex', justifyContent: 'center' },
@@ -1539,19 +1714,18 @@
                     config,
                     onChanged: refreshAll,
                     notify,
-                    // 清单出来后直接去面试间——不用再让用户自己去点页签。
                     onGoLive: () => guardRun('去面试', () => setTab('live')),
                   })
-                  : tab === 'live'
-                    ? h(LiveView, { key: 'live', session, config, onChanged: refreshAll, notify })
-                    : h(ReportView, {
+                  : tab === 'report'
+                    ? h(ReportView, {
                       key: 'report',
                       session,
                       config,
                       onChanged: refreshAll,
                       notify,
                       onGoLive: () => guardRun('续接面试', () => setTab('live')),
-                    }),
+                    })
+                    : null,
             sessionPoll.error !== undefined && !sessionGone
               ? h('div', {key: 'k26',  style: { ...S.hint, color: C.amber, marginTop: 12 } }, `读不到会话状态：${sessionPoll.error}`)
               : null,
@@ -1572,7 +1746,7 @@
             }
             const action = guard.action
             setGuard(undefined)
-            await releaseAllMedia()
+            await gracefulExitLive()
             action()
           },
         }),

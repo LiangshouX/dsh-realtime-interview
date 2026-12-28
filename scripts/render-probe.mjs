@@ -73,7 +73,32 @@ function makeSessionState() {
       { name: 'video-1.webm', kind: 'video', bytes: 1024 * 512, modifiedAt: Date.now(), path: '/tmp/a' },
       { name: 'audio-1.webm', kind: 'audio', bytes: 1024 * 64, modifiedAt: Date.now(), path: '/tmp/b' },
     ],
-    report: '',
+    report: [
+      '# 面试评估报告',
+      '',
+      '## 结论',
+      '',
+      '复杂度分析达到 **O(N * M)** 优化到 `O(N)`。',
+      '',
+      '---',
+      '',
+      '##### 细项评分',
+      '',
+      '| 考点 | 命中 | 备注 |',
+      '| :--- | :---: | :--- |',
+      '| 限流降级 | 通过 | **O(N * M)** 推导准确 |',
+      '| 分布式事务 | 待补 | 缺少补偿边界 |',
+      '',
+      '1. 第一步改进',
+      '2. 第二步验证',
+      '',
+      '```js',
+      '// # 代码内注释不应被解析成标题',
+      'function check(a, b) {',
+      '  return a * b',
+      '}',
+      '```',
+    ].join('\n'),
     stats: {
       asked: 100, answered: 100, durationMs: 1800000,
       checklistTotal: 14, checklistProbed: 5, adjustments: 3,
@@ -99,21 +124,134 @@ async function main() {
   const { act, create } = TestRenderer
 
   const sessionState = makeSessionState()
+  const settingsState = {
+    settings: {
+      asrProvider: 'qwen-token-plan',
+      ttsProvider: 'mimo',
+      ttsModel: 'mimo-v2.5-tts-voiceclone',
+      ttsFormat: 'mp3',
+      ttsRate: 1,
+      cameraBackend: 'auto',
+      answerMode: 'manual',
+      turnEndSilenceMs: 2000,
+    },
+    effective: {
+      asrProvider: 'qwen-token-plan',
+      asrLanguage: 'zh',
+      ttsProvider: 'mimo',
+      ttsModel: 'mimo-v2.5-tts-voiceclone',
+      ttsFormat: 'mp3',
+      ttsRate: 1,
+      cameraBackend: 'auto',
+      recordVideo: true,
+      recordAudio: true,
+      guardEnabled: true,
+      answerMode: 'manual',
+      turnEndSilenceMs: 2000,
+      interviewerAvatar: 'on',
+      interviewerStyle: 'interviewer',
+    },
+    explicit: [],
+    avatar: {
+      selected: 'interviewer',
+      avatars: [{ id: 'interviewer', name: '默认面试官', default: true }],
+    },
+    presets: [
+      { id: 'auto', kind: 'asr', group: 'control', groupLabel: '', label: '自动', protocol: 'auto', protocolLabel: 'auto', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '' },
+      { id: 'qwen-token-plan', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: 'Qwen · Token Plan', protocol: 'dashscope-asr', protocolLabel: 'DashScope', baseUrl: 'https://token-plan.maas.qianwenaiapi.com', model: 'qwen-audio-3.0-asr-flash', models: [], voice: '', apiKeyEnv: 'QIANWEN_TOKEN_PLAN_API_KEY', keyless: false, locked: true, notes: '' },
+      { id: 'auto', kind: 'tts', group: 'control', groupLabel: '', label: '自动', protocol: 'auto', protocolLabel: 'auto', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '' },
+      { id: 'mimo', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: 'MiMo TTS', protocol: 'chat-audio', protocolLabel: 'chat-audio', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.5-tts', models: [
+        { id: 'mimo-v2.5-tts', label: 'MiMo TTS' },
+        { id: 'mimo-v2.5-tts-voiceclone', label: 'MiMo TTS · 参考音频复刻' },
+      ], voice: 'mimo_default', apiKeyEnv: 'MIMO_API_KEY', keyless: false, locked: true, notes: '' },
+    ],
+    credentials: [
+      { ref: 'QIANWEN_TOKEN_PLAN_API_KEY', configured: true, source: 'host', writable: true },
+      { ref: 'MIMO_API_KEY', configured: false, source: 'none', writable: true },
+    ],
+    voices: { models: {}, providers: {} },
+    voice: {
+      asr: { mode: 'server', server: { label: 'Qwen', protocolLabel: 'DashScope', model: 'qwen-audio-3.0-asr-flash' }, reason: '测试桩' },
+      tts: { mode: 'server', provider: 'mimo', label: 'MiMo TTS', model: 'mimo-v2.5-tts-voiceclone', voice: 'mimo_default', reason: '测试桩' },
+    },
+    camera: { running: false, backend: 'ffmpeg' },
+    backends: { ffmpeg: { found: true, path: '/usr/bin/ffmpeg' }, chromium: { found: false, path: '' } },
+    speechModel: { provider: 'sensevoice-local', dir: '/tmp/model', bytes: 0, files: 0, exists: false },
+    dataRoot: { path: '/tmp/root', source: 'config', reason: '测试桩' },
+    sessionsDir: '/tmp/root/workspaces',
+    profilesDir: '/tmp/root/profiles',
+    settingsFile: '/tmp/root/settings.json',
+    hostWorkspace: { path: '/tmp/root' },
+    emptySessions: [{ id: 'iv-empty', title: '空场次', createdAt: 1 }],
+    session: { id: 'iv-test', dir: '/tmp/iv-test', artifacts: sessionState.recordings },
+  }
   let fetchCalls = 0
   const stubFetch = async url => {
     fetchCalls += 1
-    const body = String(url)
+    const body = String(url).split('?')[0]
+    if (body.endsWith('/documents')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          data: {
+            resume: '# 候选人简历\n\n## 工作经历\n\n- 核心链路 **O(N * M)** 优化\n- 日终批处理改造',
+            jd: '# 高级后端工程师\n\n1. 高并发架构\n2. 分布式一致性',
+            jdMeta: { url: 'https://jobs.example.com/1' },
+          },
+        }),
+      }
+    }
     if (body.endsWith('/sessions')) {
       return { ok: true, json: async () => ({ ok: true, data: { sessions: [sessionState.session] } }) }
+    }
+    if (body.includes('/resumes')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          data: { resumes: [{ id: 'rs-1', title: '标准简历', chars: 2400, updatedAt: Date.now() }] },
+        }),
+      }
     }
     if (body.includes('/profiles')) {
       return { ok: true, json: async () => ({ ok: true, data: { profiles: [] } }) }
     }
-    if (body.includes('/asr')) {
-      return { ok: true, json: async () => ({ ok: true, data: { mode: 'browser', reason: '测试桩' } }) }
+    if (body.includes('/voice')) {
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          data: {
+            asr: { mode: 'browser', language: 'zh', reason: '测试桩' },
+            tts: { mode: 'browser', reason: '测试桩' },
+            presets: settingsState.presets,
+            credentials: settingsState.credentials,
+          },
+        }),
+      }
+    }
+    if (body.includes('/settings')) {
+      return { ok: true, json: async () => ({ ok: true, data: settingsState }) }
     }
     if (body.includes('/config')) {
-      return { ok: true, json: async () => ({ ok: true, data: { workspaceRoot: { path: '/tmp/root', source: 'config', reason: '测试桩' } } }) }
+      return {
+        ok: true,
+        json: async () => ({
+          ok: true,
+          data: {
+            asrProvider: 'auto',
+            ttsProvider: 'auto',
+            ttsRate: 1,
+            recordVideo: true,
+            recordAudio: true,
+            guardEnabled: true,
+            interviewerAvatar: 'on',
+            interviewerStyle: 'interviewer',
+            workspaceRoot: { path: '/tmp/root', source: 'config', reason: '测试桩' },
+          },
+        }),
+      }
     }
     return { ok: true, json: async () => ({ ok: true, data: sessionState }) }
   }
@@ -176,7 +314,18 @@ async function main() {
       console.warn(...args)
     },
   }
-  const sandbox = { window: windowStub, console: sandboxConsole, fetch: stubFetch, navigator: {}, setTimeout, clearTimeout, setInterval, clearInterval }
+  const sandbox = {
+    window: windowStub,
+    console: sandboxConsole,
+    fetch: stubFetch,
+    navigator: {},
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+  }
   runInNewContext(source, sandbox, { filename: 'client.js' })
   if (main === undefined) throw new Error('client.js 没有注册 main 槽')
 
@@ -212,23 +361,36 @@ async function main() {
     && node.props?.children === label)[0]
 
   const findTab = label => renderer.root.findAll(node =>
-    typeof node.props?.onClick === 'function'
+    node.props?.role === 'tab'
+    && typeof node.props?.onClick === 'function'
     && node.props?.children === label)[0]
 
-  // ③a 放大预览 → 编辑：这是准备页最常用、也最容易只在点击后出错的两步。
-  const zoomButton = findByText('放大')
-  if (zoomButton !== undefined) {
-    await act(async () => { zoomButton.props.onClick() })
-    await new Promise(done => setTimeout(done, 60))
-    const editButton = findByText('编辑')
-    if (editButton !== undefined) {
-      await act(async () => { editButton.props.onClick() })
-      await new Promise(done => setTimeout(done, 60))
+  // ③a 纸面放大预览（MaterialDialog）→ 编辑 → 关闭：真实覆盖 MaterialDialog 双模式。
+  const paperPreview = renderer.root.findAll(node =>
+    node.props?.title === '放大预览（可编辑）'
+    && typeof node.props?.onClick === 'function')[0]
+  if (paperPreview === undefined) {
+    warnings.push('准备页没有渲染出可点击的纸面预览（PaperPreview）')
+  } else {
+    await act(async () => { paperPreview.props.onClick() })
+    await new Promise(done => setTimeout(done, 40))
+    const dialogBeforeEdit = JSON.stringify(renderer.toJSON())
+    if (!dialogBeforeEdit.includes('工作经历') || !dialogBeforeEdit.includes('O(N * M)')) {
+      warnings.push('MaterialDialog 预览态没有正确渲染简历 Markdown')
     }
-    const cancelButton = findByText('取消')
-    if (cancelButton !== undefined) {
-      await act(async () => { cancelButton.props.onClick() })
-      await new Promise(done => setTimeout(done, 60))
+    const editButton = findByText('编辑')
+    if (editButton === undefined) {
+      warnings.push('MaterialDialog 缺少「编辑」切换按钮')
+    } else {
+      await act(async () => { editButton.props.onClick() })
+      await new Promise(done => setTimeout(done, 40))
+    }
+    const closeButton = findByText('关闭')
+    if (closeButton === undefined) {
+      warnings.push('MaterialDialog 缺少「关闭」按钮')
+    } else {
+      await act(async () => { closeButton.props.onClick() })
+      await new Promise(done => setTimeout(done, 40))
     }
   }
 
@@ -243,7 +405,7 @@ async function main() {
   const liveNodes = renderer.toJSON()
   const nodeCount = countNodes(liveNodes)
 
-  // ③b 三个页签都点一遍：报告页的代码路径只有点开才会跑到。
+  // ③b 报告页签：真实覆盖 ReportView 与 Markdown（表格 / 代码块 / 有序列表 / 分割线）。
   const reportStarted = Date.now()
   const reportTab = findTab('报告')
   if (reportTab !== undefined) {
@@ -252,23 +414,29 @@ async function main() {
   }
   const reportRenderMs = Date.now() - reportStarted
   const reportHtml = JSON.stringify(renderer.toJSON())
-  if (!reportHtml.includes('面试后分析') && !reportHtml.includes('还没有报告')) {
-    warnings.push('报告页签点开后没有渲染出报告区')
+  if (!reportHtml.includes('评估表') || !reportHtml.includes('细项评分') || !reportHtml.includes('function check(a, b)')) {
+    warnings.push('报告页签点开后没有完整渲染 ReportView 与 Markdown 正文')
   }
 
-  // ③c 设置页（批次 B 新增）：同样只看"能不能渲染出来"。
+  // ③c 设置页签：真实覆盖 SettingsView（含有效配置同步与复刻参考音频框）。
   const settingsTab = findTab('设置')
   if (settingsTab !== undefined) {
     await act(async () => { settingsTab.props.onClick() })
     await new Promise(done => setTimeout(done, 80))
     const settingsHtml = JSON.stringify(renderer.toJSON())
-    if (!settingsHtml.includes('设置') && !settingsHtml.includes('数据在哪')) {
-      warnings.push('设置页签点开后没有渲染出设置区')
+    if (!settingsHtml.includes('语音识别')
+      || !settingsHtml.includes('语音播报')
+      || !settingsHtml.includes('参考音频路径')
+      || !settingsHtml.includes('面试间保护')) {
+      warnings.push('设置页签点开后没有真实渲染出 SettingsView 表单区')
     }
   }
 
-  // ④ 轮询一次：**revision 相同**，渲染次数不得增加。
-  // 面试中的轮询间隔是 1.5 秒，所以要真的等过这个间隔才测得到。
+  // ④ 切回「面试中」等待一次 1.5s 轮询：**revision 相同**，渲染次数不得增加。
+  if (liveTab !== undefined) {
+    await act(async () => { liveTab.props.onClick() })
+    await new Promise(done => setTimeout(done, 40))
+  }
   const rendersBefore = renderCount
   await act(async () => {
     await new Promise(done => setTimeout(done, 1800))
