@@ -13,12 +13,18 @@
  *  3. **只返回音频，不落盘**——大对象不进内存常驻是纪律。
  */
 import { createHash, randomUUID } from 'node:crypto'
+import { VoiceWebSocket } from '../ws-client.js'
 
 /** 微软朗读接口的固定客户端令牌（公开常量）。 */
 const TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
 
 /** DRM 令牌里要带一个 Chromium 版本号。 */
 const CHROMIUM_VERSION = '130.0.2849.68'
+
+const HEADERS = {
+  Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
+  'User-Agent': `Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/${CHROMIUM_VERSION}`,
+}
 
 /** 一次合成最多等多久。 */
 const TIMEOUT_MS = 25000
@@ -39,10 +45,11 @@ const OUTPUT_FORMAT = 'audio-24khz-48kbitrate-mono-mp3'
  * @returns {string}
  */
 export function edgeFailure(baseUrl = '') {
-  const entry = failureMemo.get(`edge::${baseUrl}`)
+  const key = baseUrl.trim()
+  const entry = failureMemo.get(key)
   if (entry === undefined) return ''
   if (Date.now() - entry.at > FAILURE_TTL_MS) {
-    failureMemo.delete(`edge::${baseUrl}`)
+    failureMemo.delete(key)
     return ''
   }
   return entry.reason
@@ -55,36 +62,35 @@ export function edgeFailure(baseUrl = '') {
  * @returns {Promise<{ok: boolean, audioBase64?: string, mimeType?: string, reason?: string}>}
  */
 export async function synthesizeWithEdge(options) {
-  const voice = options.voice === '' ? 'zh-CN-XiaoxiaoNeural' : options.voice
+  const voice = String(options.voice ?? '').trim() || 'zh-CN-XiaoxiaoNeural'
+  const language = /^[a-z]{2,3}-(?:[a-z]{4}-)?(?:[a-z]{2}|\d{3})(?=-)/i.exec(voice)?.[0] ?? 'zh-CN'
   const text = String(options.text ?? '').trim()
   if (text === '') return { ok: false, reason: '没有要合成的文本。' }
 
-  const WebSocketCtor = globalThis.WebSocket
-  if (typeof WebSocketCtor !== 'function') {
-    return { ok: false, reason: '这个宿主没有 WebSocket，Edge 音色这条链路不可用。' }
-  }
+  if (options.signal?.aborted) return { ok: false, reason: '语音合成已取消。' }
 
-  const url = endpointUrl(options.baseUrl)
   const chunks = []
   const result = await new Promise(resolve => {
     let settled = false
     let socket
+    const onAbort = () => finish({ ok: false, reason: '语音合成已取消。' })
     const finish = value => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { socket?.close() } catch { /* 已经关了 */ }
+      options.signal?.removeEventListener('abort', onAbort)
+      socket?.close()
       resolve(value)
     }
     const timer = setTimeout(() => finish({ ok: false, reason: `Edge 语音服务超时（${TIMEOUT_MS}ms）` }), TIMEOUT_MS)
 
     try {
-      socket = new WebSocketCtor(url)
+      socket = new VoiceWebSocket(endpointUrl(options.baseUrl), { headers: HEADERS })
     } catch (error) {
       finish({ ok: false, reason: `连不上 Edge 语音服务：${messageOf(error)}` })
       return
     }
-    socket.binaryType = 'arraybuffer'
+    options.signal?.addEventListener('abort', onAbort, { once: true })
 
     socket.addEventListener('open', () => {
       try {
@@ -94,11 +100,11 @@ export async function synthesizeWithEdge(options) {
           + 'Path:speech.config\r\n\r\n'
           + JSON.stringify({ context: { synthesis: { audio: { metadataoptions: { sentenceBoundaryEnabled: 'false', wordBoundaryEnabled: 'false' }, outputFormat: OUTPUT_FORMAT } } } }),
         )
-        const ssml = `X-RequestId:${randomUUID()}\r\n`
+        const ssml = `X-RequestId:${randomUUID().replaceAll('-', '')}\r\n`
           + 'Content-Type:application/ssml+xml\r\n'
-          + `X-Timestamp:${new Date().toString()}Z\r\n`
+          + `X-Timestamp:${new Date().toString()}\r\n`
           + 'Path:ssml\r\n\r\n'
-          + `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='zh-CN'>`
+          + `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${language}'>`
           + `<voice name='${escapeXml(voice)}'>`
           + `<prosody pitch='+0Hz' rate='${ratePercent(options.rate)}' volume='+0%'>${escapeXml(text)}</prosody>`
           + '</voice></speak>'
@@ -123,23 +129,24 @@ export async function synthesizeWithEdge(options) {
         const buffer = Buffer.from(data)
         const headerLength = buffer.readUInt16BE(0)
         const header = buffer.subarray(2, 2 + headerLength).toString('utf8')
-        if (header.includes('Path:audio')) chunks.push(buffer.subarray(2 + headerLength))
+        if (header.includes('Path:audio') && buffer.length > 2 + headerLength) chunks.push(buffer.subarray(2 + headerLength))
       } catch {
         // 帧格式不认识就丢掉这一帧——不因为一帧坏掉放弃整段。
       }
     })
 
-    socket.addEventListener('error', () => {
-      finish({ ok: false, reason: 'Edge 语音服务拒绝连接（常见原因：该网络出口被 WAF 拦成 403）。' })
+    socket.addEventListener('error', ({ error }) => {
+      finish({ ok: false, reason: `Edge 语音服务连接失败：${messageOf(error)}` })
     })
     socket.addEventListener('close', event => {
-      if (event.code === 1000) return
-      finish({ ok: false, reason: `Edge 语音服务断开（code=${event.code}）。` })
+      finish({ ok: false, reason: `Edge 在 turn.end 之前断开（code=${event.code}）。` })
     })
   })
 
-  if (!result.ok && /403|WAF|拒绝连接/.test(result.reason ?? '')) {
-    failureMemo.set(`edge::${options.baseUrl ?? ''}`, { at: Date.now(), reason: result.reason ?? '' })
+  const key = (options.baseUrl ?? '').trim()
+  if (result.ok) failureMemo.delete(key)
+  if (!result.ok && /连接失败|断开|超时/.test(result.reason)) {
+    failureMemo.set(key, { at: Date.now(), reason: result.reason })
   }
   return result
 }

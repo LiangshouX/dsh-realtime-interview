@@ -12,6 +12,8 @@
  * 它是"配了就能用"的一条路，**不是默认**：默认链路里没有它，除非用户
  * 配了 `ttsProvider: minimax` 或给了 MiniMax 的凭据。
  */
+import { stripVersionSegment } from '../http-asr.js'
+import { redactSecret } from '../redact.js'
 
 const TIMEOUT_MS = 90000
 
@@ -59,7 +61,7 @@ export async function synthesizeWithMinimax(options) {
     if (!response.ok) {
       return {
         ok: false,
-        reason: `MiniMax TTS 返回 HTTP ${response.status}：${raw.slice(0, 300)}`,
+        reason: `MiniMax TTS 返回 HTTP ${response.status}：${redactSecret(raw, options.apiKey).slice(0, 300)}`,
         hint: hintForStatus(response.status),
       }
     }
@@ -69,7 +71,7 @@ export async function synthesizeWithMinimax(options) {
     } catch {
       return {
         ok: false,
-        reason: `MiniMax TTS 返回的不是 JSON：${raw.slice(0, 200)}`,
+        reason: `MiniMax TTS 返回的不是 JSON：${redactSecret(raw, options.apiKey).slice(0, 200)}`,
         hint: '端点可能不是 MiniMax：检查端点是否指向 api.minimaxi.com（国内）或 api.minimax.io（海外）。',
       }
     }
@@ -135,7 +137,7 @@ export function resolveGroupId(explicit) {
  * @param {string} groupId
  */
 export function endpointFor(baseUrl, groupId = '') {
-  const endpoint = joinEndpoint(baseUrl, '/v1/t2a_v2')
+  const endpoint = joinEndpoint(stripVersionSegment(String(baseUrl ?? '')), '/v1/t2a_v2')
   if (groupId === '') return endpoint
   return `${endpoint}${endpoint.includes('?') ? '&' : '?'}GroupId=${encodeURIComponent(groupId)}`
 }

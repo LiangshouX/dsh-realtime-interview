@@ -24,7 +24,22 @@
  * 按**模型 id** 精确匹配的系统音色表。
  * 键是模型 id（与 TTS 请求里的 model 一致），值是该模型支持的音色。
  */
+const COSYVOICE_V3_VOICES = [
+  { id: 'longanyang', label: '龙安洋（男）', gender: 'male' },
+  { id: 'longanhuan', label: '龙安欢（女）', gender: 'female' },
+]
+
 export const MODEL_VOICES = {
+  'cosyvoice-v3-plus': COSYVOICE_V3_VOICES,
+  'cosyvoice-v3-flash': [
+    ...COSYVOICE_V3_VOICES,
+    { id: 'longhuhu_v3', label: '龙呼呼' },
+    { id: 'longxiaochun_v3', label: '龙小淳' },
+    { id: 'longxiaoxia_v3', label: '龙小夏' },
+    { id: 'longlaotie_v3', label: '龙老铁' },
+    { id: 'longshuo_v3', label: '龙硕' },
+    { id: 'longshu_v3', label: '龙书' },
+  ],
   "qwen-audio-3.0-tts-plus": [
     { id: "longanlingxin", label: "龙安灵心（女）", gender: "female" },
     { id: "longanlufeng", label: "龙安鲁风（男）", gender: "male" },
@@ -264,6 +279,14 @@ export function defaultVoiceForModel(model) {
   const m = String(model ?? '').trim()
   const list = MODEL_VOICES[m]
   return Array.isArray(list) && list.length > 0 ? list[0].id : ''
+}
+
+/** Use the model's default when a saved or requested voice belongs to another model. */
+export function resolveModelVoice(model, requestedVoice) {
+  const voice = String(requestedVoice ?? '').trim()
+  const { known, voices } = voicesFor(model)
+  if (!known || voices.some(item => item.id === voice)) return voice
+  return voices[0].id
 }
 
 /** 给面板的整张表（随设置快照下发，前端不硬编码）。 */

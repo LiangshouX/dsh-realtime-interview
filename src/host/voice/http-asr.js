@@ -24,8 +24,7 @@
  * 或者用户就是想用自己的识别端点。
  */
 import { resolveSecret } from './credentials.js'
-import { firstString, hostSelection, hostService } from './host.js'
-import { ASR_AUTO_ORDER, ASR_PROVIDERS, protocolLabel } from './presets.js'
+import { ASR_AUTO_ORDER, ASR_PROVIDERS, normalizeProviderId, protocolLabel } from './presets.js'
 import { redactSecret } from './redact.js'
 
 /** 语音配置的有效值：配置文件 > 面板设置 > 默认（见 InterviewService.voiceConfig）。 */
@@ -40,45 +39,35 @@ async function voiceConfigOf(service) {
 const REQUEST_TIMEOUT_MS = 120000
 
 /**
- * 各协议默认的凭据名。
- *
- * **不能只有一个全局默认。** 上一版在没配 `asrApiKeyEnv` 时一律去找
- * `MINIMAX_API_KEY`，于是选了 OpenAI 兼容网关也永远报"MINIMAX_API_KEY 未配置"。
- * 默认凭据名必须跟协议/预设走。
- */
-const DEFAULT_KEY_ENVS = {
-  'minimax': 'MINIMAX_API_KEY',
-  'openai': 'OPENAI_API_KEY',
-  'chat-audio': 'MIMO_API_KEY',
-  'dashscope-asr': 'DASHSCOPE_API_KEY',
-}
-
-/**
  * Resolve the effective HTTP ASR configuration **including the secret**.
  *
- * `auto` 会按预设表顺序逐个试：宿主继承的端点 → 预设供应商（Token Plan /
- * 直连）→ OpenAI 兼容。第一个拿到凭据且端点合法的就是它；全都不可用时
- * 把每条具体原因拼起来交回面板，而不是一句「识别不可用」。
+ * `auto` 按预设表顺序选第一个端点和凭据齐备的服务。
  *
  * @param {import('../service.js').InterviewService} service
+ * @param {object} [config]
  * @returns {Promise<object>}
  */
-export async function resolveHttpAsr(service) {
-  const config = await voiceConfigOf(service)
-  const host = await readHostProvider(service.ctx)
+export async function resolveHttpAsr(service, config) {
+  for await (const settings of httpAsrCandidates(service, config)) return settings
+}
+
+/** Lazily resolve candidates so later credentials are read only when needed. */
+async function* httpAsrCandidates(service, config) {
+  config ??= await voiceConfigOf(service)
   const language = config.asrLanguage ?? 'zh'
-  const explicit = typeof config.asrProvider === 'string' ? config.asrProvider.trim().toLowerCase() : 'auto'
+  const explicit = normalizeProviderId('asr', config.asrProvider)
 
   if (explicit === 'none') {
-    return {
+    yield {
       mode: 'none',
       source: 'config',
       reason: '配置里明确关闭了服务端识别（asrProvider: none）。',
       language,
     }
+    return
   }
   if (explicit === 'browser' || explicit === 'host') {
-    return {
+    yield {
       mode: 'browser',
       source: 'config',
       reason: explicit === 'browser'
@@ -86,44 +75,25 @@ export async function resolveHttpAsr(service) {
         : '配置里指定只用宿主语音服务（asrProvider: host），插件自己不走服务端识别。',
       language,
     }
+    return
   }
 
-  // 显式选了一个预设：只试它。**不偷偷换别家**——用户配 A 却跑在 B 上，
-  // 没人能解释为什么结果不一样。未知 id（老配置文件）按 auto 处理，
-  // 否则会变成一个永远失败的哑链路。
-  const known = ASR_PROVIDERS[explicit] !== undefined
-  const auto = explicit === 'auto' || !known
-  const attempts = auto
-    ? autoCandidates(host)
-    : [{ kind: 'preset', id: explicit }]
+  const auto = explicit === 'auto'
+  const candidates = auto ? ASR_AUTO_ORDER : [explicit]
 
   const failures = []
-  for (const attempt of attempts) {
-    const result = await resolveOne(service, config, host, language, attempt, { auto })
-    if (result.ok) return result.value
-    failures.push(result.reason)
+  for (const id of candidates) {
+    const result = await resolveOne(service, config, language, id, auto)
+    if (result.ok) yield result.value
+    else failures.push(result.reason)
   }
 
-  return {
+  yield {
     mode: 'browser',
     source: 'none',
     reason: `${failures.length === 0 ? '没有可用的服务端识别。' : failures.join('；')}，已回落到浏览器识别。`,
     language,
   }
-}
-
-/**
- * `auto` 的候选顺序：宿主继承 → 预设表顺序 → 配置里的自定义端点。
- *
- * @param {{provider: string, model: string, baseUrl: string, apiKey: string}} host
- * @param {object} config
- * @returns {Array<{kind: 'host'|'preset', id?: string}>}
- */
-export function autoCandidates(host) {
-  const list = []
-  if (host.baseUrl !== '' || host.apiKey !== '') list.push({ kind: 'host' })
-  for (const id of ASR_AUTO_ORDER) list.push({ kind: 'preset', id })
-  return list
 }
 
 /**
@@ -139,47 +109,34 @@ export async function describeHttpAsr(service) {
 }
 
 /**
- * Resolve one candidate (host-inherited or one preset) including its secret.
+ * Resolve one preset including its secret.
  *
  * @param {import('../service.js').InterviewService} service
  * @param {object} config
- * @param {{provider: string, model: string, baseUrl: string, apiKey: string}} host
  * @param {string} language
- * @param {{kind: 'host'|'preset', id?: string}} attempt
- * @param {{auto?: boolean}} [options]
+ * @param {string} id
+ * @param {boolean} auto
  * @returns {Promise<{ok: true, value: object} | {ok: false, reason: string}>}
  */
-async function resolveOne(service, config, host, language, attempt, options = {}) {
-  const preset = attempt.kind === 'preset' ? ASR_PROVIDERS[attempt.id] : undefined
-  const hostMode = attempt.kind === 'host'
+async function resolveOne(service, config, language, id, auto) {
+  if (!Object.hasOwn(ASR_PROVIDERS, id)) return { ok: false, reason: '配置了未知识别服务' }
+  const preset = ASR_PROVIDERS[id]
   const explicitBase = typeof config.asrBaseUrl === 'string' ? config.asrBaseUrl.trim() : ''
   const explicitModel = typeof config.asrModel === 'string' ? config.asrModel.trim() : ''
   const explicitEndpoint = typeof config.asrEndpoint === 'string' ? config.asrEndpoint.trim() : ''
-  const label = hostMode ? '宿主语音识别' : (preset?.label ?? `未知识别服务 ${attempt.id}`)
+  const label = preset.label
 
   // 预设供应商是**配好的一对**：端点、协议、模型都锁死。允许随手改端点正是
   // 「看起来填对了却一直失败」的来源。要自定义就选「OpenAI 兼容 · 自定义端点」。
-  const locked = preset?.locked === true
-  const protocol = hostMode
-    ? pickProtocol('', host.baseUrl, host.provider, '')
-    : (preset?.protocol ?? pickProtocol(explicitBase !== '' ? 'auto' : String(config.asrProvider ?? ''), explicitBase, host.provider, host.baseUrl))
-  const baseUrl = hostMode
-    ? host.baseUrl
-    : (locked
-      ? (preset?.baseUrl ?? '')
-      : (explicitBase !== '' ? explicitBase : (preset?.baseUrl ?? '')))
-  const model = hostMode
-    ? (explicitModel !== '' ? explicitModel : (host.model !== '' ? host.model : defaultModel(protocol)))
-    : (locked
-      ? (preset?.model ?? defaultModel(protocol))
-      : (explicitModel !== '' ? explicitModel : (preset?.model ?? defaultModel(protocol))))
+  const locked = preset.locked === true
+  const { protocol } = preset
+  const baseUrl = locked ? preset.baseUrl : explicitBase || preset.baseUrl
+  const model = locked ? preset.model : explicitModel || preset.model
 
   if (baseUrl === '') {
     return {
       ok: false,
-      reason: hostMode
-        ? `宿主 provider ${host.provider || '（未指定）'} 没有给出可用的端点（baseUrl）`
-        : `「${label}」还没有填端点`,
+      reason: `「${label}」还没有填端点`,
     }
   }
 
@@ -192,25 +149,21 @@ async function resolveOne(service, config, host, language, attempt, options = {}
     }
   }
 
-  const envName = typeof config.asrApiKeyEnv === 'string' && config.asrApiKeyEnv.trim() !== ''
-    ? config.asrApiKeyEnv.trim()
-    : (preset?.apiKeyEnv || defaultKeyEnv(protocol))
+  const useConfiguredKey = !(auto && locked)
+  const configuredEnv = typeof config.asrApiKeyEnv === 'string' ? config.asrApiKeyEnv.trim() : ''
+  const envName = (useConfiguredKey && configuredEnv) || preset.apiKeyEnv
   // 明文 key 只属于「用户点名的那一条链路」。auto 里把同一把 key 分发给所有
   // 预设供应商，会让第一家（Qwen）拿着别家的 key 先跑，结果是
   // 「明明配了 MiMo 却报 Qwen 401」。所以：显式选择时认明文 key；
   // auto 只给 OpenAI 兼容这类自定端点使用。
-  const literalKey = options.auto === true && locked ? '' : (typeof config.asrApiKey === 'string' ? config.asrApiKey : '')
-  const credential = await resolveSecret(service.ctx, {
-    literal: literalKey,
+  const credential = await resolveSecret(service?.ctx, {
+    literal: useConfiguredKey ? config.asrApiKey : undefined,
     envName,
-    hostValue: host.apiKey,
   })
   if (credential.value === '') {
     return {
       ok: false,
-      reason: hostMode
-        ? `宿主在用 ${host.provider || protocol}，但插件没有拿到它的识别凭据（${envName} 未配置）`
-        : `「${label}」没有拿到凭据（${envName} 未配置）`,
+      reason: `「${label}」没有拿到凭据（${envName} 未配置）`,
     }
   }
 
@@ -223,16 +176,14 @@ async function resolveOne(service, config, host, language, attempt, options = {}
       apiKey: credential.value,
       model,
       protocol,
-      protocolLabel: protocolLabel(protocol),
-      provider: hostMode ? (host.provider || protocol) : (preset?.id ?? protocol),
+      protocolLabel: protocolLabel(protocol, 'asr'),
+      provider: preset.id,
       label,
       baseUrl,
       groupId,
-      reason: hostMode
-        ? `继承 DSH 宿主的 ${host.provider || protocol} 配置（凭据来自 ${credential.detail}）。`
-        : credential.source === 'config'
-          ? `使用插件配置里的服务端识别（${label}）。`
-          : `使用 ${label}；凭据来自 ${credential.detail}。`,
+      reason: credential.source === 'config'
+        ? `使用插件配置里的服务端识别（${label}）。`
+        : `使用 ${label}；凭据来自 ${credential.detail}。`,
       language,
     },
   }
@@ -249,25 +200,12 @@ async function resolveOne(service, config, host, language, attempt, options = {}
  */
 export function pickProtocol(explicitProvider, explicitBase, hostProvider, hostBase) {
   const name = String(explicitProvider ?? '').toLowerCase()
-  if (ASR_PROVIDERS[name] !== undefined) return ASR_PROVIDERS[name].protocol
+  if (Object.hasOwn(ASR_PROVIDERS, name)) return ASR_PROVIDERS[name].protocol
   const haystack = `${explicitProvider} ${explicitBase} ${hostProvider} ${hostBase}`.toLowerCase()
   if (haystack.includes('minimax')) return 'minimax'
   if (haystack.includes('xiaomimimo')) return 'chat-audio'
   if (haystack.includes('dashscope') || haystack.includes('maas.qianwenaiapi') || haystack.includes('maas.aliyuncs')) return 'dashscope-asr'
   return 'openai'
-}
-
-/** The default model for a protocol. */
-function defaultModel(protocol) {
-  if (protocol === 'minimax') return 'asr-1.0'
-  if (protocol === 'chat-audio') return 'mimo-v2.5-asr'
-  if (protocol === 'dashscope-asr') return 'qwen-audio-3.0-asr-flash'
-  return 'whisper-1'
-}
-
-/** The default credential name for a protocol. */
-function defaultKeyEnv(protocol) {
-  return DEFAULT_KEY_ENVS[protocol] ?? 'OPENAI_API_KEY'
 }
 
 /**
@@ -335,70 +273,42 @@ export function joinEndpoint(baseUrl, path) {
 }
 
 /**
- * Read whatever the host is willing to tell us about its LLM provider.
- *
- * **已从装机包里读实的限制（别再假设）。** `ctx.llm.listProviders()` 的返回
- * 形状就是 `[{ id, name }]`——**没有 `baseUrl`、没有 `apiKey`、也没有
- * `apiKeyEnv`**。所以这里的字段读取只是"宿主愿意多给就多给"的尽力而为，
- * 在当前 DSH 版本上基本读不到东西。
- *
- * 含义：**"继承宿主的聊天 provider 当识别端点"这条路是不成立的**。
- * 真正可继承的只有**凭据名**（宿主 profile 里的 `apiKeyEnv` 是凭据引用，
- * 插件按同一个名字走 credentials seam 就能取到，见 `resolveSecret`）；
- * 端点与模型 id 必须由插件配置给出（或走协议默认值）。
- *
- * @param {any} ctx
- */
-export async function readHostProvider(ctx) {
-  const host = { provider: '', model: '', baseUrl: '', apiKey: '' }
-  if (ctx === undefined || ctx === null) return host
-
-  const selection = hostSelection(ctx)
-  host.provider = selection.provider
-  host.model = selection.model
-
-  const llm = hostService(ctx, 'llm')
-  let providers = []
-  try {
-    const raw = await llm?.listProviders?.()
-    providers = Array.isArray(raw) ? raw : []
-  } catch {
-    providers = []
-  }
-  const match = providers.find(entry => entry?.id === host.provider) ?? providers[0]
-  if (match !== undefined) {
-    if (host.provider === '') host.provider = typeof match.id === 'string' ? match.id : ''
-    host.baseUrl = firstString(match, ['baseUrl', 'base_url', 'baseURL', 'apiBase', 'api_base', 'endpoint', 'url'])
-    host.apiKey = firstString(match, ['apiKey', 'api_key', 'key', 'token', 'secret'])
-  }
-  return host
-}
-
-/**
  * Transcribe one audio blob over HTTP.
  *
  * @param {import('../service.js').InterviewService} service
  * @param {{dataBase64: string, mimeType?: string, language?: string}} input
  * @param {AbortSignal} [signal]
+ * @param {object} [config]
  * @returns {Promise<object>}
  */
-export async function transcribeHttp(service, input = {}, signal = undefined) {
-  const settings = await resolveHttpAsr(service)
-  if (settings.mode !== 'server') {
-    return {
-      ok: false,
-      mode: settings.mode,
-      reason: settings.reason,
-      text: '',
-      warnings: [settings.reason],
-    }
-  }
-
+export async function transcribeHttp(service, input = {}, signal, config) {
   const buffer = Buffer.from(String(input.dataBase64 ?? ''), 'base64')
-  if (buffer.length === 0) {
-    return { ok: false, mode: 'server', reason: '音频数据是空的', text: '', warnings: ['音频数据是空的。'] }
+  const attempts = []
+  let lastFailure
+  for await (const settings of httpAsrCandidates(service, config)) {
+    if (settings.mode !== 'server') {
+      if (lastFailure) break
+      return {
+        ok: false, mode: settings.mode, reason: settings.reason, text: '', warnings: [settings.reason], attempts,
+      }
+    }
+    if (buffer.length === 0) {
+      return { ok: false, mode: 'server', reason: '音频数据是空的', text: '', warnings: ['音频数据是空的。'], attempts }
+    }
+    if (signal?.aborted) {
+      return { ok: false, mode: 'server', reason: '语音识别已取消。', text: '', warnings: [], attempts }
+    }
+    const result = await requestTranscription(settings, input, buffer, signal)
+    const { ok, reason, hint } = result
+    attempts.push({ mode: 'server', provider: settings.provider, ok, ...(ok ? {} : { reason, hint }) })
+    if (ok) return { ...result, attempts }
+    lastFailure = result
+    if (signal?.aborted) break
   }
+  return { ...lastFailure, attempts }
+}
 
+async function requestTranscription(settings, input, buffer, signal) {
   const language = typeof input.language === 'string' && input.language !== '' ? input.language : settings.language
   const mimeType = typeof input.mimeType === 'string' && input.mimeType !== '' ? input.mimeType : 'audio/wav'
   const timeout = new AbortController()
@@ -415,7 +325,7 @@ export async function transcribeHttp(service, input = {}, signal = undefined) {
     return {
       ok: true,
       mode: 'server',
-      text: outcome.text,
+      text: redactSecret(outcome.text, settings.apiKey),
       provider: settings.provider,
       label: settings.label,
       model: settings.model,
@@ -425,14 +335,17 @@ export async function transcribeHttp(service, input = {}, signal = undefined) {
       warnings: [],
     }
   } catch (error) {
-    const aborted = error && error.name === 'AbortError'
-    const reason = aborted ? `识别超时（${REQUEST_TIMEOUT_MS}ms）` : `识别请求失败：${error && error.message ? error.message : String(error)}`
+    const cancelled = signal?.aborted === true
+    const timedOut = timeout.signal.aborted
+    const detail = redactSecret(error?.message ?? error, settings.apiKey)
+    const reason = cancelled ? '语音识别已取消。'
+      : timedOut ? `识别超时（${REQUEST_TIMEOUT_MS}ms）` : `识别请求失败：${detail}`
     return {
       ok: false,
       mode: 'server',
       reason,
       text: '',
-      hint: aborted
+      hint: timedOut
         ? '网络慢或端点不可达：检查网络/代理，或先用浏览器识别 + 键盘输入。'
         : hintForStatus(0, settings),
       warnings: [reason],
@@ -524,7 +437,7 @@ async function postChatAudio(settings, input, signal) {
   } catch {
     return { ok: false, result: emptyText(settings, raw) }
   }
-  const providerFailure = embeddedError(parsed)
+  const providerFailure = redactSecret(embeddedError(parsed), settings.apiKey)
   if (providerFailure !== '') {
     return {
       ok: false,
@@ -586,16 +499,17 @@ async function postDashScopeAsr(settings, input, signal) {
   }
   // DashScope 的同步接口在 200 里也可能带业务错误码。
   if (parsed?.code !== undefined && parsed?.code !== null && parsed?.output === undefined) {
-    const message = typeof parsed.message === 'string' ? parsed.message : JSON.stringify(parsed).slice(0, 200)
+    const code = redactSecret(parsed.code, settings.apiKey)
+    const message = redactSecret(typeof parsed.message === 'string' ? parsed.message : raw, settings.apiKey).slice(0, 200)
     return {
       ok: false,
       result: {
         ok: false,
         mode: 'server',
-        reason: `${settings.label} 拒绝了请求（${parsed.code}）：${message}`,
+        reason: `${settings.label} 拒绝了请求（${code}）：${message}`,
         text: '',
         hint: hintForStatus(200, settings),
-        warnings: [`${parsed.code}: ${message}`],
+        warnings: [`${code}: ${message}`],
       },
     }
   }
@@ -612,26 +526,29 @@ async function postDashScopeAsr(settings, input, signal) {
 /** A failed HTTP response, as a transcription result. */
 function failure(settings, status, raw) {
   // **网关可能在错误体里回显 Authorization。** 出口统一擦掉凭据值。
-  const detail = redactSecret(raw.slice(0, 300), settings.apiKey)
+  const detail = redactSecret(raw, settings.apiKey).slice(0, 300)
+  const reason = `${settings.label} 返回 HTTP ${status}${detail === '' ? '' : '：' + detail}`
   return {
     ok: false,
     mode: 'server',
-    reason: `${settings.label} 返回 HTTP ${status}`,
+    reason,
     text: '',
     hint: hintForStatus(status, settings),
-    warnings: [`${settings.label} 返回 HTTP ${status}：${detail}`],
+    warnings: [reason],
   }
 }
 
 /** A 200 response that carries no text. */
 function emptyText(settings, raw) {
+  const detail = redactSecret(raw, settings.apiKey).slice(0, 200)
+  const reason = `${settings.label} 没有返回文字${detail === '' ? '' : '：' + detail}`
   return {
     ok: false,
     mode: 'server',
-    reason: `${settings.label} 没有返回文字`,
+    reason,
     text: '',
     hint: `服务返回了 200 但没有文字：可能是空录音、协议不匹配（${settings.protocolLabel}），或模型不是识别模型。先用键盘继续面试，再核对所选预设。`,
-    warnings: [`${settings.label} 返回的内容里没有文字字段：${raw.slice(0, 200)}`],
+    warnings: [reason],
   }
 }
 
@@ -727,7 +644,7 @@ function audioMime(mimeType) {
 function languageHints(language) {
   const value = typeof language === 'string' ? language.trim().toLowerCase() : ''
   if (value === '' || value === 'auto') return []
-  return /^[a-z]{2,3}(-[a-z]{2,4})?$/.test(value) ? [value] : []
+  return /^[a-z]{2,3}(-[a-z]{2,4})?$/.test(value) ? [value.split('-')[0]] : []
 }
 
 /**
@@ -736,7 +653,8 @@ function languageHints(language) {
  * @param {string|undefined} mimeType
  */
 function audioFilename(mimeType) {
-  const type = typeof mimeType === 'string' ? mimeType : ''
+  const type = typeof mimeType === 'string' ? mimeType.toLowerCase().split(';', 1)[0] : ''
+  if (type.includes('webm')) return 'audio.webm'
   if (/mp4|m4a/.test(type)) return 'audio.m4a'
   if (/mpeg|mp3/.test(type)) return 'audio.mp3'
   if (/wav/.test(type)) return 'audio.wav'

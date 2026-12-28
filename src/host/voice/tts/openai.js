@@ -6,6 +6,7 @@
  *
  * 注意它和 MiMo 的 `chat/completions` 形状**不兼容**——那种走 `chat-audio.js`。
  */
+import { redactSecret } from '../redact.js'
 
 /** How long one synthesis request may take. */
 const TIMEOUT_MS = 60000
@@ -46,30 +47,31 @@ export async function synthesizeWithOpenAi(options) {
       signal: options.signal === undefined ? controller.signal : AbortSignal.any([options.signal, controller.signal]),
     })
     if (!response.ok) {
-      const detail = (await response.text()).slice(0, 200)
+      const detail = redactSecret(await response.text(), options.apiKey).slice(0, 200)
       return {
         ok: false,
         reason: `/audio/speech 返回 HTTP ${response.status}：${detail}`,
         hint: hintForStatus(response.status),
       }
     }
-    const contentType = response.headers.get('content-type') ?? ''
+    const contentType = (response.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
+    if (!/^audio\/[a-z0-9.+-]+$/.test(contentType)) {
+      const detail = redactSecret(await response.text(), options.apiKey).slice(0, 200)
+      return {
+        ok: false,
+        reason: `语音服务返回的不是音频（Content-Type: ${contentType || '缺失'}）${detail === '' ? '' : '：' + detail}`,
+        hint: '确认 baseUrl 指向兼容端点，且模型支持 /audio/speech。',
+      }
+    }
     const buffer = Buffer.from(await response.arrayBuffer())
     if (buffer.length === 0) {
       return { ok: false, reason: '语音服务返回了空响应。', hint: '换一个模型或网关再试；也可以改用百度朗读（免密钥）。' }
     }
-    // 有些网关出错时也回 200，但回的是 JSON 错误体——按内容判断，别当音频。
-    if (/json/i.test(contentType)) {
-      return {
-        ok: false,
-        reason: `语音服务返回的不是音频：${buffer.toString('utf8').slice(0, 200)}`,
-        hint: '端点返回 JSON 说明路径或模型不对：确认 baseUrl 指向 /v1，且模型支持 /audio/speech。',
-      }
-    }
     return {
       ok: true,
       audioBase64: buffer.toString('base64'),
-      mimeType: /wav/i.test(contentType) || options.format === 'wav' ? 'audio/wav' : 'audio/mpeg',
+      mimeType: /^audio\/(?:x-)?wav(?:e)?$/.test(contentType) ? 'audio/wav'
+        : contentType === 'audio/mp3' ? 'audio/mpeg' : contentType,
     }
   } catch (error) {
     const aborted = error?.name === 'AbortError'

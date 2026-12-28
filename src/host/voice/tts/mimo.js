@@ -16,6 +16,7 @@
  *
  * 音频格式只认 `wav` / `mp3`（`pcm` 是流式才用，这里不碰）。
  */
+import { redactSecret } from '../redact.js'
 
 /** How long one synthesis request may take. */
 const TIMEOUT_MS = 90000
@@ -43,7 +44,7 @@ export const MIMO_MODEL = {
  * @param {string} options.format
  * @param {string} options.text
  * @param {AbortSignal} [options.signal]
- * @returns {Promise<{ok: boolean, audioBase64?: string, mimeType?: string, reason?: string, detail?: object}>}
+ * @returns {Promise<{ok: boolean, audioBase64?: string, mimeType?: string, reason?: string, hint?: string}>}
  */
 export async function synthesizeWithMimo(options) {
   const model = options.model === '' ? MIMO_MODEL.PRESET : options.model
@@ -55,7 +56,7 @@ export async function synthesizeWithMimo(options) {
       return {
         ok: false,
         reason: `${model} 需要一段参考音频样本，但配置里没有 ttsReferenceAudio。`,
-        detail: { hint: '把一段 5–30 秒的干净人声（mp3 或 wav）路径填进 ttsReferenceAudio，或改用 mimo-v2.5-tts。' },
+        hint: '把一段 5–30 秒的干净人声（mp3 或 wav）路径填进 ttsReferenceAudio，或改用 mimo-v2.5-tts。',
       }
     }
     audio.voice = options.referenceAudioDataUri.trim()
@@ -65,7 +66,7 @@ export async function synthesizeWithMimo(options) {
       return {
         ok: false,
         reason: `${model} 需要音色描述文本，但配置里没有 ttsStyle。`,
-        detail: { hint: '在 ttsStyle 里写 1–4 句音色描述（性别与年龄、音色质感、情绪语气、语速节奏）。' },
+        hint: '在 ttsStyle 里写 1–4 句音色描述（性别与年龄、音色质感、情绪语气、语速节奏）。',
       }
     }
   } else {
@@ -98,7 +99,7 @@ export async function synthesizeWithMimo(options) {
     if (!response.ok) {
       return {
         ok: false,
-        reason: `MiMo TTS 返回 HTTP ${response.status}：${raw.slice(0, 300)}`,
+        reason: `MiMo TTS 返回 HTTP ${response.status}：${redactSecret(raw, options.apiKey).slice(0, 300)}`,
         hint: hintForStatus(response.status),
       }
     }
@@ -108,7 +109,7 @@ export async function synthesizeWithMimo(options) {
     } catch {
       return {
         ok: false,
-        reason: `MiMo TTS 返回的不是 JSON：${raw.slice(0, 200)}`,
+        reason: `MiMo TTS 返回的不是 JSON：${redactSecret(raw, options.apiKey).slice(0, 200)}`,
         hint: '端点可能不是 MiMo：检查端点是否指向 api.xiaomimimo.com/v1。',
       }
     }
@@ -180,6 +181,8 @@ export function shapeOf(model) {
  * @param {any} parsed
  */
 function providerFailure(parsed) {
+  const errorMessage = parsed?.error?.message
+  if (typeof errorMessage === 'string' && errorMessage.trim() !== '') return `MiMo TTS 拒绝了这个请求：${errorMessage}`
   const status = parsed?.base_resp?.status_code
   if (typeof status === 'number' && status !== 0) {
     const message = typeof parsed?.base_resp?.status_msg === 'string' ? parsed.base_resp.status_msg : '未知原因'

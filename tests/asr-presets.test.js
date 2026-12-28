@@ -131,6 +131,79 @@ test('auto 不会把一把明文 key 分发给所有预设供应商', async () =
   assert.equal(custom.endpoint, 'https://api.example.com/v1/audio/transcriptions')
 })
 
+test('auto 只向就绪的 ASR 预设发送各自凭据，失败后按预设顺位尝试', async () => {
+  const credentials = new Map([
+    ['DASHSCOPE_API_KEY', 'fake-qwen-key'],
+    ['MIMO_API_KEY', 'fake-mimo-key'],
+  ])
+  const config = { asrApiKeyEnv: 'MIMO_API_KEY', asrApiKey: 'ignored-literal-key' }
+  const service = { config, ctx: { get: name => name === 'credentials'
+    ? { resolve: async ref => ({ value: credentials.get(ref) }) }
+    : undefined } }
+  const called = []
+  const result = await withFetch(async (url, init) => {
+    const host = new URL(url).hostname
+    called.push(host)
+    if (host === 'dashscope.aliyuncs.com') {
+      assert.ok(init.headers.authorization === 'Bearer fake-qwen-key', 'Qwen 应当只收到自己的凭据')
+      return new Response('rejected fake-qwen-key', { status: 401 })
+    }
+    assert.ok(init.headers.authorization === 'Bearer fake-mimo-key', 'MiMo 应当只收到自己的凭据')
+    return Response.json({ choices: [{ message: { content: '识别成功' } }] })
+  }, () => transcribeAudio(service, { dataBase64: AUDIO }))
+  assert.deepEqual(called, ['dashscope.aliyuncs.com', 'api.xiaomimimo.com'])
+  assert.equal(result.text, '识别成功')
+  assert.deepEqual(result.attempts.map(attempt => [attempt.provider, attempt.ok]), [['qwen', false], ['mimo', true]])
+  assert.match(result.attempts[0].reason, /401.*rejected \*\*\*/)
+  for (const key of credentials.values()) assert.equal(JSON.stringify(result).includes(key), false)
+})
+
+test('OpenAI multipart 为 WebM 保留文件名与 MIME', async () => {
+  const result = await withFetch(async (_url, init) => {
+    const file = init.body.get('file')
+    assert.equal(file.name, 'audio.webm')
+    assert.equal(file.type, 'audio/webm;codecs=opus')
+    return Response.json({ text: 'WebM transcript' })
+  }, () => transcribeHttp(bare({
+    asrProvider: 'openai-custom', asrBaseUrl: 'https://asr.example/v1', asrApiKey: 'fake-openai-key',
+  }), { dataBase64: AUDIO, mimeType: 'audio/webm;codecs=opus' }))
+  assert.equal(result.text, 'WebM transcript')
+})
+
+test('DashScope language_hints 使用主语种码，auto 不发送提示', async () => {
+  const service = bare({ asrProvider: 'qwen', asrApiKey: 'fake-qwen-key' })
+  for (const [language, hints] of [['zh-CN', ['zh']], ['en-US', ['en']], ['auto', undefined]]) {
+    const result = await withFetch(async (_url, init) => {
+      assert.deepEqual(JSON.parse(init.body).parameters.language_hints, hints)
+      return Response.json({ output: { text: '语言提示' } })
+    }, () => transcribeHttp(service, { dataBase64: AUDIO, language }))
+    assert.equal(result.ok, true)
+  }
+})
+
+test('HTTP ASR 在请求异常、厂商业务错误和空文字响应中脱敏并保留详情', async () => {
+  const apiKey = 'fake-"asr"-key'
+  const detail = `invalid credential ${apiKey}`
+  const cases = [
+    ['mimo', async () => { throw new Error(detail) }, /请求失败.*invalid credential \*\*\*/],
+    ['mimo', async () => Response.json({ error: { message: detail } }), /拒绝.*invalid credential \*\*\*/],
+    ['qwen', async () => Response.json({ code: apiKey, message: detail }), /拒绝.*invalid credential \*\*\*/],
+    ['qwen', async () => Response.json({ code: 'InvalidApiKey', info: detail }), /InvalidApiKey.*invalid credential \*\*\*/],
+    ['qwen', async () => new Response('x'.repeat(185) + detail), /没有返回文字.*x/],
+    ['mimo', async () => Response.json({ echo: detail }), /没有返回文字.*invalid credential \*\*\*/],
+  ]
+  for (const [asrProvider, fetch, match] of cases) {
+    const result = await withFetch(fetch, () =>
+      transcribeHttp(bare({ asrProvider, asrApiKey: apiKey }), { dataBase64: AUDIO }))
+    assert.equal(result.ok, false)
+    const json = JSON.stringify(result)
+    for (const fragment of [apiKey, 'fake-\\', 'asr\\', 'fake-"']) {
+      assert.equal(json.includes(fragment), false, '响应及回落记录应当先脱敏再截取')
+    }
+    assert.match(result.reason, match)
+  }
+})
+
 test('旧 id minimax 仍解析到直连（api.minimax.cn），不会掉回浏览器', async () => {
   assert.equal(normalizeProviderId('asr', 'minimax'), 'minimax-cn')
   assert.equal(normalizeProviderId('tts', 'minimax'), 'minimax-cn')
@@ -147,6 +220,7 @@ test('新预设进得了白名单：面板保存不会再被枚举拒绝，旧 i
   }
   assert.equal(normalizeSetting('ttsProvider', 'dashscope-token-plan').ok, true)
   assert.equal(normalizeSetting('ttsProvider', 'mimo-token-plan').ok, true)
+  assert.equal(normalizeSetting('ttsProvider', 'minimax-io').ok, true)
   assert.equal(normalizeSetting('asrProvider', 'minimax').value, 'minimax-cn')
   // 值域与预设表同源：预设表里有几条 id，枚举就认几条。
   assert.deepEqual(

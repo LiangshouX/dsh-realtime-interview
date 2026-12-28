@@ -19,9 +19,9 @@
  * "有没有凭据、来自哪一层"。
  */
 import { hostAsrState, transcribeWithHost } from './host-asr.js'
-import { describeHttpAsr, resolveHttpAsr, transcribeHttp } from './http-asr.js'
+import { resolveHttpAsr, transcribeHttp } from './http-asr.js'
 import { hostService } from './host.js'
-import { asrProviderOf } from './presets.js'
+import { normalizeProviderId } from './presets.js'
 
 /** 语音配置的有效值：配置文件 > 面板设置 > 默认（见 InterviewService.voiceConfig）。 */
 async function voiceConfigOf(service) {
@@ -43,46 +43,36 @@ export const ASR_MODE = {
  * Resolve the chain **including secrets**, for the transcription call.
  *
  * @param {import('../service.js').InterviewService} service
+ * @param {object} [config]
  */
-export async function resolveAsr(service) {
-  const config = await voiceConfigOf(service)
-  const explicit = typeof config.asrProvider === 'string' ? config.asrProvider.trim().toLowerCase() : 'auto'
+export async function resolveAsr(service, config) {
+  config ??= await voiceConfigOf(service)
+  const explicit = normalizeProviderId('asr', config.asrProvider)
   const language = typeof config.asrLanguage === 'string' ? config.asrLanguage.trim() : ''
   const host = hostAsrState(service, { language })
-  const server = await resolveHttpAsr(service)
+  const server = await resolveHttpAsr(service, config)
+  const links = { explicit, language, host, server }
 
   if (explicit === 'none') {
-    return { mode: ASR_MODE.NONE, source: 'config', reason: '配置里明确关闭了语音识别（asrProvider: none）。', language, host, server }
+    return { ...links, mode: ASR_MODE.NONE, source: 'config', reason: '配置里明确关闭了语音识别（asrProvider: none）。' }
   }
   if (explicit === 'browser') {
-    return { mode: ASR_MODE.BROWSER, source: 'config', reason: '配置里指定只用浏览器识别（asrProvider: browser）。', language, host, server }
+    return { ...links, mode: ASR_MODE.BROWSER, source: 'config', reason: '配置里指定只用浏览器识别（asrProvider: browser）。' }
   }
-  if (explicit === 'host') {
+  if (explicit === 'host' || (explicit === 'auto' && host.available && host.ready)) {
     return host.available
-      ? { mode: ASR_MODE.HOST, source: 'host', reason: host.reason, language, host, server }
-      : { mode: ASR_MODE.BROWSER, source: 'none', reason: host.reason, language, host, server }
-  }
-  // 显式选了一个「服务端 · …」预设：只有它能用才走服务端，**不偷偷换别家**。
-  if (asrProviderOf(explicit) !== undefined) {
-    return server.mode === 'server'
-      ? { mode: ASR_MODE.SERVER, source: server.source, reason: server.reason, language, host, server }
-      : { mode: ASR_MODE.BROWSER, source: 'none', reason: server.reason, language, host, server }
+      ? { ...links, mode: ASR_MODE.HOST, source: 'host', reason: host.reason }
+      : { ...links, mode: ASR_MODE.BROWSER, source: 'none', reason: host.reason }
   }
 
-  // auto：宿主优先。
-  if (host.available) {
-    return { mode: ASR_MODE.HOST, source: 'host', reason: host.reason, language, host, server }
-  }
   if (server.mode === 'server') {
-    return { mode: ASR_MODE.SERVER, source: server.source, reason: server.reason, language, host, server }
+    return { ...links, mode: ASR_MODE.SERVER, source: server.source, reason: server.reason }
   }
   return {
+    ...links,
     mode: ASR_MODE.BROWSER,
     source: 'none',
-    reason: `${host.reason}${server.reason === undefined ? '' : ' ' + server.reason}`,
-    language,
-    host,
-    server,
+    reason: explicit === 'auto' ? `${host.reason} ${server.reason}` : server.reason,
   }
 }
 
@@ -94,7 +84,7 @@ export async function resolveAsr(service) {
 export async function describeAsr(service) {
   const resolved = await resolveAsr(service)
   const host = publicHost(resolved.host)
-  const server = await describeHttpAsr(service)
+  const server = publicServer(resolved.server)
   const hint = hintFor(resolved, host, server)
   return {
     mode: resolved.mode,
@@ -102,7 +92,7 @@ export async function describeAsr(service) {
     reason: resolved.reason,
     language: resolved.language,
     host,
-    server: publicServer(server),
+    server,
     ...(hint === '' ? {} : { hint }),
   }
 }
@@ -115,19 +105,22 @@ export async function describeAsr(service) {
  * @param {{signal?: AbortSignal}} [options]
  */
 export async function transcribeAudio(service, input = {}, options = {}) {
-  const resolved = await resolveAsr(service)
+  const config = await voiceConfigOf(service)
+  const resolved = await resolveAsr(service, config)
   const signal = options.signal
   const buffer = Buffer.from(String(input.dataBase64 ?? ''), 'base64')
   const language = typeof input.language === 'string' && input.language.trim() !== ''
     ? input.language.trim()
     : resolved.language
   const attempts = []
+  let lastServerResult
 
   if (buffer.length === 0) {
     return { ok: false, mode: resolved.mode, text: '', reason: '音频数据是空的。', warnings: ['音频数据是空的。'], attempts }
   }
 
   for (const candidate of candidateOrder(resolved)) {
+    if (signal?.aborted) break
     if (candidate === ASR_MODE.HOST) {
       const result = await transcribeWithHost(service, { buffer, language }, signal)
       attempts.push({
@@ -140,20 +133,16 @@ export async function transcribeAudio(service, input = {}, options = {}) {
       continue
     }
     if (candidate === ASR_MODE.SERVER) {
-      const result = await transcribeHttp(service, { ...input, language }, signal)
-      attempts.push({
-        mode: ASR_MODE.SERVER,
-        ok: result.ok,
-        ...(result.reason === undefined ? {} : { reason: result.reason }),
-        ...(result.hint === undefined ? {} : { hint: result.hint }),
-      })
+      const result = await transcribeHttp(service, { ...input, language }, signal, config)
+      attempts.push(...result.attempts)
       if (result.ok) return { ...result, attempts, language }
+      lastServerResult = result
     }
   }
 
-  const reason = attempts.length === 0
-    ? resolved.reason
-    : attempts.map(item => `${item.mode === ASR_MODE.HOST ? '宿主' : '服务端'}：${item.reason ?? '失败'}`).join('；')
+  const reason = signal?.aborted ? '语音识别已取消。'
+    : attempts.length === 0 ? (lastServerResult?.reason ?? resolved.reason)
+      : attempts.map(item => `${item.provider ?? (item.mode === ASR_MODE.HOST ? '宿主' : '服务端')}：${item.reason ?? '失败'}`).join('；')
   // 失败时把**最后一条具体出路**带出去：面板要能让用户知道下一步怎么做，
   // 而不是只说"失败了"。
   const lastHint = [...attempts].reverse().find(item => typeof item.hint === 'string' && item.hint !== '')?.hint
@@ -162,7 +151,7 @@ export async function transcribeAudio(service, input = {}, options = {}) {
     mode: resolved.mode === ASR_MODE.NONE ? ASR_MODE.NONE : ASR_MODE.BROWSER,
     text: '',
     reason,
-    hint: lastHint ?? '这一段没转出来。用键盘输入不受影响；面试照常进行。',
+    hint: lastServerResult?.hint ?? lastHint ?? '这一段没转出来。用键盘输入不受影响；面试照常进行。',
     warnings: [reason],
     attempts,
   }
@@ -171,25 +160,17 @@ export async function transcribeAudio(service, input = {}, options = {}) {
 /**
  * Which links to try, in order.
  *
- * 只有 `auto` 与显式 `host` 会回落到服务端；显式指定厂商时**不**偷偷换链路，
- * 否则用户配 A 却跑在 B 上，没人能解释为什么结果不一样。
+ * 只有自动模式能从宿主回落到服务端。
  *
  * @param {object} resolved
  * @returns {string[]}
  */
 function candidateOrder(resolved) {
-  const order = []
-  const hostUsable = resolved.host?.available === true
-  const serverUsable = resolved.server?.mode === 'server'
-  if (resolved.mode === ASR_MODE.NONE || resolved.mode === ASR_MODE.BROWSER) {
-    if (hostUsable) order.push(ASR_MODE.HOST)
-    if (serverUsable) order.push(ASR_MODE.SERVER)
-    return order
+  if (resolved.mode === ASR_MODE.NONE || resolved.mode === ASR_MODE.BROWSER) return []
+  if (resolved.explicit === 'auto' && resolved.mode === ASR_MODE.HOST && resolved.server?.mode === 'server') {
+    return [ASR_MODE.HOST, ASR_MODE.SERVER]
   }
-  order.push(resolved.mode)
-  if (resolved.mode === ASR_MODE.HOST && serverUsable) order.push(ASR_MODE.SERVER)
-  if (resolved.mode === ASR_MODE.SERVER && hostUsable) order.push(ASR_MODE.HOST)
-  return order
+  return [resolved.mode]
 }
 
 /** Only the host fields a panel may see. */

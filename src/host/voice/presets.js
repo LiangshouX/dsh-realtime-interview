@@ -69,15 +69,24 @@ export const PROTOCOL_LABELS = {
   'none': '已关闭',
 }
 
+const TTS_PROTOCOL_LABELS = {
+  'openai': 'OpenAI /audio/speech',
+  'minimax': 'MiniMax /v1/t2a_v2',
+  'chat-audio': 'chat/completions + audio',
+  'browser': '浏览器系统音色',
+}
+
 /**
  * 协议 → 人话名字。
  *
  * @param {string} protocol
+ * @param {'asr'|'tts'} [kind]
  * @returns {string}
  */
-export function protocolLabel(protocol) {
+export function protocolLabel(protocol, kind = 'asr') {
   const key = typeof protocol === 'string' ? protocol : ''
-  return PROTOCOL_LABELS[key] ?? key
+  const labels = kind === 'tts' && Object.hasOwn(TTS_PROTOCOL_LABELS, key) ? TTS_PROTOCOL_LABELS : PROTOCOL_LABELS
+  return Object.hasOwn(labels, key) ? labels[key] : key
 }
 
 /** Qwen TTS 的模型（Token Plan 只有 plus；官方百炼全系）。 */
@@ -89,6 +98,8 @@ const QWEN_TTS_MODELS = [
   { id: 'qwen-audio-3.0-tts-flash', label: 'Qwen-Audio 3.0 TTS Flash · 快（12 音色）' },
   { id: 'qwen-audio-3.1-tts-plus', label: 'Qwen-Audio 3.1 TTS Plus · 新旗舰（4 音色）' },
   { id: 'qwen-audio-3.1-tts-flash', label: 'Qwen-Audio 3.1 TTS Flash · 多语种（139 音色）' },
+  { id: 'cosyvoice-v3-flash', label: 'CosyVoice v3 Flash' },
+  { id: 'cosyvoice-v3-plus', label: 'CosyVoice v3 Plus' },
 ]
 
 /** MiMo TTS 的三种模型（同一个 chat/completions 适配器）。 */
@@ -384,7 +395,7 @@ export const TTS_PRESETS = [
     voice: 'longanlingxin',
     apiKeyEnv: 'DASHSCOPE_API_KEY',
     keyless: false,
-    notes: '官方百炼，四个 Qwen-Audio-TTS 模型都可用。音色按模型选，跨模型混用报 InvalidParameter/411。',
+    notes: '官方百炼，支持 Qwen-Audio-TTS 与 CosyVoice v3。音色按模型选。',
   },
   {
     id: 'mimo-token-plan',
@@ -453,6 +464,22 @@ export const TTS_PRESETS = [
     apiKeyEnv: 'MINIMAX_API_KEY',
     keyless: false,
     notes: '与 M Plan 同一端点、不同 key；部分旧账户需要 Group ID。',
+  },
+  {
+    id: 'minimax-io',
+    kind: 'tts',
+    group: 'vendor',
+    vendor: 'minimax',
+    locked: true,
+    label: 'MiniMax TTS · 海外 API 直连（api.minimax.io）',
+    protocol: 'minimax',
+    baseUrl: 'https://api.minimax.io',
+    model: 'speech-02-hd',
+    models: MINIMAX_TTS_MODELS,
+    voice: 'female-shaonv',
+    apiKeyEnv: 'MINIMAX_API_KEY',
+    keyless: false,
+    notes: '海外 t2a_v2 端点，使用对应海外账户的凭据；部分旧账户需要 Group ID。',
   },
 
   // ── 任意 OpenAI 协议兼容 ────────────────────────────────────────────────
@@ -622,7 +649,7 @@ export function voicePresets() {
       vendor: preset.vendor ?? '',
       label: preset.label,
       protocol: preset.protocol,
-      protocolLabel: protocolLabel(preset.protocol),
+      protocolLabel: protocolLabel(preset.protocol, preset.kind),
       baseUrl: preset.baseUrl,
       model: preset.model,
       models: preset.models ?? [],

@@ -1,6 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { getEventListeners, once } from 'node:events'
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import https from 'node:https'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { resolveTts, describeTts, synthesize, pickAutoOrder, providerHint, loadReferenceAudio } from '../src/host/voice/tts.js'
@@ -8,16 +12,18 @@ import { synthesizeWithMimo, shapeOf } from '../src/host/voice/tts/mimo.js'
 import { synthesizeWithOpenAi } from '../src/host/voice/tts/openai.js'
 import { synthesizeWithDashScope } from '../src/host/voice/tts/dashscope.js'
 import { synthesizeWithMinimax, endpointFor as minimaxEndpointFor, resolveGroupId } from '../src/host/voice/tts/minimax.js'
-import { splitText } from '../src/host/voice/tts/baidu.js'
-import { secMsGec, endpointUrl } from '../src/host/voice/tts/edge.js'
+import { splitText, synthesizeWithBaidu } from '../src/host/voice/tts/baidu.js'
+import { secMsGec, endpointUrl, edgeFailure, synthesizeWithEdge } from '../src/host/voice/tts/edge.js'
 import { describeAsr, transcribeAudio } from '../src/host/voice/asr.js'
 import { transcribeWithHost } from '../src/host/voice/host-asr.js'
 import { transcribeHttp } from '../src/host/voice/http-asr.js'
 import {
-  clearSecret, describeSecret, discoverCredentials, isValidSecretRef, setSecret,
+  clearSecret, describeSecret, discoverCredentials, isValidSecretRef, resolveSecret, setSecret,
 } from '../src/host/voice/credentials.js'
 import { voicePresets } from '../src/host/voice/presets.js'
 import { voicesFor, defaultVoiceForModel, voiceTable } from '../src/host/voice/voices.js'
+import { VoiceService } from '../src/host/voice/index.js'
+import { VoiceWebSocket } from '../src/host/voice/ws-client.js'
 import { InterviewService } from '../src/host/service.js'
 
 /** A service with no host services at all. */
@@ -59,7 +65,7 @@ test('判定为浏览器模式时，转写请求不会偷偷发到别处', async
   assert.equal(result.text, '')
 })
 
-test('宿主有语音服务时优先用宿主，并报告"需要准备"', async () => {
+test('宿主未准备好时，auto 回落浏览器并报告准备状态，显式 host 仍指向宿主', async () => {
   const providers = [{ id: 'sensevoice-local', name: 'SenseVoice', location: 'host-local', languages: ['zh'] }]
   const ctx = {
     get: name => name !== 'speechToText' ? undefined : {
@@ -71,10 +77,13 @@ test('宿主有语音服务时优先用宿主，并报告"需要准备"', async 
     },
   }
   const described = await describeAsr({ config: {}, ctx })
-  assert.equal(described.mode, 'host')
+  assert.equal(described.mode, 'browser')
   assert.equal(described.host.ready, false)
   assert.equal(described.host.needsPreparation, true)
-  assert.match(described.hint, /准备/)
+  assert.match(described.reason, /没准备好/)
+  const explicit = await describeAsr({ config: { asrProvider: 'host' }, ctx })
+  assert.equal(explicit.mode, 'host')
+  assert.match(explicit.hint, /准备/)
 })
 
 test('宿主 provider 返回空文本不算成功', async () => {
@@ -247,6 +256,45 @@ test('长文本按句切分且不超上限', () => {
   assert.equal(chunks.join(''), text.replace(/\s+/g, ' '))
 })
 
+test('百度在英文句号加空格处切句，句中小数和句间空格保留', () => {
+  assert.deepEqual(splitText('There are 2.5 units. Another sentence.', 23), ['There are 2.5 units.', 'Another sentence.'])
+  assert.deepEqual(splitText('Short. Also short.', 120), ['Short. Also short.'])
+})
+
+test('OpenAI/Baidu 拒绝 200 的非音频和缺少类型的响应', async () => {
+  const options = { baseUrl: 'https://voice.example/v1', apiKey: 'mock-key', text: '你好' }
+  for (const adapter of [synthesizeWithOpenAi, synthesizeWithBaidu]) {
+    for (const contentType of ['text/html', 'application/json', 'text/plain', undefined]) {
+      const result = await withFetch(async () => new Response(Buffer.from('error body'), {
+        headers: contentType === undefined ? {} : { 'Content-Type': contentType },
+      }), () => adapter(options))
+      assert.equal(result.ok, false)
+      assert.match(result.reason, /Content-Type/)
+    }
+    const result = await withFetch(async () => new Response('ID3', {
+      headers: { 'Content-Type': 'Audio/MPEG; charset=binary' },
+    }), () => adapter(options))
+    assert.equal(result.ok, true)
+    assert.equal(result.mimeType, 'audio/mpeg')
+  }
+})
+
+test('MiMo 返回顶层 hint 并识别 HTTP 200 的 error.message', async () => {
+  const common = { baseUrl: 'https://api.xiaomimimo.com/v1', apiKey: 'mock-key', text: '你好' }
+  for (const [model, hint] of [['mimo-v2.5-tts-voiceclone', /ttsReferenceAudio/], ['mimo-v2.5-tts-voicedesign', /ttsStyle/]]) {
+    const result = await synthesizeWithMimo({ ...common, model })
+    assert.equal(result.ok, false)
+    assert.match(result.hint, hint)
+  }
+  const result = await withFetch(async () => Response.json({
+    error: { message: 'quota exceeded' },
+    choices: [{ message: { audio: { data: 'SUQz' } } }],
+  }), () => synthesizeWithMimo({ ...common, model: 'mimo-v2.5-tts' }))
+  assert.equal(result.ok, false)
+  assert.match(result.reason, /quota exceeded/)
+  assert.match(result.hint, /Token Plan/)
+})
+
 // ── Edge：令牌与端点 ─────────────────────────────────────────────────────
 
 test('Edge 的 DRM 令牌是 5 分钟一档的大写十六进制', () => {
@@ -345,6 +393,35 @@ test('空密钥被本地拦下（宿主会拒绝空字符串），提示改用�
   assert.match(result.hint, /清除/)
 })
 
+test('凭据入库拒绝换行、零宽和非法 Header 字符，读取时统一去掉首尾空白', async t => {
+  const apiKey = 'test-credential-value'
+  const envName = 'WP12_TEST_SECRET'
+  const store = { set: async () => {}, resolve: async () => ({ value: ' \t' + apiKey + ' ' }) }
+  const set = t.mock.method(store, 'set')
+  const ctx = { get: () => store }
+  for (const char of ['\r', '\n', '\u200b', '\ufeff', '\u00a0', '\u007f', '密', '\0']) {
+    const result = await setSecret(ctx, envName, apiKey + char)
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /不能包含换行|密钥包含不可见字符或非法字符，请重新复制/)
+    assert.equal(JSON.stringify(result).includes(apiKey), false)
+  }
+  assert.equal(set.mock.callCount(), 0)
+  assert.equal((await setSecret(ctx, envName, ' \t' + apiKey + ' \t')).ok, true)
+  assert.ok(set.mock.calls[0].arguments[1] === apiKey, '写到宿主的凭据应当已去除首尾空白')
+  assert.ok((await resolveSecret(ctx, { envName })).value === apiKey, '宿主凭据应当去除首尾空白')
+  assert.ok((await resolveSecret(ctx, { envName, literal: ' ' + apiKey + ' ' })).value === apiKey, '显式凭据应当去除首尾空白')
+  const previous = process.env[envName]
+  t.after(() => {
+    if (previous === undefined) delete process.env[envName]
+    else process.env[envName] = previous
+  })
+  process.env[envName] = ' ' + apiKey + ' '
+  const whitespaceHost = { get: () => ({ resolve: async () => ({ value: ' \t ' }) }) }
+  const resolved = await resolveSecret(whitespaceHost, { envName })
+  assert.equal(resolved.source, 'env')
+  assert.ok(resolved.value === apiKey, '环境变量凭据应当去除首尾空白')
+})
+
 test('discoverCredentials：profile 的 apiKeyEnv + 存储里的 ref 名 + 候选名，只回状态', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'dsh-voice-cred-'))
   const previous = process.env.DSH_PROFILE_DIR
@@ -417,7 +494,7 @@ test('预设表带 notes/keyless；顺序是「预设供应商 → OpenAI 兼容
     'auto', 'host',
     'dashscope-token-plan', 'dashscope',
     'mimo-token-plan', 'mimo',
-    'minimax-token-plan', 'minimax-cn',
+    'minimax-token-plan', 'minimax-cn', 'minimax-io',
     'openai',
     'baidu', 'edge', 'browser',
     'none',
@@ -430,6 +507,20 @@ test('预设表带 notes/keyless；顺序是「预设供应商 → OpenAI 兼容
   assert.equal(dashscope.locked, true)
   assert.ok(voicesFor(dashscope.model).voices.some(v => v.id === dashscope.voice), '预设默认音色必须对默认模型合法（否则开箱即撞 411）')
   assert.equal(tts.find(preset => preset.id === 'minimax-cn').baseUrl, 'https://api.minimax.cn')
+  assert.equal(tts.find(preset => preset.id === 'minimax-io').baseUrl, 'https://api.minimax.io')
+  for (const id of ['cosyvoice-v3-flash', 'cosyvoice-v3-plus']) {
+    assert.ok(dashscope.models.some(model => model.id === id))
+    assert.ok(voicesFor(id).voices.length > 0)
+    assert.equal(tts.find(preset => preset.id === 'dashscope-token-plan').models.some(model => model.id === id), false)
+  }
+  for (const [id, asrLabel, ttsLabel] of [
+    ['openai', '/audio/transcriptions', '/audio/speech'],
+    ['mimo', ' + input_audio', ' + audio'],
+    ['minimax-cn', 'speech_to_text', '/v1/t2a_v2'],
+  ]) {
+    assert.ok(asr.find(preset => preset.id === id).protocolLabel.endsWith(asrLabel))
+    assert.ok(tts.find(preset => preset.id === id).protocolLabel.endsWith(ttsLabel))
+  }
   // Token Plan 与直连是两条不同的链路：端点/凭据名必须成对，不许混。
   assert.notEqual(tts.find(preset => preset.id === 'dashscope-token-plan').apiKeyEnv, dashscope.apiKeyEnv)
   assert.match(tts.find(preset => preset.id === 'dashscope-token-plan').baseUrl, /token-plan\.maas\.qianwenaiapi\.com/)
@@ -473,14 +564,25 @@ test('MiniMax 的业务错误码与 status_msg 原样带回（2056 = 用量上�
   assert.ok(result.hint.length > 0)
 })
 
-test('MiniMax 的 GroupId 走查询参数，空则不带；也认 MINIMAX_GROUP_ID', () => {
+test('MiniMax 的 GroupId 走查询参数，合成状态也认 MINIMAX_GROUP_ID', async () => {
   assert.equal(minimaxEndpointFor('https://api.minimax.cn', ''), 'https://api.minimax.cn/v1/t2a_v2')
   assert.match(minimaxEndpointFor('https://api.minimax.cn', '12345'), /\/v1\/t2a_v2\?GroupId=12345$/)
+  assert.equal(minimaxEndpointFor('https://api.minimax.io/v1/', 'a b'), 'https://api.minimax.io/v1/t2a_v2?GroupId=a%20b')
   const previous = process.env.MINIMAX_GROUP_ID
   process.env.MINIMAX_GROUP_ID = 'env-group'
   try {
     assert.equal(resolveGroupId(''), 'env-group')
     assert.equal(resolveGroupId('explicit'), 'explicit')
+    const service = bare({ ttsProvider: 'minimax-io', ttsApiKey: 'test-minimax-overseas' })
+    const status = await describeTts(service)
+    assert.equal(status.groupId, 'env-group')
+    assert.equal(status.protocolLabel, 'MiniMax /v1/t2a_v2')
+    assert.equal(status.baseUrl, 'https://api.minimax.io')
+    const result = await withFetch(async url => {
+      assert.equal(url, 'https://api.minimax.io/v1/t2a_v2?GroupId=env-group')
+      return Response.json({ data: { audio: 'fffb90' } })
+    }, () => synthesize(service, { text: '你好' }))
+    assert.equal(result.ok, true)
   } finally {
     if (previous === undefined) delete process.env.MINIMAX_GROUP_ID
     else process.env.MINIMAX_GROUP_ID = previous
@@ -571,63 +673,95 @@ test('testVoice 只认 tts / asr 两种', async () => {
 
 // ── DashScope tts_v2 WebSocket：协议形状与诚实失败 ─────────────────────────
 
-/** 造一个按脚本回应的假 WebSocket（run-task→task-started；finish-task→音频+task-finished）。 */
-function makeFakeWS(script = {}) {
-  class FakeWS {
-    constructor(url, opts) {
-      this.url = url
-      this.opts = opts
-      this.sent = []
-      this.listeners = {}
-      this.binaryType = ''
-      FakeWS.last = this
-      queueMicrotask(() => this._emit('open', {}))
+function serverFrame(opcode, data, fin = true) {
+  const payload = Buffer.from(data)
+  const length = payload.length
+  const header = Buffer.alloc(length < 126 ? 2 : length <= 0xffff ? 4 : 10)
+  header[0] = (fin ? 0x80 : 0) | opcode
+  header[1] = header.length === 2 ? length : header.length === 4 ? 126 : 127
+  if (header.length === 4) header.writeUInt16BE(length, 2)
+  if (header.length === 10) header.writeBigUInt64BE(BigInt(length), 2)
+  return Buffer.concat([header, payload])
+}
+
+/** Local HTTP Upgrade fixture. Client frames must be masked, including Pong and Close. */
+async function wsServer(t, { onOpen, onFrame, rejectUpgrade = false, probe } = {}) {
+  const sockets = new Set()
+  const headers = []
+  const server = http.createServer(probe ?? ((_req, res) => res.writeHead(404).end()))
+  server.on('connection', socket => {
+    sockets.add(socket)
+    socket.on('close', () => sockets.delete(socket))
+  })
+  server.on('upgrade', (req, socket) => {
+    headers.push(req.headers)
+    if (rejectUpgrade) {
+      socket.end('HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
+      return
     }
-    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn) }
-    _emit(type, ev) { for (const fn of [...(this.listeners[type] ?? [])]) fn(ev) }
-    send(raw) {
-      const msg = JSON.parse(raw)
-      this.sent.push(msg)
-      const action = msg.header.action
-      if (action === 'run-task') {
-        queueMicrotask(() => this._emit('message', { data: JSON.stringify({ header: { event: 'task-started', task_id: msg.header.task_id } }) }))
-      } else if (action === 'finish-task') {
-        queueMicrotask(() => {
-          if (script.failEvent) { this._emit('message', { data: JSON.stringify(script.failEvent) }); return }
-          const bytes = script.audio ?? [0x49, 0x44, 0x33]
-          this._emit('message', { data: new Uint8Array(bytes).buffer })
-          this._emit('message', { data: JSON.stringify({ header: { event: 'task-finished', task_id: msg.header.task_id } }) })
-        })
+    const accept = createHash('sha1').update(req.headers['sec-websocket-key'] + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64')
+    socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+      + `Sec-WebSocket-Accept: ${accept}\r\n\r\n`)
+    let pending = Buffer.alloc(0)
+    socket.on('data', chunk => {
+      pending = Buffer.concat([pending, chunk])
+      while (pending.length >= 2) {
+        assert.equal(pending[1] >>> 7, 1, '客户端帧必须掩码')
+        const shortLength = pending[1] & 0x7f
+        const offset = shortLength < 126 ? 2 : shortLength === 126 ? 4 : 10
+        if (pending.length < offset + 4) return
+        const length = offset === 2 ? shortLength : offset === 4
+          ? pending.readUInt16BE(2) : Number(pending.readBigUInt64BE(2))
+        const end = offset + 4 + length
+        if (pending.length < end) return
+        const opcode = pending[0] & 0x0f
+        const payload = Buffer.from(pending.subarray(offset + 4, end))
+        for (let i = 0; i < length; i++) payload[i] ^= pending[offset + i % 4]
+        pending = pending.subarray(end)
+        onFrame?.(socket, opcode, payload)
+        if (opcode === 8) socket.end(serverFrame(8, payload))
       }
-    }
-    close() {}
-  }
-  return FakeWS
+    })
+    onOpen?.(socket)
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(async () => {
+    for (const socket of sockets) socket.destroy()
+    await new Promise(resolve => server.close(resolve))
+  })
+  return { url: `ws://127.0.0.1:${server.address().port}/tts`, headers }
 }
 
-/** 替换全局 WebSocket 跑一个测试。 */
-async function withWebSocket(FakeWS, run) {
-  const original = globalThis.WebSocket
-  globalThis.WebSocket = FakeWS
-  try {
-    return await run()
-  } finally {
-    globalThis.WebSocket = original
-  }
+async function dashScopeServer(t, script = {}) {
+  const sent = []
+  const server = await wsServer(t, {
+    onFrame(socket, opcode, payload) {
+      if (opcode !== 1) return
+      const msg = JSON.parse(payload.toString())
+      sent.push(msg)
+      const event = (name, extra = {}) => serverFrame(1, JSON.stringify({ header: { event: name, task_id: msg.header.task_id, ...extra } }))
+      if (msg.header.action === 'run-task') socket.write(event('task-started'))
+      if (msg.header.action !== 'finish-task') return
+      if (script.failure) { socket.write(event('task-failed', script.failure)); return }
+      for (const bytes of script.chunks ?? [[0x49, 0x44, 0x33, 0x01]]) socket.write(serverFrame(2, bytes))
+      socket.write(event('task-finished'))
+    },
+  })
+  return { ...server, sent }
 }
 
-test('DashScope 走 tts_v2 WebSocket：run-task→continue-task→finish-task，二进制帧拼成音频', async () => {
-  const FakeWS = makeFakeWS({ audio: [0x49, 0x44, 0x33, 0x01] })
-  const result = await withWebSocket(FakeWS, () => synthesizeWithDashScope({
-    baseUrl: 'wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/inference',
+test('DashScope 走 tts_v2 WebSocket：run-task→continue-task→finish-task，二进制帧拼成音频', { timeout: 3000 }, async t => {
+  const ws = await dashScopeServer(t, { chunks: [[0x49, 0x44], [0x33, 0x01]] })
+  const result = await synthesizeWithDashScope({
+    baseUrl: ws.url,
     apiKey: 'sk-dashscope-test', model: 'qwen-audio-3.0-tts-flash', voice: 'longanfengyue',
     format: 'mp3', rate: 1, text: '请先做一个自我介绍。',
-  }))
+  })
   assert.equal(result.ok, true)
   assert.equal(result.mimeType, 'audio/mpeg')
   assert.equal(Buffer.from(result.audioBase64, 'base64').toString('hex'), '49443301')
-  const ws = FakeWS.last
-  assert.equal(ws.opts.headers.Authorization, 'Bearer sk-dashscope-test')
+  assert.ok(ws.headers[0].authorization === 'Bearer sk-dashscope-test', '握手应当带上鉴权头')
   assert.deepEqual(ws.sent.map(m => m.header.action), ['run-task', 'continue-task', 'finish-task'])
   assert.equal(ws.sent[0].payload.model, 'qwen-audio-3.0-tts-flash')
   assert.equal(ws.sent[0].payload.function, 'SpeechSynthesizer')
@@ -639,22 +773,39 @@ test('DashScope 走 tts_v2 WebSocket：run-task→continue-task→finish-task，
   assert.equal(ws.sent[1].header.task_id, ws.sent[2].header.task_id)
 })
 
-test('DashScope 音色留空时按模型取默认音色（不拿预设音色跨模型撞 411）', async () => {
-  const FakeWS = makeFakeWS({})
-  const result = await withWebSocket(FakeWS, () => synthesizeWithDashScope({
-    baseUrl: 'wss://x/api-ws/v1/inference', apiKey: 'sk', model: 'qwen-audio-3.1-tts-flash', voice: '', format: 'wav', rate: 1, text: '你好',
-  }))
+test('DashScope 校验跨模型音色，WAV 由多个 PCM 帧拼接并补 44 字节头', { timeout: 3000 }, async t => {
+  const ws = await dashScopeServer(t, { chunks: [[1, 2], [3, 4]] })
+  const { signal } = new AbortController()
+  const result = await synthesizeWithDashScope({
+    baseUrl: ws.url, apiKey: 'sk', model: 'cosyvoice-v3-flash', voice: 'longanlingxin',
+    format: 'wav', rate: 1, text: '你好', signal,
+  })
   assert.equal(result.ok, true)
   assert.equal(result.mimeType, 'audio/wav')
-  assert.equal(FakeWS.last.sent[0].payload.parameters.voice, 'longanhuan_v3.1')
-  assert.equal(FakeWS.last.sent[0].payload.parameters.format, 'wav')
+  const params = ws.sent[0].payload.parameters
+  assert.equal(params.voice, defaultVoiceForModel('cosyvoice-v3-flash'))
+  assert.equal(params.format, 'pcm')
+  const wav = Buffer.from(result.audioBase64, 'base64')
+  assert.equal(wav.length, 48)
+  assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
+  assert.equal(wav.readUInt32LE(4), 40)
+  assert.equal(wav.toString('ascii', 8, 16), 'WAVEfmt ')
+  assert.equal(wav.readUInt16LE(20), 1)
+  assert.equal(wav.readUInt16LE(22), 1)
+  assert.equal(wav.readUInt32LE(24), params.sample_rate)
+  assert.equal(wav.readUInt32LE(28), params.sample_rate * 2)
+  assert.equal(wav.readUInt16LE(34), 16)
+  assert.equal(wav.toString('ascii', 36, 40), 'data')
+  assert.equal(wav.readUInt32LE(40), 4)
+  assert.deepEqual([...wav.subarray(44)], [1, 2, 3, 4])
+  assert.equal(getEventListeners(signal, 'abort').length, 0)
 })
 
-test('DashScope task-failed 带厂商错误码原文，音色错误给出「按模型选音色」的出路', async () => {
-  const FakeWS = makeFakeWS({ failEvent: { header: { event: 'task-failed', error_code: 'InvalidParameter', error_message: '[cosyvoice:]Engine error [411]: TTS speak operation failed' } } })
-  const result = await withWebSocket(FakeWS, () => synthesizeWithDashScope({
-    baseUrl: 'wss://x/api-ws/v1/inference', apiKey: 'sk', model: 'qwen-audio-3.0-tts-flash', voice: 'wrong-voice', format: 'mp3', rate: 1, text: '你好',
-  }))
+test('DashScope task-failed 带厂商错误码原文，音色错误给出「按模型选音色」的出路', { timeout: 3000 }, async t => {
+  const ws = await dashScopeServer(t, { failure: { error_code: 'InvalidParameter', error_message: '[cosyvoice:]Engine error [411]: TTS speak operation failed' } })
+  const result = await synthesizeWithDashScope({
+    baseUrl: ws.url, apiKey: 'sk', model: 'qwen-audio-3.0-tts-flash', voice: 'longanfengyue', format: 'mp3', rate: 1, text: '你好',
+  })
   assert.equal(result.ok, false)
   assert.match(result.reason, /411|InvalidParameter/)
   assert.match(result.hint, /音色/)
@@ -667,6 +818,227 @@ test('DashScope 端点必须是 wss：填成 HTTP /audio/speech 会被拦下并�
   })
   assert.equal(result.ok, false)
   assert.match(result.reason, /WebSocket|wss/)
+})
+
+test('WebSocket 处理拆包、分片消息、16/64 位长度、二进制发送、Ping/Pong 和正常 Close', { timeout: 3000 }, async t => {
+  const received = []
+  const binary = Buffer.alloc(70_000, 0xa5)
+  const text = Buffer.from('汉'.repeat(50))
+  const ws = await wsServer(t, {
+    onFrame(socket, opcode, payload) {
+      received.push({ opcode, payload })
+      if (opcode !== 2) return
+      const first = serverFrame(1, text.subarray(0, 2), false)
+      socket.write(first.subarray(0, 1))
+      setImmediate(() => socket.write(Buffer.concat([
+        first.subarray(1), serverFrame(9, 'ping'), serverFrame(0, text.subarray(2)), serverFrame(2, binary),
+      ])))
+    },
+  })
+  const client = new VoiceWebSocket(ws.url, { headers: { 'X-Test': 'upgrade' } })
+  const messages = []
+  client.addEventListener('message', ({ data }) => {
+    messages.push(data)
+    if (messages.length === 2) client.close(1000)
+  })
+  await once(client, 'open')
+  client.send(binary)
+  const [close] = await once(client, 'close')
+  assert.equal(close.code, 1000)
+  assert.equal(ws.headers[0]['x-test'], 'upgrade')
+  assert.deepEqual(messages, [text.toString(), binary])
+  assert.deepEqual(received, [
+    { opcode: 2, payload: binary },
+    { opcode: 10, payload: Buffer.from('ping') },
+    { opcode: 8, payload: Buffer.from([3, 232]) },
+  ])
+})
+
+test('DashScope 握手 401 会探测错误详情，已打开的连接提前关闭只报告断开', { timeout: 3000 }, async t => {
+  let probes = 0
+  const probe = (_req, res) => {
+    probes++
+    res.writeHead(401, { 'Content-Type': 'application/json' })
+    res.end('{"code":"InvalidApiKey","message":"wrong region"}')
+  }
+  const options = { apiKey: 'mock-dashscope-credential', model: 'cosyvoice-v3-flash', text: '你好' }
+  const rejected = await wsServer(t, { rejectUpgrade: true, probe })
+  const failure = await synthesizeWithDashScope({ ...options, baseUrl: rejected.url })
+  assert.equal(failure.ok, false)
+  assert.match(failure.reason, /401.*InvalidApiKey.*wrong region/)
+  for (const code of [1000, 1011]) {
+    const interrupted = await wsServer(t, {
+      probe,
+      onOpen(socket) {
+        const close = Buffer.alloc(2)
+        close.writeUInt16BE(code)
+        socket.write(serverFrame(8, close))
+      },
+    })
+    const result = await synthesizeWithDashScope({ ...options, baseUrl: interrupted.url })
+    assert.equal(result.ok, false)
+    assert.match(result.reason, new RegExp(`task-finished.*code=${code}`))
+  }
+  assert.equal(probes, 1)
+})
+
+test('DashScope 与 Edge 支持连接期间取消并移除 AbortSignal 监听', { timeout: 3000 }, async t => {
+  for (const adapter of [synthesizeWithDashScope, synthesizeWithEdge]) {
+    const controller = new AbortController()
+    const { signal } = controller
+    const fixture = await wsServer(t, { onFrame: (_socket, opcode) => { if (opcode === 1) controller.abort() } })
+    const options = {
+      baseUrl: fixture.url, apiKey: 'test-only-key', model: 'cosyvoice-v3-plus', text: '你好', signal,
+    }
+    const result = await adapter(options)
+    assert.equal(result.ok, false)
+    assert.match(result.reason, /取消/)
+    assert.equal(getEventListeners(signal, 'abort').length, 0)
+    assert.equal((await adapter(options)).ok, false)
+    assert.equal(fixture.headers.length, 1, '已取消的请求不发起握手')
+    assert.equal(edgeFailure(fixture.url), '')
+  }
+})
+
+function edgeAudio(data) {
+  const header = Buffer.from('Path:audio\r\n')
+  const length = Buffer.alloc(2)
+  length.writeUInt16BE(header.length)
+  return serverFrame(2, Buffer.concat([length, header, Buffer.from(data)]))
+}
+
+test('Edge 发送握手头与合规 SSML，按音色设置语种', { timeout: 3000 }, async t => {
+  const messages = []
+  const ws = await wsServer(t, {
+    onFrame(socket, opcode, payload) {
+      if (opcode !== 1) return
+      messages.push(payload.toString())
+      if (messages.length !== 2) return
+      socket.write(Buffer.concat([edgeAudio('ID3'), edgeAudio('-voice'), serverFrame(1, 'Path:turn.end\r\n')]))
+    },
+  })
+  const result = await synthesizeWithEdge({ baseUrl: ws.url, voice: 'en-US-JennyNeural', text: 'Hello & goodbye.' })
+  assert.equal(result.ok, true)
+  assert.equal(Buffer.from(result.audioBase64, 'base64').toString(), 'ID3-voice')
+  assert.equal(ws.headers[0].origin, 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold')
+  assert.match(ws.headers[0]['user-agent'], /Edg\/\d/)
+  assert.match(messages[0], /Path:speech.config/)
+  assert.match(messages[1], /^X-RequestId:[a-f0-9]{32}\r\n/)
+  assert.match(messages[1], /^X-Timestamp:[^\r\n]*\)\r?$/m)
+  assert.match(messages[1], /xml:lang='en-US'/)
+  assert.match(messages[1], /Hello &amp; goodbye\./)
+})
+
+test('Edge 提前正常关闭会立刻失败，断连与超时都记入 failureMemo', { timeout: 3000 }, async t => {
+  const interrupted = await wsServer(t, { onOpen: socket => socket.write(serverFrame(8, [3, 232])) })
+  const closed = await synthesizeWithEdge({ baseUrl: interrupted.url, text: '你好' })
+  assert.equal(closed.ok, false)
+  assert.match(closed.reason, /turn.end.*1000/)
+  assert.equal(edgeFailure(interrupted.url), closed.reason)
+
+  let onConnected
+  const connected = new Promise(resolve => { onConnected = resolve })
+  const silent = await wsServer(t, { onOpen: onConnected })
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const pending = synthesizeWithEdge({ baseUrl: silent.url, text: '你好' })
+  await connected
+  t.mock.timers.tick(25_000)
+  const timedOut = await pending
+  assert.equal(timedOut.ok, false)
+  assert.match(timedOut.reason, /超时.*25000/)
+  assert.equal(edgeFailure(silent.url), timedOut.reason)
+})
+
+test('TTS auto 按顺位回落到 Edge，报告 HTTP、业务码和超时并隔离厂商密钥', { timeout: 3000 }, async t => {
+  const creds = new Map([
+    ['XIAOMI_TOKEN_PLAN_CN_API_KEY', 'fake-mimo-plan-key'],
+    ['MIMO_API_KEY', 'fake-mimo-key'],
+    ['M_PLAN_API_KEY', 'fake-minimax-plan-key'],
+    ['OPENAI_API_KEY', 'fake-openai-key'],
+    ['OTHER_VOICE_KEY', 'fake-foreign-key'],
+  ])
+  const ctx = { get: name => name === 'credentials' ? { resolve: async ref => ({ value: creds.get(ref) }) } : undefined }
+  const voice = new VoiceService({ config: { ttsApiKeyEnv: 'OTHER_VOICE_KEY', ttsApiKey: 'fake-literal-key' }, ctx })
+  const edge = await wsServer(t, {
+    onFrame(socket, opcode, payload) {
+      if (opcode === 1 && payload.includes('Path:ssml')) {
+        socket.write(Buffer.concat([edgeAudio('ID3'), serverFrame(1, 'Path:turn.end\r\n')]))
+      }
+    },
+  })
+  const requests = []
+  t.mock.method(https, 'request', (url, options) => {
+    assert.equal(url.hostname, 'speech.platform.bing.com')
+    assert.equal(options.headers.Authorization, undefined)
+    return http.request(edge.url.replace('ws:', 'http:'), options)
+  })
+  const result = await withFetch(async (url, init) => {
+    const host = new URL(url).hostname
+    const auth = new Headers(init.headers).get('authorization')
+    requests.push(host)
+    if (host === 'token-plan-cn.xiaomimimo.com') {
+      assert.ok(auth === 'Bearer fake-mimo-plan-key', 'MiMo Token Plan 应当使用自己的凭据')
+      return new Response('bad auth: fake-mimo-plan-key', { status: 401 })
+    }
+    if (host === 'api.xiaomimimo.com') {
+      assert.ok(auth === 'Bearer fake-mimo-key', 'MiMo 直连应当使用自己的凭据')
+      return new Response('rate limit', { status: 429 })
+    }
+    if (host === 'api.minimax.cn') {
+      assert.ok(auth === 'Bearer fake-minimax-plan-key', 'MiniMax 应当使用自己的凭据')
+      return Response.json({ base_resp: { status_code: 2056, status_msg: '用量上限' } })
+    }
+    if (host === 'api.openai.com') return new Response('unavailable', { status: 503 })
+    assert.equal(host, 'fanyi.baidu.com')
+    assert.equal(auth, null)
+    throw new DOMException('timeout', 'AbortError')
+  }, () => voice.speak({ text: '你好' }))
+  assert.equal(result.ok, true)
+  assert.equal(result.provider, 'edge')
+  assert.deepEqual(requests, ['token-plan-cn.xiaomimimo.com', 'api.xiaomimimo.com', 'api.minimax.cn', 'api.openai.com', 'fanyi.baidu.com'])
+  assert.deepEqual(result.attempts.map(({ provider, ok }) => [provider, ok]), [
+    ['mimo-token-plan', false], ['mimo', false], ['minimax-token-plan', false],
+    ['openai', false], ['baidu', false], ['edge', true],
+  ])
+  for (const [index, reason] of [/401.*\*\*\*/, /429/, /2056/, /503/, /超时/].entries()) {
+    assert.match(result.attempts[index].reason, reason)
+  }
+  assert.deepEqual((await voice.status()).tts.attempts, result.attempts)
+  assert.equal(edge.headers.length, 1)
+  for (const secret of creds.values()) assert.equal(JSON.stringify(result).includes(secret), false)
+})
+
+test('百度 503 后 Edge 失败则回落浏览器并保留失败记录；显式百度只尝试一次', { timeout: 3000 }, async t => {
+  const edge = await wsServer(t, { rejectUpgrade: true })
+  const websocket = t.mock.method(https, 'request', (_url, options) => http.request(edge.url.replace('ws:', 'http:'), options))
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('unavailable', { status: 503 }))
+  const explicit = await synthesize(bare({ ttsProvider: 'baidu' }), { text: '你好' })
+  assert.equal(explicit.ok, false)
+  assert.equal(explicit.mode, 'server')
+  assert.equal(explicit.attempts.length, 1)
+  assert.equal(websocket.mock.callCount(), 0)
+  const automatic = await synthesize(bare({}), { text: '你好' })
+  assert.equal(automatic.mode, 'browser')
+  assert.deepEqual(automatic.attempts.map(attempt => attempt.provider), ['baidu', 'edge'])
+  assert.match(automatic.reason, /503.*401/)
+  assert.equal(fetch.mock.callCount(), 2)
+  assert.equal(websocket.mock.callCount(), 1)
+  const skipped = await synthesize(bare({}), { text: '你好' })
+  assert.deepEqual(skipped.attempts.map(attempt => attempt.provider), ['baidu'])
+  assert.equal(websocket.mock.callCount(), 1)
+})
+
+test('TTS auto 取消后不继续尝试候选', async t => {
+  const controller = new AbortController()
+  const mock = t.mock.method(globalThis, 'fetch', async () => {
+    controller.abort()
+    throw controller.signal.reason
+  })
+  const result = await synthesize(bare({}), { text: '你好', signal: controller.signal })
+  assert.equal(result.ok, false)
+  assert.match(result.reason, /已取消/)
+  assert.equal(result.attempts.length, 1)
+  assert.equal(mock.mock.callCount(), 1)
 })
 
 test('auto 反推：wss 端点 / qwen-audio 模型 / 千问凭据名都指向 Qwen 的对应预设', () => {

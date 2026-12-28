@@ -13,6 +13,8 @@ import { prepareHostSpeech } from './host-asr.js'
 import { describeTts, synthesize } from './tts.js'
 
 export class VoiceService {
+  #ttsAttempts = []
+
   /**
    * @param {import('../service.js').InterviewService} service
    */
@@ -27,7 +29,7 @@ export class VoiceService {
    */
   async status() {
     const [asr, tts] = await Promise.all([describeAsr(this.service), describeTts(this.service)])
-    return { asr, tts }
+    return { asr, tts: { ...tts, attempts: this.#ttsAttempts.map(attempt => ({ ...attempt })) } }
   }
 
   /**
@@ -55,6 +57,8 @@ export class VoiceService {
    * @param {{text: string, voice?: string, rate?: number, signal?: AbortSignal}} input
    */
   async speak(input) {
-    return synthesize(this.service, input)
+    const result = await synthesize(this.service, input)
+    this.#ttsAttempts = result.attempts.map(attempt => ({ ...attempt }))
+    return result
   }
 }

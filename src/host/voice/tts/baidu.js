@@ -44,11 +44,18 @@ export async function synthesizeWithBaidu(options) {
       if (!response.ok) {
         return { ok: false, reason: `百度朗读接口返回 HTTP ${response.status}` }
       }
+      const contentType = (response.headers.get('content-type') ?? '').split(';', 1)[0].trim().toLowerCase()
+      if (!/^audio\/(?:mpeg|mp3)$/.test(contentType)) {
+        await response.body?.cancel()
+        return { ok: false, reason: `百度朗读接口返回的不是 MP3 音频（Content-Type: ${contentType || '缺失'}）。` }
+      }
       const buffer = Buffer.from(await response.arrayBuffer())
       if (buffer.length === 0) return { ok: false, reason: '百度朗读接口返回了空音频。' }
       buffers.push(buffer)
     } catch (error) {
-      const message = error?.name === 'AbortError' ? `百度朗读接口超时（${TIMEOUT_MS}ms）` : `百度朗读接口失败：${messageOf(error)}`
+      const message = options.signal?.aborted ? '语音合成已取消。'
+        : controller.signal.aborted || error?.name === 'AbortError' ? `百度朗读接口超时（${TIMEOUT_MS}ms）`
+          : `百度朗读接口失败：${messageOf(error)}`
       return { ok: false, reason: message }
     } finally {
       clearTimeout(timer)
@@ -69,21 +76,24 @@ export async function synthesizeWithBaidu(options) {
 export function splitText(text, max) {
   const sentences = text
     .replace(/\s+/g, ' ')
-    .split(/(?<=[。！？!?；;…\n])/)
-    .map(item => item.trim())
-    .filter(item => item !== '')
+    .trim()
+    .split(/(?<=[。！？!?；;…])|(?<=\.)(?= )/)
   const chunks = []
   let current = ''
-  for (const sentence of sentences.length === 0 ? [text] : sentences) {
+  for (const segment of sentences) {
+    const sentence = segment.trim()
     if (sentence.length > max) {
-      if (current !== '') { chunks.push(current); current = '' }
+      if (current !== '') { chunks.push(current.trimEnd()); current = '' }
       for (let start = 0; start < sentence.length; start += max) chunks.push(sentence.slice(start, start + max))
       continue
     }
-    if (current.length + sentence.length > max) { chunks.push(current); current = '' }
-    current += sentence
+    if (current.length + segment.length > max && current !== '') {
+      chunks.push(current.trimEnd())
+      current = ''
+    }
+    current += current === '' ? segment.trimStart() : segment
   }
-  if (current !== '') chunks.push(current)
+  if (current !== '') chunks.push(current.trimEnd())
   return chunks.length === 0 ? [text.slice(0, max)] : chunks
 }
 
