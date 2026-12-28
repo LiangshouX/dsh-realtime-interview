@@ -8,9 +8,6 @@
     const DICT = {
       zh: {
         'brand.title': '模拟面试间',
-        // 「简历 + JD → 一场有准备的面试」这句副标题**已删除**：
-        // 它是设计说明书，不是界面（docs/DESIGN.md §1）。页头的品牌记号
-        // 与页面本身已经在说这件事，不必再写一行字解释自己。
         'tab.prepare': '准备',
         'tab.live': '面试中',
         'tab.report': '报告',
@@ -30,10 +27,8 @@
         'action.asr.off': '停止识别',
         'action.speak': '朗读问题',
         'action.upload': '上传文件',
-        // 页头上的两枚芯片：卷宗库（末两段路径 + 可点换目录）与关闭通知。
         'action.browse': '浏览…',
         'action.closeNotice': '关闭通知',
-        // 场次行的两个悬停动作。
         'action.archive': '归档',
         'action.unarchive': '取出',
         'action.delete': '删除',
@@ -45,6 +40,64 @@
         'theme.light': '亮色',
         'theme.toDark': '切换到暗色主题',
         'theme.toLight': '切换到亮色主题',
+        'action.retry': '重试',
+        'state.loading': '加载中…',
+        'state.draft': '草稿',
+        'state.running': '进行中',
+        'state.paused': '已暂停',
+        'state.done': '已结束',
+        'spec.level': '职级难度',
+        'spec.style': '面试风格',
+        'spec.language': '面试语种',
+        'spec.intern': '实习生',
+        'spec.junior': '初级',
+        'spec.senior': '资深',
+        'spec.staff': '专家',
+        'spec.coaching': '引导式',
+        'spec.standard': '标准',
+        'spec.stress': '压力式',
+        'spec.zh': '中文',
+        'spec.en': '英语',
+        'round.badge': '第 {n} 面',
+        'round.next': '开始第 {n} 面',
+        'scratchpad.title': '现场演算板',
+        'scratchpad.short': '演算板',
+        'scratchpad.language': '语言',
+        'scratchpad.saved': '已保存',
+        'scratchpad.saving': '保存中…',
+        'replay.title': '回放',
+        'replay.mux': '合成音视频',
+        'replay.muxing': '合成中…',
+        'replay.timeline': '时间轴',
+        'diagnostics.title': '四链路诊断',
+        'diagnostics.run': '运行诊断',
+        'diagnostics.running': '诊断中…',
+        'diagnostics.camera': '摄像头',
+        'diagnostics.asr': '语音识别',
+        'diagnostics.tts': '语音播报',
+        'diagnostics.credentials': '凭据与助手',
+        'compare.title': '同档案历场对比',
+        'compare.empty': '当前档案暂无场次',
+        'compare.one': '当前档案仅 1 场记录',
+        'compare.duration': '有效时长 {duration}',
+        'compare.coverage': '考点 {probed}/{total}',
+        'compare.fluency': '语速 {rate} 单位/秒 · 长停顿 {pauses} 次',
+        'compare.uncovered': '未覆盖核心考点',
+        'compare.loadFailed': '对比加载失败：{reason}',
+        'export.redact': '脱敏导出',
+        'export.html': '导出 HTML',
+        'export.md': '导出 MD',
+        'export.exporting': '导出中…',
+        'export.done': '已导出',
+        'export.redacted': '已导出 · 脱敏 {count} 处',
+        'export.failed': '导出失败：{reason}',
+        'aria.tabs': '面试间页签',
+        'aria.sessionActions': '场次操作',
+        'aria.scratchpad': '现场演算板',
+        'aria.scratchpadLanguage': '演算板语言',
+        'aria.scratchpadClose': '关闭演算板',
+        'aria.scratchpadEditor': '现场演算板内容',
+        'aria.export': '导出复盘包',
       },
       en: {
         'brand.title': 'Mock interview room',
@@ -80,6 +133,87 @@
         'theme.light': 'Light',
         'theme.toDark': 'Switch to the dark theme',
         'theme.toLight': 'Switch to the light theme',
+        'action.retry': 'Retry',
+        'state.loading': 'Loading…',
+        'state.draft': 'Draft',
+        'state.running': 'In progress',
+        'state.paused': 'Paused',
+        'state.done': 'Finished',
+        'spec.level': 'Seniority',
+        'spec.style': 'Interview style',
+        'spec.language': 'Interview language',
+        'spec.intern': 'Intern',
+        'spec.junior': 'Junior',
+        'spec.senior': 'Senior',
+        'spec.staff': 'Staff',
+        'spec.coaching': 'Coaching',
+        'spec.standard': 'Standard',
+        'spec.stress': 'Stress',
+        'spec.zh': 'Chinese',
+        'spec.en': 'English',
+        'round.badge': 'Round {n}',
+        'round.next': 'Start round {n}',
+        'scratchpad.title': 'Interview scratchpad',
+        'scratchpad.short': 'Scratchpad',
+        'scratchpad.language': 'Language',
+        'scratchpad.saved': 'Saved',
+        'scratchpad.saving': 'Saving…',
+        'replay.title': 'Playback',
+        'replay.mux': 'Merge audio and video',
+        'replay.muxing': 'Merging…',
+        'replay.timeline': 'Timeline',
+        'diagnostics.title': 'Diagnostics',
+        'diagnostics.run': 'Run diagnostics',
+        'diagnostics.running': 'Running diagnostics…',
+        'diagnostics.camera': 'Camera',
+        'diagnostics.asr': 'Speech recognition',
+        'diagnostics.tts': 'Speech synthesis',
+        'diagnostics.credentials': 'Credentials and assistant',
+        'compare.title': 'Compare interviews',
+        'compare.empty': 'No interviews in this profile',
+        'compare.one': 'This profile has one interview',
+        'compare.duration': 'Duration {duration}',
+        'compare.coverage': 'Topics {probed}/{total}',
+        'compare.fluency': '{rate} units/s · {pauses} long pauses',
+        'compare.uncovered': 'Uncovered core topics',
+        'compare.loadFailed': 'Could not load comparison: {reason}',
+        'export.redact': 'Redact personal information',
+        'export.html': 'Export HTML',
+        'export.md': 'Export MD',
+        'export.exporting': 'Exporting…',
+        'export.done': 'Exported',
+        'export.redacted': 'Exported · {count} redactions',
+        'export.failed': 'Export failed: {reason}',
+        'aria.tabs': 'Interview tabs',
+        'aria.sessionActions': 'Interview actions',
+        'aria.scratchpad': 'Interview scratchpad',
+        'aria.scratchpadLanguage': 'Scratchpad language',
+        'aria.scratchpadClose': 'Close scratchpad',
+        'aria.scratchpadEditor': 'Scratchpad editor',
+        'aria.export': 'Export interview dossier',
       },
     }
 
+    let readHostUiLocale
+
+    function normalizeUiLocale(raw) {
+      return /^en(?:[-_]|$)/i.test(String(raw ?? '').trim()) ? 'en' : 'zh'
+    }
+
+    function currentUiLocale(hostLocale = readHostUiLocale?.()) {
+      const explicit = typeof window !== 'undefined' ? window.__DSH_LOCALE__ : undefined
+      return normalizeUiLocale(hostLocale) === 'en' || normalizeUiLocale(explicit) === 'en' ? 'en' : 'zh'
+    }
+
+    function t(key, params, langOverride) {
+      const lang = langOverride === undefined ? currentUiLocale() : normalizeUiLocale(langOverride)
+      const message = Object.hasOwn(DICT[lang], key)
+        ? DICT[lang][key]
+        : (Object.hasOwn(DICT.zh, key) ? DICT.zh[key] : key)
+      return String(message).replace(/\{(\w+)\}/g, (token, name) =>
+        params != null && Object.hasOwn(params, name) ? String(params[name]) : token)
+    }
+
+    function speechLocaleFor(interviewLanguage) {
+      return normalizeUiLocale(interviewLanguage) === 'en' ? 'en-US' : 'zh-CN'
+    }
