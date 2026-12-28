@@ -104,13 +104,16 @@
         .filter(item => item !== '' && HAS_CONTENT.test(item))
     }
 
-    /** 按名称挑一个尽量不"机器"的中文音色。 */
-    function pickBrowserVoice(voices) {
+    /** 优先使用场次语种的系统音色。 */
+    function pickBrowserVoice(voices, locale) {
       const list = Array.isArray(voices) ? voices : []
       const chinese = list.filter(voice => /zh|cmn|Chinese|普通话/i.test(`${voice.lang} ${voice.name}`))
-      const scored = (chinese.length > 0 ? chinese : list).map(voice => {
+      const english = locale === 'en-US'
+      const matches = english ? list.filter(voice => /^en(?:-|_|$)/i.test(voice.lang)) : chinese
+      const candidates = english && matches.length === 0 ? [] : (matches.length > 0 ? matches : list)
+      const scored = candidates.map(voice => {
         const name = `${voice.name} ${voice.lang}`
-        let score = 0
+        let score = voice.lang?.toLowerCase() === locale.toLowerCase() ? 3 : 0
         if (/Natural/i.test(name)) score += 6
         if (/Online|Neural/i.test(name)) score += 4
         if (/Xiaoxiao|Xiaoyi|Yunxi|Yunyang|Yunxia|Tingting/i.test(name)) score += 3
@@ -205,6 +208,7 @@
      * @param {object|undefined} config 面板配置（可带 `sessionId` 透传单场音色覆盖）
      */
     function useSpeech(status, config) {
+      const locale = typeof speechLocaleFor === 'function' ? speechLocaleFor(config?.interviewLanguage) : 'zh-CN'
       const [speaking, setSpeaking] = useState(false)
       const [loading, setLoading] = useState(false)
       const [notice, setNotice] = useState(undefined)
@@ -446,7 +450,7 @@
         try {
           window.speechSynthesis.cancel()
         } catch { /* 没有在播 */ }
-        const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
+        const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [], locale)
         const startedAt = voiceNowMs()
         browserEnvelopeRef.current = {
           active: true,
@@ -458,7 +462,7 @@
         }
         const utterances = sentences.map((sentence, index) => {
           const utterance = new window.SpeechSynthesisUtterance(sentence)
-          utterance.lang = 'zh-CN'
+          utterance.lang = locale
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
           const isLast = index === sentences.length - 1
@@ -505,7 +509,7 @@
           return false
         }
         return true
-      }, [quieten])
+      }, [quieten, locale])
 
       /** 云端首句已播出后，中间某单句合成或解码失败时的单句浏览器音色兜底（不改整队 speaking 生命周期）。 */
       const speakBrowserSingle = useCallback((sentence, rate) => {
@@ -533,9 +537,9 @@
           try {
             window.speechSynthesis.cancel()
           } catch { /* ignore */ }
-          const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
+          const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [], locale)
           const utterance = new window.SpeechSynthesisUtterance(text)
-          utterance.lang = 'zh-CN'
+          utterance.lang = locale
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
           browserEnvelopeRef.current = {
@@ -567,7 +571,7 @@
             finish(false)
           }
         })
-      }, [quieten])
+      }, [quieten, locale])
 
       /**
        * 尝试走服务端流式合成端点 `/interviewer/api/tts/stream`：

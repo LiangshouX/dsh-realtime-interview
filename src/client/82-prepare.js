@@ -67,7 +67,7 @@
               if (disabled === true || active) return
               onChange(option.value)
             },
-          }, option.label)
+          }, currentUiLocale() === 'en' ? t('spec.' + option.value) : option.label)
         })),
       ])
     }
@@ -97,7 +97,7 @@
         style: S.overlay,
         role: 'dialog',
         'aria-modal': 'true',
-        'aria-label': `开始第 ${nextRound} 面`,
+        'aria-label': t('round.next', { n: nextRound }),
         onClick: event => { if (!busy && event.target === event.currentTarget) onCancel() },
       }, h('div', {
         key: 'card',
@@ -111,7 +111,7 @@
           key: 'head',
           style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' },
         }, [
-          h('div', { key: 't', style: S.cardTitle }, `开始第 ${nextRound} 面`),
+          h('div', { key: 't', style: S.cardTitle }, t('round.next', { n: nextRound })),
           h('button', {
             key: 'bump',
             type: 'button',
@@ -1480,7 +1480,7 @@
               key: 'round',
               tone: roundIndex > 1 ? 'jade' : 'faint',
               title: parentSessionId !== '' ? `承接自上一面（${parentSessionId}）` : '首轮面试',
-            }, `第 ${roundIndex} 面`),
+            }, t('round.badge', { n: roundIndex })),
             ...agentChips,
             h('button', { key: 'b', style: S.btn('primary', busy), onClick: saveIdentity }, '保存'),
           ]),
@@ -1568,7 +1568,7 @@
                     title: `基于本场新建第 ${roundIndex + 1} 面（自动继承简历、JD 与岗位信息）`,
                     style: { ...S.btn(false, busy || nextRoundBusy), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
                     onClick: () => setNextRoundOpen(true),
-                  }, `开始第 ${roundIndex + 1} 面`)
+                  }, t('round.next', { n: roundIndex + 1 }))
                   : null,
               ])
               : null,
@@ -1739,6 +1739,14 @@
                     onClick: () => { void syncProfile(session.session.profileId) },
                   }, '回写'),
                 ])
+                : null,
+              session?.session?.profileId && typeof ProfileComparePanel === 'function'
+                ? h(ProfileComparePanel, {
+                  key: 'profile-compare',
+                  profileId: session.session.profileId,
+                  currentSessionId: session.session.id,
+                  onSelectSession: props.onSelectSession,
+                })
                 : null,
             ]),
           ]),

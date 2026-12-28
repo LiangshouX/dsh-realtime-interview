@@ -33,7 +33,7 @@
               style: { ...(canSelect ? S.btn(false, false) : TYPE.body), minWidth: 0, maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' },
               onClick: canSelect ? () => onSelectSession(row.id) : undefined,
             }, t('round.badge', { n: row.roundIndex }) + ' · ' + row.title),
-            h(Meta, { key: 'stats', style: { minWidth: 0 } }, [
+            h(Meta, { key: 'stats', style: { minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' } }, [
               t('compare.duration', { duration: formatClock(row.durationMs) }),
               t('compare.coverage', { probed: row.checklistProbed, total: row.checklistTotal }),
               fluency?.turns > 0 ? t('compare.fluency', { rate: fluency.speechRate ?? 0, pauses: fluency.pauseCount ?? 0 }) : null,
@@ -44,7 +44,7 @@
           key: 'uncovered', style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, overflowWrap: 'anywhere' },
         }, [
           h(Meta, { key: 'label' }, t('compare.uncovered')),
-          ...data.uncoveredCoreTopics.map(topic => h(Pill, { key: 'topic:' + topic, tone: 'faint' }, topic)),
+          ...data.uncoveredCoreTopics.map(topic => h(Pill, { key: 'topic:' + topic, tone: 'faint', style: { minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' } }, topic)),
         ]) : null,
       ] : [
         h(Quiet, { key: 'status' }, t(data?.sessions?.length === 1 ? 'compare.one' : 'compare.empty')),
@@ -53,7 +53,10 @@
       return h(Panel, { pad: 12, style: { display: 'grid', gap: 8, minWidth: 0 } }, [
         h('div', { key: 'trigger' }, h('button', {
           type: 'button', 'aria-expanded': expanded, style: S.btn(false, false),
-          onClick: () => { setResult(undefined); setExpanded(!expanded) },
+          onClick: () => {
+            setResult(undefined)
+            setExpanded(value => !value)
+          },
         }, t('compare.title'))),
         !expanded ? null : result === undefined
           ? h('div', { key: 'loading', role: 'status' }, h(Quiet, null, t('state.loading')))
@@ -62,7 +65,10 @@
               h(Quiet, { key: 'reason', tone: 'warn' }, t('compare.loadFailed', { reason: result.error })),
               h('button', {
                 key: 'retry', type: 'button', style: S.btn(false, false),
-                onClick: () => { setResult(undefined); setAttempt(value => value + 1) },
+                onClick: () => {
+                  setResult(undefined)
+                  setAttempt(value => value + 1)
+                },
               }, t('action.retry')),
             ])
             : details,

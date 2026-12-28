@@ -200,8 +200,10 @@ function markdownToHtml(text) {
 function resumeName(resume) {
   const firstLine = String(resume ?? '').split(/\r?\n/).find(line => line.trim() !== '') ?? ''
   const plain = firstLine.trim().replace(/^#{1,6}\s+/, '').replace(/\*\*/g, '')
-  return /^(?:候选人姓名|候选人|姓名|name)\s*[:：]\s*([\p{L}·.'’-]+(?:[ \t]+[\p{L}·.'’-]+){0,3})(?=\s*(?:$|[|｜,，;；]))/iu.exec(plain)?.[1]
-    ?? (/^[\p{Script=Han}·]{2,4}$/u.test(plain) && !/^(?:个人简历|求职简历|简历|候选人)$/.test(plain) ? plain : '')
+  // The first field also covers headers such as “陈屿 / 男 / 2.5 年后端”.
+  const field = plain.split(/[\/|｜,，;；]/, 1)[0].trim()
+  return /^(?:候选人姓名|候选人|姓名|name)\s*[:：]\s*([\p{L}·.'’-]+(?:[ \t]+[\p{L}·.'’-]+){0,3})$/iu.exec(field)?.[1]
+    ?? (/^[\p{Script=Han}·]{2,4}$/u.test(field) && !/简历|候选人|经历|信息/.test(field) ? field : '')
 }
 
 function dossierClock(ms) {
@@ -281,8 +283,13 @@ export function exportSessionDossier(bundle = {}, options = {}) {
   const { session = {}, documents, checklist, scratchpad, transcript, fluency, stats = {}, report } = bundle
   const format = options.format === 'md' ? 'md' : 'html'
   const redact = options.redact !== false
+  const company = String(session.company ?? '').trim()
+  const titlePrefix = String(session.title ?? '').split(/\s+[·|｜]\s+/, 1)[0].trim()
+  const companyAlias = titlePrefix.length >= 2 && titlePrefix.length < company.length
+    && company.toLowerCase().startsWith(titlePrefix.toLowerCase()) ? [titlePrefix] : []
   const context = {
-    company: session.company,
+    company,
+    extraTerms: companyAlias,
     candidateName: options.candidateName?.trim() || resumeName(documents?.resume),
   }
   let redactedCount = 0
@@ -339,7 +346,6 @@ export function exportSessionDossier(bundle = {}, options = {}) {
       return [`${row.seq ? `#${row.seq} ` : ''}${dossierClock(offset)} · ${clean(role)}`, clean(row.text)]
     }),
   })
-  const company = String(session.company ?? '').trim()
   const subject = redact ? redactDossierText(session.id, context).text
     : ((!/^新建公司\s+\d{4}-\d{2}-\d{2}$/.test(company) && company) || session.id)
   const stem = String(subject ?? '').replace(/[^\p{L}\p{N}_-]+/gu, '-').replace(/^-+|-+$/g, '').slice(0, 72) || 'session'

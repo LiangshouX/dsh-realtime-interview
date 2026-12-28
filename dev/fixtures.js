@@ -528,6 +528,18 @@ Nginx、Prometheus / Grafana、Kubernetes`
           // 探针靠这条链路（`dev/check-runtime.mjs`）。返回 `{ok:true}` 不动状态，
           // 界面就永远停在原地——探针会误判成「按钮没用」。
           const statusAction = parts[2]
+          if (statusAction === 'export') {
+            const format = body?.format === 'md' ? 'md' : 'html'
+            const redact = body?.redact !== false
+            const title = redact ? '岗位面试复盘' : '远星科技 · 岗位面试复盘'
+            return {
+              format,
+              filename: 'interview-preview-round1' + (redact ? '-redacted.' : '.') + format,
+              mimeType: format === 'md' ? 'text/markdown;charset=utf-8' : 'text/html;charset=utf-8',
+              content: format === 'md' ? '# ' + title : '<!doctype html><meta charset="utf-8"><h1>' + title + '</h1>',
+              redactedCount: redact ? 1 : 0,
+            }
+          }
           if (statusAction === 'start' || statusAction === 'unpause' || statusAction === 'continue') {
             state.session.status = 'running'
             return { session: state.session }
@@ -812,6 +824,13 @@ Nginx、Prometheus / Grafana、Kubernetes`
             ],
           }
         }
+        if (path === '/sessions/iv-20261112-4e8a') {
+          return {
+            ...state,
+            session: { ...state.session, id: 'iv-20261112-4e8a', title: '远星科技 · 上一场面试', status: 'done' },
+            revision: 'preview-previous-round',
+          }
+        }
         // 状态也要进指纹：探针点了暂停/继续之后，轮询必须真的重渲染。
         return { ...state, revision: `${state.revision}|st:${state.session.status}` }
       }
@@ -820,6 +839,29 @@ Nginx、Prometheus / Grafana、Kubernetes`
         // 用来检查下拉弹层里的省略号与整行点击。
         return {
           resumes: library.map(({ id, title, chars, createdAt, updatedAt }) => ({ id, title, chars, createdAt, updatedAt })),
+        }
+      }
+      if (path.startsWith('/profiles/') && path.endsWith('/compare')) {
+        const profileId = decodeURIComponent(path.split('/')[2])
+        const current = profileId === session.profileId
+        const demoSessions = current ? [
+          {
+            id: 'iv-20261112-4e8a', title: '远星科技 · 上一场面试',
+            roundIndex: 1, status: 'done', at: now - 300000000, durationMs: 960000,
+            checklistTotal: 12, checklistProbed: 4, coverageRate: 4 / 12,
+            fluency: { turns: 6, speechRate: 2.7, pauseCount: 8 },
+          },
+          {
+            id: session.id, title: session.title, roundIndex: 2, status: session.status,
+            at: session.startedAt, durationMs: state.stats.durationMs,
+            checklistTotal: 14, checklistProbed: 5, coverageRate: 5 / 14,
+            fluency: { turns: 8, speechRate: 3.4, pauseCount: 5 },
+          },
+        ] : []
+        return {
+          profileId, title: current ? session.title : '',
+          sessionCount: demoSessions.length, sessions: demoSessions, topics: [],
+          uncoveredCoreTopics: current ? [checklist[6].topic, checklist[9].topic] : [],
         }
       }
       if (path.startsWith('/profiles')) {

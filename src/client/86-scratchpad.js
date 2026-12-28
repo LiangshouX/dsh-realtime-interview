@@ -439,7 +439,7 @@
         'data-iv-scratchpad-btn': '1',
         disabled: noSession,
         'aria-expanded': open && !noSession,
-        'aria-label': '演算板',
+        'aria-label': t('scratchpad.short'),
         title: '现场演算板 (Ctrl+`)',
         onClick: noSession ? undefined : toggleDrawer,
         style: {
@@ -471,7 +471,7 @@
             },
           })
           : null,
-        h('span', { key: 'label' }, '演算板'),
+        h('span', { key: 'label' }, t('scratchpad.short')),
       ])
 
       const statusNode = saving
@@ -519,7 +519,7 @@
           key: 'drawer',
           'data-iv-scratchpad': '1',
           role: 'region',
-          'aria-label': '现场演算板',
+          'aria-label': t('aria.scratchpad'),
           className: 'iv-s2 iv-grain',
           style: {
             position: 'absolute',
@@ -559,13 +559,13 @@
                 color: C.bone,
                 flex: '0 0 auto',
               },
-            }, '演算板'),
+            }, t('scratchpad.short')),
             !active
               ? h(Pill, { key: 'inactive', tone: 'faint' }, '未在面试中')
               : null,
             h('select', {
               key: 'lang',
-              'aria-label': '演算板语言',
+              'aria-label': t('aria.scratchpadLanguage'),
               value: language,
               onChange: handleLanguageChange,
               style: {
@@ -599,7 +599,7 @@
               h('button', {
                 key: 'close',
                 type: 'button',
-                'aria-label': '关闭演算板',
+                'aria-label': t('aria.scratchpadClose'),
                 title: '关闭 (Esc)',
                 onClick: closeDrawer,
                 style: {
@@ -613,7 +613,7 @@
           h('textarea', {
             key: 'editor',
             ref: textareaRef,
-            'aria-label': '现场演算板内容',
+            'aria-label': t('aria.scratchpadEditor'),
             value: text,
             placeholder: '代码、SQL 或草稿…',
             spellCheck: false,

@@ -388,6 +388,7 @@ async function readResource(service, segments, query) {
   }
   if (head === 'profiles') {
     if (rest.length === 0) return { profiles: await service.listProfiles() }
+    if (rest.length === 2 && rest[1] === 'compare') return await service.compareProfile(rest[0])
     return { profile: await service.getProfile(rest[0]) }
   }
   if (head === 'resumes') {
@@ -532,6 +533,8 @@ async function runAction(service, segments, body) {
           return await service.setJd(sessionId, body)
         case 'checklist':
           return await service.saveChecklist(sessionId, body.items)
+        case 'export':
+          return await service.exportSession(sessionId, body)
         case 'checklist-mutate':
           return await service.mutateChecklist(sessionId, body)
         case 'turn':

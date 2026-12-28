@@ -68,9 +68,6 @@ window.__ModuleLoader__.load({
     const DICT = {
       zh: {
         'brand.title': '模拟面试间',
-        // 「简历 + JD → 一场有准备的面试」这句副标题**已删除**：
-        // 它是设计说明书，不是界面（docs/DESIGN.md §1）。页头的品牌记号
-        // 与页面本身已经在说这件事，不必再写一行字解释自己。
         'tab.prepare': '准备',
         'tab.live': '面试中',
         'tab.report': '报告',
@@ -90,10 +87,8 @@ window.__ModuleLoader__.load({
         'action.asr.off': '停止识别',
         'action.speak': '朗读问题',
         'action.upload': '上传文件',
-        // 页头上的两枚芯片：卷宗库（末两段路径 + 可点换目录）与关闭通知。
         'action.browse': '浏览…',
         'action.closeNotice': '关闭通知',
-        // 场次行的两个悬停动作。
         'action.archive': '归档',
         'action.unarchive': '取出',
         'action.delete': '删除',
@@ -105,6 +100,64 @@ window.__ModuleLoader__.load({
         'theme.light': '亮色',
         'theme.toDark': '切换到暗色主题',
         'theme.toLight': '切换到亮色主题',
+        'action.retry': '重试',
+        'state.loading': '加载中…',
+        'state.draft': '草稿',
+        'state.running': '进行中',
+        'state.paused': '已暂停',
+        'state.done': '已结束',
+        'spec.level': '职级难度',
+        'spec.style': '面试风格',
+        'spec.language': '面试语种',
+        'spec.intern': '实习生',
+        'spec.junior': '初级',
+        'spec.senior': '资深',
+        'spec.staff': '专家',
+        'spec.coaching': '引导式',
+        'spec.standard': '标准',
+        'spec.stress': '压力式',
+        'spec.zh': '中文',
+        'spec.en': '英语',
+        'round.badge': '第 {n} 面',
+        'round.next': '开始第 {n} 面',
+        'scratchpad.title': '现场演算板',
+        'scratchpad.short': '演算板',
+        'scratchpad.language': '语言',
+        'scratchpad.saved': '已保存',
+        'scratchpad.saving': '保存中…',
+        'replay.title': '回放',
+        'replay.mux': '合成音视频',
+        'replay.muxing': '合成中…',
+        'replay.timeline': '时间轴',
+        'diagnostics.title': '四链路诊断',
+        'diagnostics.run': '运行诊断',
+        'diagnostics.running': '诊断中…',
+        'diagnostics.camera': '摄像头',
+        'diagnostics.asr': '语音识别',
+        'diagnostics.tts': '语音播报',
+        'diagnostics.credentials': '凭据与助手',
+        'compare.title': '同档案历场对比',
+        'compare.empty': '当前档案暂无场次',
+        'compare.one': '当前档案仅 1 场记录',
+        'compare.duration': '有效时长 {duration}',
+        'compare.coverage': '考点 {probed}/{total}',
+        'compare.fluency': '语速 {rate} 单位/秒 · 长停顿 {pauses} 次',
+        'compare.uncovered': '未覆盖核心考点',
+        'compare.loadFailed': '对比加载失败：{reason}',
+        'export.redact': '脱敏导出',
+        'export.html': '导出 HTML',
+        'export.md': '导出 MD',
+        'export.exporting': '导出中…',
+        'export.done': '已导出',
+        'export.redacted': '已导出 · 脱敏 {count} 处',
+        'export.failed': '导出失败：{reason}',
+        'aria.tabs': '面试间页签',
+        'aria.sessionActions': '场次操作',
+        'aria.scratchpad': '现场演算板',
+        'aria.scratchpadLanguage': '演算板语言',
+        'aria.scratchpadClose': '关闭演算板',
+        'aria.scratchpadEditor': '现场演算板内容',
+        'aria.export': '导出复盘包',
       },
       en: {
         'brand.title': 'Mock interview room',
@@ -140,7 +193,89 @@ window.__ModuleLoader__.load({
         'theme.light': 'Light',
         'theme.toDark': 'Switch to the dark theme',
         'theme.toLight': 'Switch to the light theme',
+        'action.retry': 'Retry',
+        'state.loading': 'Loading…',
+        'state.draft': 'Draft',
+        'state.running': 'In progress',
+        'state.paused': 'Paused',
+        'state.done': 'Finished',
+        'spec.level': 'Seniority',
+        'spec.style': 'Interview style',
+        'spec.language': 'Interview language',
+        'spec.intern': 'Intern',
+        'spec.junior': 'Junior',
+        'spec.senior': 'Senior',
+        'spec.staff': 'Staff',
+        'spec.coaching': 'Coaching',
+        'spec.standard': 'Standard',
+        'spec.stress': 'Stress',
+        'spec.zh': 'Chinese',
+        'spec.en': 'English',
+        'round.badge': 'Round {n}',
+        'round.next': 'Start round {n}',
+        'scratchpad.title': 'Interview scratchpad',
+        'scratchpad.short': 'Scratchpad',
+        'scratchpad.language': 'Language',
+        'scratchpad.saved': 'Saved',
+        'scratchpad.saving': 'Saving…',
+        'replay.title': 'Playback',
+        'replay.mux': 'Merge audio and video',
+        'replay.muxing': 'Merging…',
+        'replay.timeline': 'Timeline',
+        'diagnostics.title': 'Diagnostics',
+        'diagnostics.run': 'Run diagnostics',
+        'diagnostics.running': 'Running diagnostics…',
+        'diagnostics.camera': 'Camera',
+        'diagnostics.asr': 'Speech recognition',
+        'diagnostics.tts': 'Speech synthesis',
+        'diagnostics.credentials': 'Credentials and assistant',
+        'compare.title': 'Compare interviews',
+        'compare.empty': 'No interviews in this profile',
+        'compare.one': 'This profile has one interview',
+        'compare.duration': 'Duration {duration}',
+        'compare.coverage': 'Topics {probed}/{total}',
+        'compare.fluency': '{rate} units/s · {pauses} long pauses',
+        'compare.uncovered': 'Uncovered core topics',
+        'compare.loadFailed': 'Could not load comparison: {reason}',
+        'export.redact': 'Redact personal information',
+        'export.html': 'Export HTML',
+        'export.md': 'Export MD',
+        'export.exporting': 'Exporting…',
+        'export.done': 'Exported',
+        'export.redacted': 'Exported · {count} redactions',
+        'export.failed': 'Export failed: {reason}',
+        'aria.tabs': 'Interview tabs',
+        'aria.sessionActions': 'Interview actions',
+        'aria.scratchpad': 'Interview scratchpad',
+        'aria.scratchpadLanguage': 'Scratchpad language',
+        'aria.scratchpadClose': 'Close scratchpad',
+        'aria.scratchpadEditor': 'Scratchpad editor',
+        'aria.export': 'Export interview dossier',
       },
+    }
+
+    let readHostUiLocale
+
+    function normalizeUiLocale(raw) {
+      return /^en(?:[-_]|$)/i.test(String(raw ?? '').trim()) ? 'en' : 'zh'
+    }
+
+    function currentUiLocale(hostLocale = readHostUiLocale?.()) {
+      const explicit = typeof window !== 'undefined' ? window.__DSH_LOCALE__ : undefined
+      return normalizeUiLocale(hostLocale) === 'en' || normalizeUiLocale(explicit) === 'en' ? 'en' : 'zh'
+    }
+
+    function t(key, params, langOverride) {
+      const lang = langOverride === undefined ? currentUiLocale() : normalizeUiLocale(langOverride)
+      const message = Object.hasOwn(DICT[lang], key)
+        ? DICT[lang][key]
+        : (Object.hasOwn(DICT.zh, key) ? DICT.zh[key] : key)
+      return String(message).replace(/\{(\w+)\}/g, (token, name) =>
+        params != null && Object.hasOwn(params, name) ? String(params[name]) : token)
+    }
+
+    function speechLocaleFor(interviewLanguage) {
+      return normalizeUiLocale(interviewLanguage) === 'en' ? 'en-US' : 'zh-CN'
     }
 
     // ── type ──────────────────────────────────────────────────────────────
@@ -2389,7 +2524,7 @@ window.__ModuleLoader__.load({
      * **必须能降级。** Chromium 的识别后端在很多网络环境里不可达，
      * 所以这里把「识别不可用」当成正常状态暴露出来，而不是抛错。
      */
-    function useAsr(onFinal) {
+    function useAsr(onFinal, locale = 'zh-CN') {
       const [active, setActive] = useState(false)
       const [interim, setInterim] = useState('')
       const [error, setError] = useState(undefined)
@@ -2420,7 +2555,7 @@ window.__ModuleLoader__.load({
         }
         finalRef.current = ''
         const recognition = new Constructor()
-        recognition.lang = 'zh-CN'
+        recognition.lang = locale
         recognition.continuous = true
         recognition.interimResults = true
         recognition.onresult = event => {
@@ -2462,9 +2597,9 @@ window.__ModuleLoader__.load({
           setError('语音识别启动失败，请用键盘输入。')
           return false
         }
-      }, [stop])
+      }, [stop, locale])
 
-      useEffect(() => () => stop(), [stop])
+      useEffect(() => () => stop(), [stop, locale])
 
       return { supported, active, interim, error, start, stop }
     }
@@ -3214,13 +3349,16 @@ window.__ModuleLoader__.load({
         .filter(item => item !== '' && HAS_CONTENT.test(item))
     }
 
-    /** 按名称挑一个尽量不"机器"的中文音色。 */
-    function pickBrowserVoice(voices) {
+    /** 优先使用场次语种的系统音色。 */
+    function pickBrowserVoice(voices, locale) {
       const list = Array.isArray(voices) ? voices : []
       const chinese = list.filter(voice => /zh|cmn|Chinese|普通话/i.test(`${voice.lang} ${voice.name}`))
-      const scored = (chinese.length > 0 ? chinese : list).map(voice => {
+      const english = locale === 'en-US'
+      const matches = english ? list.filter(voice => /^en(?:-|_|$)/i.test(voice.lang)) : chinese
+      const candidates = english && matches.length === 0 ? [] : (matches.length > 0 ? matches : list)
+      const scored = candidates.map(voice => {
         const name = `${voice.name} ${voice.lang}`
-        let score = 0
+        let score = voice.lang?.toLowerCase() === locale.toLowerCase() ? 3 : 0
         if (/Natural/i.test(name)) score += 6
         if (/Online|Neural/i.test(name)) score += 4
         if (/Xiaoxiao|Xiaoyi|Yunxi|Yunyang|Yunxia|Tingting/i.test(name)) score += 3
@@ -3315,6 +3453,7 @@ window.__ModuleLoader__.load({
      * @param {object|undefined} config 面板配置（可带 `sessionId` 透传单场音色覆盖）
      */
     function useSpeech(status, config) {
+      const locale = typeof speechLocaleFor === 'function' ? speechLocaleFor(config?.interviewLanguage) : 'zh-CN'
       const [speaking, setSpeaking] = useState(false)
       const [loading, setLoading] = useState(false)
       const [notice, setNotice] = useState(undefined)
@@ -3556,7 +3695,7 @@ window.__ModuleLoader__.load({
         try {
           window.speechSynthesis.cancel()
         } catch { /* 没有在播 */ }
-        const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
+        const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [], locale)
         const startedAt = voiceNowMs()
         browserEnvelopeRef.current = {
           active: true,
@@ -3568,7 +3707,7 @@ window.__ModuleLoader__.load({
         }
         const utterances = sentences.map((sentence, index) => {
           const utterance = new window.SpeechSynthesisUtterance(sentence)
-          utterance.lang = 'zh-CN'
+          utterance.lang = locale
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
           const isLast = index === sentences.length - 1
@@ -3615,7 +3754,7 @@ window.__ModuleLoader__.load({
           return false
         }
         return true
-      }, [quieten])
+      }, [quieten, locale])
 
       /** 云端首句已播出后，中间某单句合成或解码失败时的单句浏览器音色兜底（不改整队 speaking 生命周期）。 */
       const speakBrowserSingle = useCallback((sentence, rate) => {
@@ -3643,9 +3782,9 @@ window.__ModuleLoader__.load({
           try {
             window.speechSynthesis.cancel()
           } catch { /* ignore */ }
-          const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
+          const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [], locale)
           const utterance = new window.SpeechSynthesisUtterance(text)
-          utterance.lang = 'zh-CN'
+          utterance.lang = locale
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
           browserEnvelopeRef.current = {
@@ -3677,7 +3816,7 @@ window.__ModuleLoader__.load({
             finish(false)
           }
         })
-      }, [quieten])
+      }, [quieten, locale])
 
       /**
        * 尝试走服务端流式合成端点 `/interviewer/api/tts/stream`：
@@ -7802,7 +7941,7 @@ window.__ModuleLoader__.load({
               if (disabled === true || active) return
               onChange(option.value)
             },
-          }, option.label)
+          }, currentUiLocale() === 'en' ? t('spec.' + option.value) : option.label)
         })),
       ])
     }
@@ -7832,7 +7971,7 @@ window.__ModuleLoader__.load({
         style: S.overlay,
         role: 'dialog',
         'aria-modal': 'true',
-        'aria-label': `开始第 ${nextRound} 面`,
+        'aria-label': t('round.next', { n: nextRound }),
         onClick: event => { if (!busy && event.target === event.currentTarget) onCancel() },
       }, h('div', {
         key: 'card',
@@ -7846,7 +7985,7 @@ window.__ModuleLoader__.load({
           key: 'head',
           style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' },
         }, [
-          h('div', { key: 't', style: S.cardTitle }, `开始第 ${nextRound} 面`),
+          h('div', { key: 't', style: S.cardTitle }, t('round.next', { n: nextRound })),
           h('button', {
             key: 'bump',
             type: 'button',
@@ -9215,7 +9354,7 @@ window.__ModuleLoader__.load({
               key: 'round',
               tone: roundIndex > 1 ? 'jade' : 'faint',
               title: parentSessionId !== '' ? `承接自上一面（${parentSessionId}）` : '首轮面试',
-            }, `第 ${roundIndex} 面`),
+            }, t('round.badge', { n: roundIndex })),
             ...agentChips,
             h('button', { key: 'b', style: S.btn('primary', busy), onClick: saveIdentity }, '保存'),
           ]),
@@ -9303,7 +9442,7 @@ window.__ModuleLoader__.load({
                     title: `基于本场新建第 ${roundIndex + 1} 面（自动继承简历、JD 与岗位信息）`,
                     style: { ...S.btn(false, busy || nextRoundBusy), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
                     onClick: () => setNextRoundOpen(true),
-                  }, `开始第 ${roundIndex + 1} 面`)
+                  }, t('round.next', { n: roundIndex + 1 }))
                   : null,
               ])
               : null,
@@ -9474,6 +9613,14 @@ window.__ModuleLoader__.load({
                     onClick: () => { void syncProfile(session.session.profileId) },
                   }, '回写'),
                 ])
+                : null,
+              session?.session?.profileId && typeof ProfileComparePanel === 'function'
+                ? h(ProfileComparePanel, {
+                  key: 'profile-compare',
+                  profileId: session.session.profileId,
+                  currentSessionId: session.session.id,
+                  onSelectSession: props.onSelectSession,
+                })
                 : null,
             ]),
           ]),
@@ -9766,7 +9913,9 @@ window.__ModuleLoader__.load({
         [],
         data => (data === undefined ? undefined : JSON.stringify(data)),
       )
-      const speechConfig = useMemo(() => ({ ...config, sessionId }), [config, sessionId])
+      const interviewLanguage = session?.session?.language
+      const speechLocale = typeof speechLocaleFor === 'function' ? speechLocaleFor(interviewLanguage) : 'zh-CN'
+      const speechConfig = useMemo(() => ({ ...config, sessionId, interviewLanguage }), [config, sessionId, interviewLanguage])
       const tts = useSpeech(voiceStatus.data?.tts, speechConfig)
       const videoRef = useRef(null)
       const [answer, setAnswer] = useState('')
@@ -9900,11 +10049,11 @@ window.__ModuleLoader__.load({
         }, 100)
       }, [])
 
-      const webAsr = useAsr(appendRecognized)
+      const webAsr = useAsr(appendRecognized, speechLocale)
       const segmentAsr = useSegmentAsr(appendRecognized, {
         stream: audioOnly,
         sessionId,
-        language: voiceStatus.data?.asr?.language ?? 'zh',
+        language: interviewLanguage === 'en' ? 'en' : (voiceStatus.data?.asr?.language ?? 'zh'),
         realtime: config?.asrRealtime !== false,
         // 双层静音（§3.1）：450ms 转写分段照旧不动；这里是第二层话轮判定，
         // 共用同一条 VAD 帧时间线。armed/judge 每帧从 ref 读最新值。
@@ -12846,6 +12995,21 @@ window.__ModuleLoader__.load({
           ]),
         ]),
 
+        session?.session?.id && typeof SessionExportBar === 'function'
+          ? h('div', { key: 'export-bar', style: { marginBottom: 16 } }, h(SessionExportBar, {
+            sessionId: session.session.id,
+            sessionTitle: session.session.title,
+            notify,
+          }))
+          : null,
+        session?.session?.profileId && typeof ProfileComparePanel === 'function'
+          ? h('div', { key: 'report-profile-compare', style: { marginBottom: 16 } }, h(ProfileComparePanel, {
+            profileId: session.session.profileId,
+            currentSessionId: session.session.id,
+            onSelectSession: props.onSelectSession,
+          }))
+          : null,
+
         h(AgentTaskRow, {
           key: 'report-task',
           task: reportTask,
@@ -12874,7 +13038,7 @@ window.__ModuleLoader__.load({
               key: 'phead',
               style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12, minWidth: 0 },
             }, [
-              h(Meta, { key: 'lbl' }, '现场回放'),
+              h(Meta, { key: 'lbl' }, currentUiLocale() === 'en' ? t('replay.title') : '现场回放'),
               h(Pill, {
                 key: 'kind',
                 tone: activeIsMuxed ? 'jade' : activeIsAudio ? 'faint' : 'amber',
@@ -12895,7 +13059,7 @@ window.__ModuleLoader__.load({
                   title: '将摄像头 MP4 画面与录音合成为单文件回放',
                   style: { ...S.btn(false, muxing), padding: '4px 12px', fontSize: TYPE.sub.fontSize, marginLeft: 'auto' },
                   onClick: () => { void runManualMux() },
-                }, muxing ? '合成中…' : '合成回放')
+                }, muxing ? t('replay.muxing') : (currentUiLocale() === 'en' ? t('replay.mux') : '合成回放'))
                 : null,
             ]),
 
@@ -13503,14 +13667,14 @@ function DiagnosticsPanel({ sessionId, config }) {
       key: 'head',
       style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12, minWidth: 0 },
     }, [
-      h('span', { key: 'title', style: S.cardTitle }, '四链路诊断'),
+      h('span', { key: 'title', style: S.cardTitle }, t('diagnostics.title')),
       h('button', {
         key: 'run',
         type: 'button',
         disabled: running,
         style: { ...S.btn('primary', running), marginLeft: 'auto' },
         onClick: runDiagnostics,
-      }, running ? '诊断中…' : '运行诊断'),
+      }, t(running ? 'diagnostics.running' : 'diagnostics.run')),
     ]),
     h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column' } },
       items.map((item, index) => {
@@ -14036,7 +14200,7 @@ function DiagnosticsPanel({ sessionId, config }) {
         'data-iv-scratchpad-btn': '1',
         disabled: noSession,
         'aria-expanded': open && !noSession,
-        'aria-label': '演算板',
+        'aria-label': t('scratchpad.short'),
         title: '现场演算板 (Ctrl+`)',
         onClick: noSession ? undefined : toggleDrawer,
         style: {
@@ -14068,7 +14232,7 @@ function DiagnosticsPanel({ sessionId, config }) {
             },
           })
           : null,
-        h('span', { key: 'label' }, '演算板'),
+        h('span', { key: 'label' }, t('scratchpad.short')),
       ])
 
       const statusNode = saving
@@ -14116,7 +14280,7 @@ function DiagnosticsPanel({ sessionId, config }) {
           key: 'drawer',
           'data-iv-scratchpad': '1',
           role: 'region',
-          'aria-label': '现场演算板',
+          'aria-label': t('aria.scratchpad'),
           className: 'iv-s2 iv-grain',
           style: {
             position: 'absolute',
@@ -14156,13 +14320,13 @@ function DiagnosticsPanel({ sessionId, config }) {
                 color: C.bone,
                 flex: '0 0 auto',
               },
-            }, '演算板'),
+            }, t('scratchpad.short')),
             !active
               ? h(Pill, { key: 'inactive', tone: 'faint' }, '未在面试中')
               : null,
             h('select', {
               key: 'lang',
-              'aria-label': '演算板语言',
+              'aria-label': t('aria.scratchpadLanguage'),
               value: language,
               onChange: handleLanguageChange,
               style: {
@@ -14196,7 +14360,7 @@ function DiagnosticsPanel({ sessionId, config }) {
               h('button', {
                 key: 'close',
                 type: 'button',
-                'aria-label': '关闭演算板',
+                'aria-label': t('aria.scratchpadClose'),
                 title: '关闭 (Esc)',
                 onClick: closeDrawer,
                 style: {
@@ -14210,7 +14374,7 @@ function DiagnosticsPanel({ sessionId, config }) {
           h('textarea', {
             key: 'editor',
             ref: textareaRef,
-            'aria-label': '现场演算板内容',
+            'aria-label': t('aria.scratchpadEditor'),
             value: text,
             placeholder: '代码、SQL 或草稿…',
             spellCheck: false,
@@ -14237,6 +14401,145 @@ function DiagnosticsPanel({ sessionId, config }) {
         : null
 
       return h(React.Fragment, null, [triggerButton, drawerNode])
+    }
+
+    // These views are mounted at Gate 5, together with the locale helpers.
+    function ProfileComparePanel({ profileId, currentSessionId, onSelectSession }) {
+      return profileId ? h(ProfileCompareDetails, { key: profileId, profileId, currentSessionId, onSelectSession }) : null
+    }
+
+    function ProfileCompareDetails({ profileId, currentSessionId, onSelectSession }) {
+      const [expanded, setExpanded] = useState(false)
+      const [attempt, setAttempt] = useState(0)
+      const [result, setResult] = useState(undefined)
+
+      useEffect(() => {
+        if (!expanded) return undefined
+        const controller = new AbortController()
+        apiGet('profiles/' + encodeURIComponent(profileId) + '/compare', undefined, { signal: controller.signal })
+          .then(data => { if (!controller.signal.aborted) setResult({ data }) })
+          .catch(error => { if (!controller.signal.aborted) setResult({ error: error.message }) })
+        return () => controller.abort()
+      }, [profileId, expanded, attempt])
+
+      const data = result?.data
+      const details = data?.sessions?.length >= 2 ? [
+        h('div', { key: 'sessions', style: { display: 'grid', gap: 8 } }, data.sessions.map(row => {
+          const canSelect = row.id !== currentSessionId && typeof onSelectSession === 'function'
+          const fluency = row.fluency
+          return h('div', {
+            key: row.id,
+            className: 'iv-well',
+            'aria-current': row.id === currentSessionId ? 'true' : undefined,
+            style: { display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: 8, borderRadius: RADIUS.sm, minWidth: 0 },
+          }, [
+            h(canSelect ? 'button' : 'span', {
+              key: 'session', type: canSelect ? 'button' : undefined,
+              style: { ...(canSelect ? S.btn(false, false) : TYPE.body), minWidth: 0, maxWidth: '100%', whiteSpace: 'normal', overflowWrap: 'anywhere', textAlign: 'left' },
+              onClick: canSelect ? () => onSelectSession(row.id) : undefined,
+            }, t('round.badge', { n: row.roundIndex }) + ' · ' + row.title),
+            h(Meta, { key: 'stats', style: { minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' } }, [
+              t('compare.duration', { duration: formatClock(row.durationMs) }),
+              t('compare.coverage', { probed: row.checklistProbed, total: row.checklistTotal }),
+              fluency?.turns > 0 ? t('compare.fluency', { rate: fluency.speechRate ?? 0, pauses: fluency.pauseCount ?? 0 }) : null,
+            ].filter(Boolean).join(' · ')),
+          ])
+        })),
+        data.uncoveredCoreTopics?.length > 0 ? h('div', {
+          key: 'uncovered', style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, overflowWrap: 'anywhere' },
+        }, [
+          h(Meta, { key: 'label' }, t('compare.uncovered')),
+          ...data.uncoveredCoreTopics.map(topic => h(Pill, { key: 'topic:' + topic, tone: 'faint', style: { minWidth: 0, whiteSpace: 'normal', overflowWrap: 'anywhere' } }, topic)),
+        ]) : null,
+      ] : [
+        h(Quiet, { key: 'status' }, t(data?.sessions?.length === 1 ? 'compare.one' : 'compare.empty')),
+      ]
+
+      return h(Panel, { pad: 12, style: { display: 'grid', gap: 8, minWidth: 0 } }, [
+        h('div', { key: 'trigger' }, h('button', {
+          type: 'button', 'aria-expanded': expanded, style: S.btn(false, false),
+          onClick: () => {
+            setResult(undefined)
+            setExpanded(value => !value)
+          },
+        }, t('compare.title'))),
+        !expanded ? null : result === undefined
+          ? h('div', { key: 'loading', role: 'status' }, h(Quiet, null, t('state.loading')))
+          : result.error !== undefined
+            ? h('div', { key: 'error', role: 'alert', style: { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' } }, [
+              h(Quiet, { key: 'reason', tone: 'warn' }, t('compare.loadFailed', { reason: result.error })),
+              h('button', {
+                key: 'retry', type: 'button', style: S.btn(false, false),
+                onClick: () => {
+                  setResult(undefined)
+                  setAttempt(value => value + 1)
+                },
+              }, t('action.retry')),
+            ])
+            : details,
+      ])
+    }
+
+    function SessionExportBar({ sessionId, sessionTitle, notify }) {
+      return sessionId ? h(SessionExportActions, { key: sessionId, sessionId, sessionTitle, notify }) : null
+    }
+
+    function SessionExportActions({ sessionId, sessionTitle, notify }) {
+      const [redact, setRedact] = useState(true)
+      const [pending, setPending] = useState(undefined)
+      const [status, setStatus] = useState(undefined)
+      const currentRequest = useRef(undefined)
+      useEffect(() => () => currentRequest.current?.abort(), [])
+
+      const download = useCallback(async format => {
+        if (currentRequest.current !== undefined) return
+        const controller = new AbortController()
+        currentRequest.current = controller
+        setPending(format)
+        setStatus(undefined)
+        try {
+          const result = await apiPost('sessions/' + encodeURIComponent(sessionId) + '/export',
+            { format, redact }, { signal: controller.signal })
+          if (controller.signal.aborted) return
+          const url = URL.createObjectURL(new Blob([result.content], { type: result.mimeType }))
+          const anchor = document.createElement('a')
+          try {
+            anchor.href = url
+            anchor.download = result.filename
+            document.body.appendChild(anchor)
+            anchor.click()
+          } finally {
+            anchor.remove()
+            setTimeout(() => URL.revokeObjectURL(url), 0)
+          }
+          const message = redact ? t('export.redacted', { count: result.redactedCount }) : t('export.done')
+          if (notify) notify(message, undefined, 'ok')
+          else setStatus({ message })
+        } catch (error) {
+          if (controller.signal.aborted) return
+          const message = t('export.failed', { reason: error.message })
+          if (notify) notify(message, undefined, 'error')
+          else setStatus({ message, error: true })
+        } finally {
+          currentRequest.current = undefined
+          if (!controller.signal.aborted) setPending(undefined)
+        }
+      }, [sessionId, redact, notify])
+
+      return h('div', {
+        role: 'group', 'aria-label': t('aria.export'), 'aria-busy': pending !== undefined, title: sessionTitle,
+        style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 8, minWidth: 0, ...TYPE.sub },
+      }, [
+        h('label', { key: 'redact', style: { display: 'inline-flex', gap: 4, alignItems: 'center' } }, [
+          h('input', { key: 'input', type: 'checkbox', checked: redact, disabled: pending !== undefined, onChange: event => setRedact(event.target.checked) }),
+          t('export.redact'),
+        ]),
+        ...['html', 'md'].map(format => h('button', {
+          key: format, type: 'button', disabled: pending !== undefined, style: S.btn(false, pending !== undefined),
+          onClick: () => { void download(format) },
+        }, t(pending === format ? 'export.exporting' : 'export.' + format))),
+        status ? h('span', { key: 'status', role: status.error ? 'alert' : 'status' }, status.message) : null,
+      ])
     }
 
 /**
@@ -16385,10 +16688,10 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
      * 是一等页签——截图闸门与布局闸门都按这张表点。
      */
     const PANEL_TABS = [
-      { key: 'prepare', label: '准备', guard: '切换到「准备」' },
-      { key: 'live', label: '面试中', guard: '切换到「面试中」' },
-      { key: 'report', label: '报告', guard: '切换到「报告」' },
-      { key: 'settings', label: '设置', guard: '切换到「设置」' },
+      { key: 'prepare', guard: '切换到「准备」' },
+      { key: 'live', guard: '切换到「面试中」' },
+      { key: 'report', guard: '切换到「报告」' },
+      { key: 'settings', guard: '切换到「设置」' },
     ]
 
     /**
@@ -16551,8 +16854,11 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
       return candidate
     }
 
+    let subscribeHostUiLocale = () => () => {}
+
     /** The whole panel. */
     function Interviewer() {
+      React.useSyncExternalStore(subscribeHostUiLocale, currentUiLocale, () => 'zh')
       const [tab, setTab] = useState('prepare')
       const [selected, setSelected] = useState(undefined)
       const [notice, setNotice] = useState(undefined)
@@ -17148,7 +17454,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
       const tabStrip = h('div', {
         key: 'tabs',
         role: 'tablist',
-        'aria-label': '面试阶段',
+        'aria-label': currentUiLocale() === 'en' ? t('aria.tabs') : '面试阶段',
         style: {
           ...S.tabs,
           marginLeft: 0,
@@ -17177,7 +17483,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
           role: 'tab',
           tabIndex: 0,
           'aria-selected': tab === item.key,
-          title: item.label,
+          title: t('tab.' + item.key),
           style: {
             ...S.tab(tab === item.key),
             // 选中项：**从槽里抬起来的那一格**——用统一的 elev-1（内高光 +
@@ -17196,7 +17502,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
             if (tab === item.key) return
             guardRun(item.guard, () => setTab(item.key))
           },
-        }, item.label)),
+        }, t('tab.' + item.key))),
       ])
 
       // 主题切换：**一个图标**，不写「亮色/暗色」四个字。
@@ -17234,7 +17540,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
         type: 'button',
         style: { ...S.btn('primary', false), flex: '0 0 auto', padding: '8px 14px' },
         onClick: () => guardRun('新建面试', createSession),
-      }, '新建面试')
+      }, t('action.new'))
 
       /**
        * 卷宗库：**收进一枚芯片，但仍然可查、可换。**
@@ -17676,7 +17982,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
                 h('span', {
                   key: 'brand',
                   style: { ...S.title, flex: '0 0 auto', whiteSpace: 'nowrap' },
-                }, '模拟面试间'),
+                }, t('brand.title')),
                 current === undefined
                   ? null
                   : h('span', {
@@ -17911,7 +18217,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
                       type: 'button',
                       style: S.btn('primary', false),
                       onClick: () => guardRun('新建面试', createSession),
-                    }, '新建面试'),
+                    }, t('action.new')),
                   }),
                 ])
                 : narrow
@@ -18066,6 +18372,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
                       session,
                       config,
                       onChanged: refreshAll,
+                      onSelectSession: nextId => guardRun('切换场次', () => setSelected(nextId)),
                       notify,
                       onGoLive: () => guardRun('续接面试', () => setTab('live')),
                     })
@@ -18137,6 +18444,9 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        const locale = ctx.locale
+        readHostUiLocale = () => locale?.getLocale?.()?.active
+        if (typeof locale?.subscribe === 'function') subscribeHostUiLocale = locale.subscribe.bind(locale)
         try {
           ctx.effect(() => ctx.locale.register(LOCALE_NS, DICT), 'interviewer: dictionaries')
         } catch {
@@ -18155,7 +18465,7 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 7,
-          label: () => '模拟面试间',
+          label: () => t('brand.title'),
         }, InterviewerIcon))
       },
     }

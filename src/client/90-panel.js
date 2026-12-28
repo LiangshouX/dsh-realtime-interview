@@ -49,10 +49,10 @@
      * 是一等页签——截图闸门与布局闸门都按这张表点。
      */
     const PANEL_TABS = [
-      { key: 'prepare', label: '准备', guard: '切换到「准备」' },
-      { key: 'live', label: '面试中', guard: '切换到「面试中」' },
-      { key: 'report', label: '报告', guard: '切换到「报告」' },
-      { key: 'settings', label: '设置', guard: '切换到「设置」' },
+      { key: 'prepare', guard: '切换到「准备」' },
+      { key: 'live', guard: '切换到「面试中」' },
+      { key: 'report', guard: '切换到「报告」' },
+      { key: 'settings', guard: '切换到「设置」' },
     ]
 
     /**
@@ -215,8 +215,11 @@
       return candidate
     }
 
+    let subscribeHostUiLocale = () => () => {}
+
     /** The whole panel. */
     function Interviewer() {
+      React.useSyncExternalStore(subscribeHostUiLocale, currentUiLocale, () => 'zh')
       const [tab, setTab] = useState('prepare')
       const [selected, setSelected] = useState(undefined)
       const [notice, setNotice] = useState(undefined)
@@ -812,7 +815,7 @@
       const tabStrip = h('div', {
         key: 'tabs',
         role: 'tablist',
-        'aria-label': '面试阶段',
+        'aria-label': currentUiLocale() === 'en' ? t('aria.tabs') : '面试阶段',
         style: {
           ...S.tabs,
           marginLeft: 0,
@@ -841,7 +844,7 @@
           role: 'tab',
           tabIndex: 0,
           'aria-selected': tab === item.key,
-          title: item.label,
+          title: t('tab.' + item.key),
           style: {
             ...S.tab(tab === item.key),
             // 选中项：**从槽里抬起来的那一格**——用统一的 elev-1（内高光 +
@@ -860,7 +863,7 @@
             if (tab === item.key) return
             guardRun(item.guard, () => setTab(item.key))
           },
-        }, item.label)),
+        }, t('tab.' + item.key))),
       ])
 
       // 主题切换：**一个图标**，不写「亮色/暗色」四个字。
@@ -898,7 +901,7 @@
         type: 'button',
         style: { ...S.btn('primary', false), flex: '0 0 auto', padding: '8px 14px' },
         onClick: () => guardRun('新建面试', createSession),
-      }, '新建面试')
+      }, t('action.new'))
 
       /**
        * 卷宗库：**收进一枚芯片，但仍然可查、可换。**
@@ -1340,7 +1343,7 @@
                 h('span', {
                   key: 'brand',
                   style: { ...S.title, flex: '0 0 auto', whiteSpace: 'nowrap' },
-                }, '模拟面试间'),
+                }, t('brand.title')),
                 current === undefined
                   ? null
                   : h('span', {
@@ -1575,7 +1578,7 @@
                       type: 'button',
                       style: S.btn('primary', false),
                       onClick: () => guardRun('新建面试', createSession),
-                    }, '新建面试'),
+                    }, t('action.new')),
                   }),
                 ])
                 : narrow
@@ -1730,6 +1733,7 @@
                       session,
                       config,
                       onChanged: refreshAll,
+                      onSelectSession: nextId => guardRun('切换场次', () => setSelected(nextId)),
                       notify,
                       onGoLive: () => guardRun('续接面试', () => setTab('live')),
                     })
@@ -1801,6 +1805,9 @@
     return {
       inject: ['slots', 'locale'],
       apply(ctx) {
+        const locale = ctx.locale
+        readHostUiLocale = () => locale?.getLocale?.()?.active
+        if (typeof locale?.subscribe === 'function') subscribeHostUiLocale = locale.subscribe.bind(locale)
         try {
           ctx.effect(() => ctx.locale.register(LOCALE_NS, DICT), 'interviewer: dictionaries')
         } catch {
@@ -1819,7 +1826,7 @@
           name: 'sidebar.panellist',
           id: PANEL_ID,
           order: 7,
-          label: () => '模拟面试间',
+          label: () => t('brand.title'),
         }, InterviewerIcon))
       },
     }

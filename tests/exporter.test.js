@@ -95,3 +95,13 @@ test('HTML dossier renders semantic Markdown and escapes all untrusted text', ()
   assert.match(result.content, /@media print/)
   assert.doesNotMatch(result.content, /<(script|img|link)\b/i)
 })
+
+test('redacted dossiers cover a delimited resume name and the company prefix used in the title', () => {
+  const result = exportSessionDossier({
+    session: { id: 'iv-20261228120000-a1b2', title: '远星 · 高级后端', company: '远星科技' },
+    documents: { resume: '陈屿 / 男 / 2.5 年后端' },
+    report: '陈屿参加了远星的面试。',
+  })
+  assert.doesNotMatch(result.content + result.filename, /陈屿|远星/)
+  assert.equal(result.redactedCount, 4)
+})

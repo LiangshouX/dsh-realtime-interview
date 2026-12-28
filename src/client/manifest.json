@@ -16,6 +16,7 @@
     "84-report.js",
     "85-diagnostics.js",
     "86-scratchpad.js",
+    "87-compare-export.js",
     "81-settings.js",
     "90-panel.js"
   ]

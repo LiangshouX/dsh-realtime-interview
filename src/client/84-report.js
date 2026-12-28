@@ -581,6 +581,21 @@
           ]),
         ]),
 
+        session?.session?.id && typeof SessionExportBar === 'function'
+          ? h('div', { key: 'export-bar', style: { marginBottom: 16 } }, h(SessionExportBar, {
+            sessionId: session.session.id,
+            sessionTitle: session.session.title,
+            notify,
+          }))
+          : null,
+        session?.session?.profileId && typeof ProfileComparePanel === 'function'
+          ? h('div', { key: 'report-profile-compare', style: { marginBottom: 16 } }, h(ProfileComparePanel, {
+            profileId: session.session.profileId,
+            currentSessionId: session.session.id,
+            onSelectSession: props.onSelectSession,
+          }))
+          : null,
+
         h(AgentTaskRow, {
           key: 'report-task',
           task: reportTask,
@@ -609,7 +624,7 @@
               key: 'phead',
               style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 12, minWidth: 0 },
             }, [
-              h(Meta, { key: 'lbl' }, '现场回放'),
+              h(Meta, { key: 'lbl' }, currentUiLocale() === 'en' ? t('replay.title') : '现场回放'),
               h(Pill, {
                 key: 'kind',
                 tone: activeIsMuxed ? 'jade' : activeIsAudio ? 'faint' : 'amber',
@@ -630,7 +645,7 @@
                   title: '将摄像头 MP4 画面与录音合成为单文件回放',
                   style: { ...S.btn(false, muxing), padding: '4px 12px', fontSize: TYPE.sub.fontSize, marginLeft: 'auto' },
                   onClick: () => { void runManualMux() },
-                }, muxing ? '合成中…' : '合成回放')
+                }, muxing ? t('replay.muxing') : (currentUiLocale() === 'en' ? t('replay.mux') : '合成回放'))
                 : null,
             ]),
 

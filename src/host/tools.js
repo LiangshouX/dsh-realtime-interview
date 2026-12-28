@@ -513,6 +513,26 @@ export function registerTools(ctx, service) {
       async () => ({ profiles: await service.listProfiles() }),
     ),
     tool(
+      'interview_compare_profile',
+      '读同一岗位档案历场面试的轮次、考点覆盖和语流观察。',
+      { profileId: { type: 'string', description: '岗位档案 id。', required: true } },
+      async args => await service.compareProfile(args.profileId),
+    ),
+    tool(
+      'interview_export_session',
+      '导出这场面试的离线复盘包，返回 HTML 或 Markdown 正文。默认对姓名、公司和联系方式脱敏。',
+      {
+        sessionId: sessionProperty,
+        format: { type: 'string', enum: ['html', 'md'], description: '导出格式，默认 HTML。' },
+        redact: { type: 'boolean', description: '默认开启脱敏。' },
+        candidateName: { type: 'string', description: '参与脱敏的候选人姓名，可选。' },
+      },
+      async args => {
+        const sessionId = await resolveSession(service, args.sessionId)
+        return await service.exportSession(sessionId, args)
+      },
+    ),
+    tool(
       'interview_save_profile',
       '把一个岗位归档成「岗位档案」：岗位名、公司、JD 正文、以及沉淀下来的考点清单。下次面同一个岗位可以直接继承。',
       {

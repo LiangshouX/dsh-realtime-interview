@@ -283,7 +283,9 @@
         [],
         data => (data === undefined ? undefined : JSON.stringify(data)),
       )
-      const speechConfig = useMemo(() => ({ ...config, sessionId }), [config, sessionId])
+      const interviewLanguage = session?.session?.language
+      const speechLocale = typeof speechLocaleFor === 'function' ? speechLocaleFor(interviewLanguage) : 'zh-CN'
+      const speechConfig = useMemo(() => ({ ...config, sessionId, interviewLanguage }), [config, sessionId, interviewLanguage])
       const tts = useSpeech(voiceStatus.data?.tts, speechConfig)
       const videoRef = useRef(null)
       const [answer, setAnswer] = useState('')
@@ -417,11 +419,11 @@
         }, 100)
       }, [])
 
-      const webAsr = useAsr(appendRecognized)
+      const webAsr = useAsr(appendRecognized, speechLocale)
       const segmentAsr = useSegmentAsr(appendRecognized, {
         stream: audioOnly,
         sessionId,
-        language: voiceStatus.data?.asr?.language ?? 'zh',
+        language: interviewLanguage === 'en' ? 'en' : (voiceStatus.data?.asr?.language ?? 'zh'),
         realtime: config?.asrRealtime !== false,
         // 双层静音（§3.1）：450ms 转写分段照旧不动；这里是第二层话轮判定，
         // 共用同一条 VAD 帧时间线。armed/judge 每帧从 ref 读最新值。

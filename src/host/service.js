@@ -22,6 +22,7 @@
  * **为什么一切从磁盘派生。** 插件不缓存业务状态——缓存由文件 mtime + size
  * 失效。这样界面、agent 工具、报告三边永远看到同一份事实。
  */
+import { compareProfileSessions, exportSessionDossier } from './exporter.js'
 import { AsyncLocalStorage } from 'node:async_hooks'
 import { existsSync, realpathSync } from 'node:fs'
 import { basename, dirname, join, resolve, sep } from 'node:path'
@@ -4739,6 +4740,40 @@ export class InterviewService {
    *
    * @param {string} profileId
    */
+  async compareProfile(profileId) {
+    const profile = await this.getProfile(profileId)
+    const linked = (await this.listSessions()).filter(row => row.profileId === profile.id)
+    const snapshots = []
+    for (const row of linked) {
+      try {
+        // getState computes stats and fluency over all turns before slicing the response.
+        const snapshot = await this.getState(row.id, { transcriptLimit: 1 })
+        if (snapshot.session.profileId === profile.id) snapshots.push(snapshot)
+      } catch (error) {
+        if (error?.message !== '会话不存在：' + row.id && error?.code !== 'ENOENT') throw error
+      }
+    }
+    return compareProfileSessions({
+      ...profile,
+      checklist: Array.isArray(profile.checklist) ? profile.checklist : profile.checklist?.items,
+    }, snapshots)
+  }
+
+  async exportSession(sessionId, options = {}) {
+    const { format, redact, candidateName } = options ?? {}
+    if (format !== undefined && format !== 'html' && format !== 'md') {
+      throw new Error('导出格式无效，请选择 HTML 或 Markdown')
+    }
+    if (redact !== undefined && typeof redact !== 'boolean') {
+      throw new Error('脱敏选项无效，请选中或取消脱敏后重试')
+    }
+    if (candidateName !== undefined && typeof candidateName !== 'string') {
+      throw new Error('候选人姓名必须是文本')
+    }
+    const { state, documents, scratchpad } = await this._loadStateBundle(sessionId, { transcriptLimit: Infinity })
+    return exportSessionDossier({ ...state, documents, scratchpad }, { format, redact, candidateName })
+  }
+
   async getProfile(profileId) {
     const dir = await this.profileDir(profileId)
     const doc = await readJsonIfExists(join(dir, 'profile.json'))

@@ -1098,7 +1098,7 @@
      * **必须能降级。** Chromium 的识别后端在很多网络环境里不可达，
      * 所以这里把「识别不可用」当成正常状态暴露出来，而不是抛错。
      */
-    function useAsr(onFinal) {
+    function useAsr(onFinal, locale = 'zh-CN') {
       const [active, setActive] = useState(false)
       const [interim, setInterim] = useState('')
       const [error, setError] = useState(undefined)
@@ -1129,7 +1129,7 @@
         }
         finalRef.current = ''
         const recognition = new Constructor()
-        recognition.lang = 'zh-CN'
+        recognition.lang = locale
         recognition.continuous = true
         recognition.interimResults = true
         recognition.onresult = event => {
@@ -1171,9 +1171,9 @@
           setError('语音识别启动失败，请用键盘输入。')
           return false
         }
-      }, [stop])
+      }, [stop, locale])
 
-      useEffect(() => () => stop(), [stop])
+      useEffect(() => () => stop(), [stop, locale])
 
       return { supported, active, interim, error, start, stop }
     }

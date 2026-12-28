@@ -1,6 +1,6 @@
 {
   "name": "dsh-realtime-interview",
-  "version": "0.9.0",
+  "version": "1.0.0",
   "description": "DSH 实时模拟面试插件：简历 + JD → 有准备的面试 → 逐轮追问 → 实时摄像与语音 → 事后分析报告。Real-time mock-interview plugin for DeepSeek Harness: live ASR/TTS, camera, and a post-interview report — everything stays on your machine.",
   "type": "module",
   "main": "index.js",

@@ -260,14 +260,14 @@ function DiagnosticsPanel({ sessionId, config }) {
       key: 'head',
       style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12, minWidth: 0 },
     }, [
-      h('span', { key: 'title', style: S.cardTitle }, '四链路诊断'),
+      h('span', { key: 'title', style: S.cardTitle }, t('diagnostics.title')),
       h('button', {
         key: 'run',
         type: 'button',
         disabled: running,
         style: { ...S.btn('primary', running), marginLeft: 'auto' },
         onClick: runDiagnostics,
-      }, running ? '诊断中…' : '运行诊断'),
+      }, t(running ? 'diagnostics.running' : 'diagnostics.run')),
     ]),
     h('div', { key: 'list', style: { display: 'flex', flexDirection: 'column' } },
       items.map((item, index) => {
