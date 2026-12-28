@@ -80,7 +80,7 @@
               width: 20, height: 20, borderRadius: RADIUS.pill,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               background: C.glass, border: `1px solid ${C.ruleSoft}`,
-              color: C.boneFaint, fontSize: 11, lineHeight: 1, pointerEvents: 'none',
+              color: C.boneFaint, fontSize: TYPE.meta.fontSize, lineHeight: 1, pointerEvents: 'none',
             },
           }, '⤢'),
       ])
@@ -692,6 +692,16 @@
       const [picked, setPicked] = useState({})
       const [armed, setArmed] = useState(false)
       const [busy, setBusy] = useState(false)
+      const armTimerRef = useRef(undefined)
+
+      const clearArmTimer = useCallback(() => {
+        if (armTimerRef.current !== undefined) {
+          clearTimeout(armTimerRef.current)
+          armTimerRef.current = undefined
+        }
+      }, [])
+
+      useEffect(() => () => { clearArmTimer() }, [clearArmTimer])
 
       const load = useCallback(async () => {
         setLoading(true)
@@ -722,7 +732,11 @@
 
       // 选中的场次一变，两步确认就作废——否则「上膛」会跨选择生效。
       const ids = Object.keys(picked).filter(id => picked[id] === true)
-      useEffect(() => { setArmed(false) }, [ids.length])
+      const idsKey = ids.join(',')
+      useEffect(() => {
+        clearArmTimer()
+        setArmed(false)
+      }, [idsKey, clearArmTimer])
 
       const toggle = id => setPicked(previous => {
         const next = { ...previous }
@@ -734,9 +748,15 @@
       const removeSelected = async () => {
         if (ids.length === 0) return
         if (!armed) {
+          clearArmTimer()
           setArmed(true)
+          armTimerRef.current = setTimeout(() => {
+            armTimerRef.current = undefined
+            setArmed(false)
+          }, 5000)
           return
         }
+        clearArmTimer()
         setBusy(true)
         try {
           const result = await apiPost('sessions/delete-batch', { ids })

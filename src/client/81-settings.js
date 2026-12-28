@@ -38,38 +38,77 @@ function SettingsView(props) {
   const [secretEdit, setSecretEdit] = useState(undefined)
   // 清除要两步（防手滑，不是防呆）。
   const [clearArm, setClearArm] = useState('')
+  const purgeArmTimerRef = useRef(undefined)
+  const clearArmTimerRef = useRef(undefined)
+  const ttsAudioRef = useRef(undefined)
+  const ttsObjectUrlRef = useRef(undefined)
 
-  // 首次拿到快照时，用**面板设置**填表单（没设置过的项留空，让 placeholder 显示生效值）。
+  const clearPurgeArmTimer = useCallback(() => {
+    if (purgeArmTimerRef.current !== undefined) {
+      clearTimeout(purgeArmTimerRef.current)
+      purgeArmTimerRef.current = undefined
+    }
+  }, [])
+
+  const clearCredArmTimer = useCallback(() => {
+    if (clearArmTimerRef.current !== undefined) {
+      clearTimeout(clearArmTimerRef.current)
+      clearArmTimerRef.current = undefined
+    }
+  }, [])
+
+  const releaseTtsPreview = useCallback(() => {
+    if (ttsAudioRef.current !== undefined) {
+      try { ttsAudioRef.current.pause() } catch { /* 忽略 */ }
+      ttsAudioRef.current.onended = null
+      ttsAudioRef.current.onerror = null
+      ttsAudioRef.current = undefined
+    }
+    if (ttsObjectUrlRef.current !== undefined) {
+      try { URL.revokeObjectURL(ttsObjectUrlRef.current) } catch { /* 忽略 */ }
+      ttsObjectUrlRef.current = undefined
+    }
+  }, [])
+
+  useEffect(() => () => {
+    clearPurgeArmTimer()
+    clearCredArmTimer()
+    releaseTtsPreview()
+  }, [clearPurgeArmTimer, clearCredArmTimer, releaseTtsPreview])
+
+  // 首次拿到快照时，用**面板设置**填表单（开关项统一从 effective ?? settings ?? true 初始化）。
   useEffect(() => {
     if (form !== undefined || data === undefined) return
     const settings = data.settings ?? {}
+    const eff = data.effective ?? {}
     setForm({
-      asrProvider: settings.asrProvider ?? 'auto',
+      asrProvider: settings.asrProvider ?? eff.asrProvider ?? 'auto',
       asrBaseUrl: settings.asrBaseUrl ?? '',
       asrModel: settings.asrModel ?? '',
       asrApiKeyEnv: settings.asrApiKeyEnv ?? '',
       asrGroupId: settings.asrGroupId ?? '',
       asrLanguage: settings.asrLanguage ?? '',
-      ttsProvider: settings.ttsProvider ?? 'auto',
+      ttsProvider: settings.ttsProvider ?? eff.ttsProvider ?? 'auto',
       ttsModel: settings.ttsModel ?? '',
       ttsVoice: settings.ttsVoice ?? '',
       ttsBaseUrl: settings.ttsBaseUrl ?? '',
       ttsApiKeyEnv: settings.ttsApiKeyEnv ?? '',
       ttsGroupId: settings.ttsGroupId ?? '',
-      ttsFormat: settings.ttsFormat ?? 'mp3',
+      ttsFormat: settings.ttsFormat || eff.ttsFormat || 'mp3',
       ttsRate: settings.ttsRate === undefined ? '' : String(settings.ttsRate),
       ttsStyle: settings.ttsStyle ?? '',
-      cameraBackend: settings.cameraBackend ?? 'auto',
+      ttsReferenceAudio: settings.ttsReferenceAudio ?? '',
+      cameraBackend: settings.cameraBackend ?? eff.cameraBackend ?? 'auto',
       ffmpegPath: settings.ffmpegPath ?? '',
       chromiumPath: settings.chromiumPath ?? '',
-      recordVideo: settings.recordVideo,
-      recordAudio: settings.recordAudio,
-      guardEnabled: settings.guardEnabled,
+      recordVideo: (eff.recordVideo ?? settings.recordVideo ?? true) !== false,
+      recordAudio: (eff.recordAudio ?? settings.recordAudio ?? true) !== false,
+      guardEnabled: (eff.guardEnabled ?? settings.guardEnabled ?? true) !== false,
       // 回答节奏（docs/TURN-TAKING.md §4.2）：默认 manual——与升级前行为一致。
-      answerMode: settings.answerMode ?? 'manual',
+      answerMode: eff.answerMode ?? settings.answerMode ?? 'manual',
       turnEndSilenceMs: settings.turnEndSilenceMs === undefined ? '' : String(settings.turnEndSilenceMs),
       // 虚拟面试官：有效值优先（配置文件写 off 时，面板不该显示成开）。
-      interviewerAvatar: (data.effective?.interviewerAvatar ?? settings.interviewerAvatar) !== 'off',
+      interviewerAvatar: (eff.interviewerAvatar ?? settings.interviewerAvatar) !== 'off',
       // 用哪一份形象：Host 解析过的那一个（未知/空都已经是默认那份）。
       interviewerStyle: data.avatar?.selected ?? '',
     })
@@ -82,11 +121,16 @@ function SettingsView(props) {
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue
       if (key === 'ttsRate' || key === 'turnEndSilenceMs') {
-        if (value === '') continue
-        const number = Number(value)
+        const trimmedNum = String(value).trim()
+        if (trimmedNum === '') {
+          // 清空后保存 = 恢复默认值（ttsRate 默认 1，turnEndSilenceMs 默认 2000）。
+          cleaned[key] = key === 'ttsRate' ? 1 : 2000
+          continue
+        }
+        const number = Number(trimmedNum)
         if (!Number.isFinite(number)) {
           notify('没保存', key === 'ttsRate' ? '语速必须是数字' : '静音阈值必须是数字（毫秒）', 'error')
-          return
+          return false
         }
         cleaned[key] = number
         continue
@@ -98,27 +142,60 @@ function SettingsView(props) {
     setBusy(label)
     try {
       const result = await apiPost('settings', cleaned)
-      const invalid = result?.invalid ?? []
-      const ignored = result?.ignored ?? []
-      const problems = [...invalid, ...ignored]
-      notify(
-        problems.length === 0 ? '已保存' : '部分没保存',
-        problems.length === 0 ? undefined : problems.map(item => item.reason).join('；'),
-        problems.length === 0 ? 'ok' : 'error',
-      )
+      const invalid = Array.isArray(result?.invalid) ? result.invalid : []
+      const ignored = Array.isArray(result?.ignored) ? result.ignored : []
+      const explicitSet = new Set(Array.isArray(data?.explicit) ? data.explicit : [])
+      const lockedExtra = []
+      for (const [key, submitted] of Object.entries(cleaned)) {
+        if (!explicitSet.has(key)) continue
+        if (ignored.some(item => item.key === key) || invalid.some(item => item.key === key)) continue
+        const effVal = data?.effective?.[key]
+        if (effVal !== undefined && submitted !== effVal) {
+          lockedExtra.push({
+            key,
+            reason: `${key} 已在 cordis.patch.yml 中锁定（当前生效值：${String(effVal)}）`,
+          })
+        }
+      }
+      const allIgnored = [...ignored, ...lockedExtra].map(item => ({
+        ...item,
+        reason: typeof item.reason === 'string' && item.reason.includes('cordis.patch.yml')
+          ? item.reason
+          : `${item.reason ?? item.key}（受 cordis.patch.yml 锁定）`,
+      }))
+      const problems = [...invalid, ...allIgnored]
+      if (problems.length > 0) {
+        const eff = data?.effective ?? {}
+        const avatarData = data?.avatar
+        setForm(previous => {
+          if (previous === undefined) return previous
+          const next = { ...previous }
+          for (const item of problems) {
+            const k = item?.key
+            if (typeof k !== 'string' || !(k in next)) continue
+            next[k] = formValueFromEffective(k, eff, avatarData)
+          }
+          return next
+        })
+      }
+      if (problems.length > 0 || options.silentSuccess !== true) {
+        notify(
+          problems.length === 0 ? '已保存' : (invalid.length > 0 ? '部分没保存' : '部分字段被配置文件锁定'),
+          problems.length === 0 ? undefined : problems.map(item => item.reason).join('；'),
+          problems.length === 0 ? 'ok' : 'error',
+        )
+      }
       snapshot.refresh()
       // **设置落盘了，面板手里那份有效配置要跟上。**
-      //
-      // 面板读的是 `config` 端点的有效值（面试官形象、播报服务、录像开关都在
-      // 那儿），而它启动时只取一次。不喊这一声，面板就一直拿着旧的：
-      // 「设置页改了，面试间里没变」——面试官形象换不掉就是这个断点。
       onChanged?.()
+      return invalid.length === 0
     } catch (failure) {
       notify('没保存', failure instanceof Error ? failure.message : String(failure), 'error')
+      return false
     } finally {
       setBusy('')
     }
-  }, [notify, snapshot, onChanged])
+  }, [data, notify, snapshot, onChanged])
 
   const runDiagnose = useCallback(async () => {
     setBusy('diagnose')
@@ -135,10 +212,15 @@ function SettingsView(props) {
 
   const purgeEmpty = useCallback(async () => {
     if (!purgeArm) {
+      clearPurgeArmTimer()
       setPurgeArm(true)
-      setTimeout(() => setPurgeArm(false), 5000)
+      purgeArmTimerRef.current = setTimeout(() => {
+        purgeArmTimerRef.current = undefined
+        setPurgeArm(false)
+      }, 5000)
       return
     }
+    clearPurgeArmTimer()
     setBusy('purge')
     try {
       const result = await apiPost('sessions/cleanup', {})
@@ -151,7 +233,7 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [purgeArm, notify, snapshot])
+  }, [purgeArm, clearPurgeArmTimer, notify, snapshot])
 
   const prepareModel = useCallback(async () => {
     setBusy('model')
@@ -196,10 +278,15 @@ function SettingsView(props) {
   const clearCredential = useCallback(async (kind, ref) => {
     if (ref === '') { notify('没清除', '先选一个服务或凭据名。', 'error'); return }
     if (clearArm !== kind) {
+      clearCredArmTimer()
       setClearArm(kind)
-      setTimeout(() => setClearArm(''), 5000)
+      clearArmTimerRef.current = setTimeout(() => {
+        clearArmTimerRef.current = undefined
+        setClearArm(current => (current === kind ? '' : current))
+      }, 5000)
       return
     }
+    clearCredArmTimer()
     setClearArm('')
     setBusy('secret')
     try {
@@ -215,7 +302,7 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [clearArm, notify, snapshot])
+  }, [clearArm, clearCredArmTimer, notify, snapshot])
 
   /** 现场录 2 秒 → 16 kHz 单声道 WAV（识别服务要的是波形，不是 webm）。 */
   const recordTestSample = useCallback(async () => {
@@ -248,8 +335,24 @@ function SettingsView(props) {
     }
   }, [])
 
-  /** 播报测试：**真跑**当前链路；浏览器音色那条 Host 合成不了，就用面板自己的语音播一句。 */
+  /** 播报测试：**真跑**当前链路；若有未保存草稿先自动落盘，再跑测试；如实回报播放被拦并回收 Blob URL。 */
   const testTts = useCallback(async () => {
+    if (form !== undefined && isVoiceSectionDirty('tts', form, data?.settings, data?.effective)) {
+      const saved = await save({
+        ttsProvider: form.ttsProvider,
+        ttsModel: form.ttsModel,
+        ttsVoice: form.ttsVoice,
+        ttsBaseUrl: form.ttsBaseUrl,
+        ttsApiKeyEnv: form.ttsApiKeyEnv,
+        ttsGroupId: form.ttsGroupId,
+        ttsFormat: form.ttsFormat,
+        ttsRate: form.ttsRate,
+        ttsStyle: form.ttsStyle,
+        ttsReferenceAudio: form.ttsReferenceAudio,
+      }, 'tts-test', { allowEmpty: true, silentSuccess: true })
+      if (!saved) return
+    }
+    releaseTtsPreview()
     setBusy('tts-test')
     setTtsTest(undefined)
     try {
@@ -257,12 +360,41 @@ function SettingsView(props) {
       if (result?.ok === true && typeof result.audioBase64 === 'string' && result.audioBase64 !== '') {
         const url = URL.createObjectURL(base64ToBlob(result.audioBase64, result.mimeType))
         const audio = new Audio(url)
-        audio.onended = () => URL.revokeObjectURL(url)
-        await audio.play().catch(() => { /* 自动播放被拦：链路本身已通，如实说 */ })
+        ttsObjectUrlRef.current = url
+        ttsAudioRef.current = audio
+        let revoked = false
+        const revoke = () => {
+          if (revoked) return
+          revoked = true
+          if (ttsObjectUrlRef.current === url) ttsObjectUrlRef.current = undefined
+          if (ttsAudioRef.current === audio) ttsAudioRef.current = undefined
+          try { URL.revokeObjectURL(url) } catch { /* 忽略 */ }
+        }
+        audio.onended = revoke
+        audio.onerror = revoke
+        let playRejected
+        try {
+          await audio.play()
+        } catch (playErr) {
+          revoke()
+          playRejected = playErr instanceof Error ? playErr.message : String(playErr)
+        }
+        const metaDetail = [result.model, result.voice].filter(part => part !== undefined && part !== '').join(' · ')
+        if (playRejected !== undefined) {
+          setTtsTest({
+            ok: false,
+            line: `${result.label || result.provider || '模型'} · ${Math.round(result.ms ?? 0)} ms · 播放被浏览器拦截`,
+            detail: [
+              metaDetail,
+              `合成已成功，但浏览器拒绝自动播放（${playRejected}）。请点击页面任意处解锁音频后再试。`,
+            ].filter(part => part !== '').join(' — '),
+          })
+          return
+        }
         setTtsTest({
           ok: true,
           line: `${result.label || result.provider || '模型'} · ${Math.round(result.ms ?? 0)} ms · 已播放`,
-          detail: [result.model, result.voice].filter(part => part !== undefined && part !== '').join(' · '),
+          detail: metaDetail,
         })
         return
       }
@@ -284,10 +416,21 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [])
+  }, [form, data, save, releaseTtsPreview])
 
-  /** 识别测试：录 2 秒 → 走完整回落链 → 回显结果、链路、耗时、每次尝试。 */
+  /** 识别测试：若有未保存草稿先自动落盘，再录 2 秒 → 走完整回落链 → 回显结果、链路、耗时、每次尝试。 */
   const testAsr = useCallback(async () => {
+    if (form !== undefined && isVoiceSectionDirty('asr', form, data?.settings, data?.effective)) {
+      const saved = await save({
+        asrProvider: form.asrProvider,
+        asrBaseUrl: form.asrBaseUrl,
+        asrModel: form.asrModel,
+        asrApiKeyEnv: form.asrApiKeyEnv,
+        asrGroupId: form.asrGroupId,
+        asrLanguage: form.asrLanguage,
+      }, 'asr-test', { allowEmpty: true, silentSuccess: true })
+      if (!saved) return
+    }
     setBusy('asr-test')
     setAsrTest(undefined)
     try {
@@ -312,7 +455,7 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [recordTestSample])
+  }, [form, data, save, recordTestSample])
 
   if (data === undefined || form === undefined) {
     return h('div', { style: { ...S.card, padding: '18px 20px', color: C.boneFaint, ...TYPE.sub } },
@@ -524,7 +667,7 @@ function SettingsView(props) {
           width: 14, height: 14, borderRadius: 4, flex: '0 0 auto',
           border: `1px solid ${themeFollow === true ? 'transparent' : C.rule}`,
           background: themeFollow === true ? C.primaryText : 'transparent',
-          color: C.primaryTop, fontSize: 10, lineHeight: 1,
+          color: C.primaryTop, fontSize: TYPE.nano.fontSize, lineHeight: 1,
           boxShadow: themeFollow === true ? 'none' : `inset 0 1px 0 ${C.hiSoft}`,
         },
       }, themeFollow === true ? '✓' : ''),
@@ -683,6 +826,12 @@ function SettingsView(props) {
   const asrNeedsGroupId = (asrPreset?.protocol ?? '') === 'minimax'
   const ttsNeedsGroupId = (ttsPreset?.protocol ?? '') === 'minimax'
   const ttsNeedsStyle = (ttsPreset?.protocol ?? '') === 'chat-audio'
+  const ttsNeedsReferenceAudio = /voiceclone/i.test(currentTtsModel)
+  const KEYLESS_PROVIDERS = new Set(['auto', 'host', 'baidu', 'edge', 'browser', 'none'])
+  const asrKeyless = asrPreset !== undefined ? asrPreset.keyless === true : KEYLESS_PROVIDERS.has(form.asrProvider)
+  const ttsKeyless = ttsPreset !== undefined ? ttsPreset.keyless === true : KEYLESS_PROVIDERS.has(form.ttsProvider)
+  const asrDirty = isVoiceSectionDirty('asr', form, data.settings, effective)
+  const ttsDirty = isVoiceSectionDirty('tts', form, data.settings, effective)
   // 预设供应商 = 端点/协议/凭据名/模型已经配好的一对，只读；要自定义端点选
   // 「OpenAI 兼容 · 自定义端点」。
   const asrLocked = asrPreset?.locked === true
@@ -731,7 +880,7 @@ function SettingsView(props) {
           ? field('asrGroupId', 'Group ID（MiniMax 可选）', input('asrGroupId', effective.asrGroupId || '留空 = 不带 GroupId'))
           : null,
       ]),
-      credentialRow('cred', 'asr', '凭据'),
+      asrKeyless ? null : credentialRow('cred', 'asr', '凭据'),
       actions([
         h('button', {
           key: 'save',
@@ -750,6 +899,9 @@ function SettingsView(props) {
           style: S.btn(false, busy === 'asr-test' || recording),
           onClick: testAsr,
         }, busy === 'asr-test' || recording ? '录音 2 秒…' : '测试识别'),
+        asrDirty
+          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点测试将先自动保存')
+          : null,
       ]),
       testLine('test', asrTest),
       asrQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } }, asrQuiet),
@@ -758,7 +910,7 @@ function SettingsView(props) {
     section('tts', '语音播报', [
       nowRow('now', '现在用', ttsSummary, tts.reason),
       h('div', { key: 'g', style: grid }, [
-        field('ttsProvider', '服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv'])),
+        field('ttsProvider', '服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv', 'ttsStyle', 'ttsReferenceAudio'])),
         ttsLocked
           ? field('ttsFixed', '端点（固定）', readonly('fixed', ttsPreset?.baseUrl ?? ''))
           : field('ttsBaseUrl', '端点', input('ttsBaseUrl', effective.ttsBaseUrl || ttsPreset?.baseUrl || '留空用该服务默认')),
@@ -780,8 +932,11 @@ function SettingsView(props) {
         ttsNeedsStyle
           ? field('ttsStyle', '风格指令（可选）', input('ttsStyle', effective.ttsStyle || '例如：语速偏慢、沉稳'))
           : null,
+        ttsNeedsReferenceAudio
+          ? field('ttsReferenceAudio', '参考音频路径（复刻样本）', input('ttsReferenceAudio', effective.ttsReferenceAudio || '本机 mp3 / wav 路径（5–30 秒，≤10 MB）'))
+          : null,
       ]),
-      credentialRow('cred', 'tts', '凭据'),
+      ttsKeyless ? null : credentialRow('cred', 'tts', '凭据'),
       actions([
         h('button', {
           key: 'save',
@@ -796,6 +951,7 @@ function SettingsView(props) {
             ttsFormat: form.ttsFormat,
             ttsRate: form.ttsRate,
             ttsStyle: form.ttsStyle,
+            ttsReferenceAudio: form.ttsReferenceAudio,
           }, 'tts', { allowEmpty: true }),
         }, busy === 'tts' ? '保存中…' : '保存播报设置'),
         h('button', {
@@ -803,6 +959,9 @@ function SettingsView(props) {
           style: S.btn(false, busy === 'tts-test'),
           onClick: testTts,
         }, busy === 'tts-test' ? '合成中…' : '测试播报'),
+        ttsDirty
+          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点测试将先自动保存')
+          : null,
       ]),
       testLine('test', ttsTest),
       ttsQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } }, ttsQuiet),
@@ -1001,4 +1160,46 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
   const preset = kind === 'asr' ? asrPreset : ttsPreset
   if (preset === undefined || preset.apiKeyEnv === undefined || preset.apiKeyEnv === '') return '服务默认（免密钥）'
   return `服务默认 · ${preset.apiKeyEnv}`
+}
+
+/** 将服务端真实生效值映射回设置表单字段类型（用于 ignored / invalid 锁定回填）。 */
+function formValueFromEffective(key, effective = {}, avatarData = undefined) {
+  if (key === 'recordVideo' || key === 'recordAudio' || key === 'guardEnabled') {
+    return (effective[key] ?? true) !== false
+  }
+  if (key === 'interviewerAvatar') return (effective.interviewerAvatar ?? 'on') !== 'off'
+  if (key === 'interviewerStyle') return avatarData?.selected ?? effective.interviewerStyle ?? ''
+  if (key === 'ttsRate' || key === 'turnEndSilenceMs') {
+    return effective[key] === undefined ? '' : String(effective[key])
+  }
+  if (key === 'ttsFormat') return effective.ttsFormat || 'mp3'
+  if (key === 'asrProvider' || key === 'ttsProvider' || key === 'cameraBackend') {
+    return effective[key] || 'auto'
+  }
+  if (key === 'answerMode') return effective.answerMode || 'manual'
+  return String(effective[key] ?? '')
+}
+
+/** 检测识别/播报表单是否存在尚未保存的草稿改动。 */
+function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
+  if (form === undefined) return false
+  const str = value => String(value ?? '').trim()
+  if (kind === 'asr') {
+    const savedProvider = settings.asrProvider ?? effective.asrProvider ?? 'auto'
+    if (str(form.asrProvider || 'auto') !== str(savedProvider)) return true
+    for (const key of ['asrBaseUrl', 'asrModel', 'asrApiKeyEnv', 'asrGroupId', 'asrLanguage']) {
+      if (str(form[key]) !== str(settings[key])) return true
+    }
+    return false
+  }
+  const savedProvider = settings.ttsProvider ?? effective.ttsProvider ?? 'auto'
+  if (str(form.ttsProvider || 'auto') !== str(savedProvider)) return true
+  const savedFormat = settings.ttsFormat || effective.ttsFormat || 'mp3'
+  if (str(form.ttsFormat || 'mp3') !== str(savedFormat)) return true
+  const savedRate = settings.ttsRate === undefined ? '' : String(settings.ttsRate)
+  if (str(form.ttsRate) !== savedRate) return true
+  for (const key of ['ttsModel', 'ttsVoice', 'ttsBaseUrl', 'ttsApiKeyEnv', 'ttsGroupId', 'ttsStyle', 'ttsReferenceAudio']) {
+    if (str(form[key]) !== str(settings[key])) return true
+  }
+  return false
 }

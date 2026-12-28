@@ -56,7 +56,7 @@
               : C.boneFaint
       return h('span', {
         title: props.title,
-        className: 'iv-nums',
+        className: props.className === undefined ? 'iv-nums' : `iv-nums ${props.className}`,
         style: {
           fontFamily: F.mono, ...TYPE.meta, letterSpacing: '0.14em',
           color, whiteSpace: 'nowrap', ...(props.style ?? {}),
@@ -173,7 +173,7 @@
         h('div', {
           key: 'v',
           className: 'iv-nums',
-          style: { fontFamily: F.mono, fontSize: 18, lineHeight: 1.25, color, letterSpacing: '0.02em' },
+          style: { fontFamily: F.mono, fontSize: TYPE.title.fontSize, fontWeight: 600, lineHeight: 1.25, color, letterSpacing: '0.02em' },
         }, [
           String(props.value ?? ''),
           props.unit === undefined
@@ -329,9 +329,10 @@
           'aria-haspopup': inline ? undefined : 'dialog',
           title: props.title ?? '说明',
           style: {
-            flex: '0 0 auto', width: 16, height: 16, borderRadius: RADIUS.pill, cursor: 'pointer',
+            flex: '0 0 auto', width: 24, height: 24, minWidth: 24, minHeight: 24,
+            borderRadius: RADIUS.pill, cursor: 'pointer',
             border: `1px solid ${C.rule}`, background: open ? C.ink700 : 'transparent',
-            color: open ? C.bone : C.boneFaint, fontFamily: F.mono, fontSize: 9.5, lineHeight: 1,
+            color: open ? C.bone : C.boneFaint, fontFamily: F.mono, fontSize: TYPE.nano.fontSize, lineHeight: 1,
             display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0,
           },
           onClick: toggle,
@@ -557,7 +558,7 @@
           boxShadow: `inset 0 1px 0 ${C.hiSoft}, 0 1px 3px rgba(0,0,0,0.45), 0 8px 20px -14px ${C.shadow}`,
         },
       }, [
-        h(Meta, { key: 't', tone: 'bone', style: { letterSpacing: '0.08em', fontSize: 12 } },
+        h(Meta, { key: 't', tone: 'bone', style: { letterSpacing: '0.08em', fontSize: TYPE.sub.fontSize } },
           formatClock(props.durationMs ?? 0)),
         h(Tally, { key: 'r', on: props.recording === true }),
       ])
@@ -609,78 +610,232 @@
         ]))
     }
 
-    /** A minimal markdown renderer (headings, lists, bold, code, quotes, tables). */
+    /** A minimal markdown renderer (fenced code, headings, ul/ol, hr, bold, code, quotes, aligned tables). */
     function Markdown(props) {
       const text = String(props.text ?? '')
       const blocks = text.split('\n')
       const rendered = []
       let listItems = []
+      let listKind = undefined
+      let listStart = 1
+      let tableRows = []
+      let tableHasHeader = false
+      let tableAligns = []
+      let codeFence = undefined
+
       const flushList = () => {
         if (listItems.length === 0) return
-        rendered.push(h('ul', {
-          key: `ul${rendered.length}`,
+        const tag = listKind === 'ol' ? 'ol' : 'ul'
+        rendered.push(h(tag, {
+          key: `${tag}${rendered.length}`,
+          ...(tag === 'ol' && listStart !== 1 ? { start: listStart } : {}),
           style: { margin: '6px 0 14px', paddingLeft: 20, lineHeight: 1.85 },
         }, listItems.map((item, index) => h('li', {
           key: `li${index}`,
           style: { fontSize: TYPE.body.fontSize, color: C.boneDim, marginBottom: 4 },
         }, inline(item)))))
         listItems = []
+        listKind = undefined
+        listStart = 1
       }
-      for (const line of blocks) {
+
+      const flushTable = () => {
+        if (tableRows.length === 0) return
+        const colCount = tableRows.reduce((max, row) => Math.max(max, row.length), 0)
+        const headRow = tableHasHeader ? tableRows[0] : undefined
+        const bodyRows = tableHasHeader ? tableRows.slice(1) : tableRows
+        const aligns = tableAligns
+        rendered.push(h('div', {
+          key: `tblw${rendered.length}`,
+          style: { overflowX: 'auto', margin: '8px 0 16px' },
+        }, h('table', {
+          key: 'tbl',
+          style: {
+            width: '100%', borderCollapse: 'collapse',
+            fontSize: TYPE.sub.fontSize, lineHeight: 1.65,
+          },
+        }, [
+          headRow === undefined
+            ? null
+            : h('thead', { key: 'th' }, h('tr', {
+              style: { borderBottom: `1px solid ${C.rule}` },
+            }, Array.from({ length: colCount }, (_, ci) => h('th', {
+              key: `h${ci}`,
+              style: {
+                padding: '8px 12px 8px 0',
+                textAlign: aligns[ci] ?? 'left',
+                fontFamily: F.mono, fontSize: TYPE.meta.fontSize, fontWeight: 600,
+                letterSpacing: '0.1em', color: C.boneFaint, whiteSpace: 'nowrap',
+              },
+            }, inline(headRow[ci] ?? ''))))),
+          bodyRows.length === 0
+            ? null
+            : h('tbody', { key: 'tb' }, bodyRows.map((row, ri) => h('tr', {
+              key: `r${ri}`,
+              style: { borderBottom: `1px solid ${C.ruleSoft}` },
+            }, Array.from({ length: colCount }, (_, ci) => h('td', {
+              key: `c${ci}`,
+              style: {
+                padding: '8px 12px 8px 0',
+                textAlign: aligns[ci] ?? 'left',
+                color: ci === 0 ? C.bone : C.boneDim,
+                verticalAlign: 'top',
+              },
+            }, inline(row[ci] ?? '')))))),
+        ])))
+        tableRows = []
+        tableHasHeader = false
+        tableAligns = []
+      }
+
+      const flushCodeFence = () => {
+        if (codeFence === undefined) return
+        const { lang, lines } = codeFence
+        codeFence = undefined
+        rendered.push(h('div', {
+          key: `code${rendered.length}`,
+          className: 'iv-well',
+          style: {
+            margin: '10px 0 14px', padding: '12px 14px',
+            borderRadius: RADIUS.md, overflowX: 'auto',
+          },
+        }, [
+          lang !== ''
+            ? h(Meta, { key: 'lang', style: { display: 'block', marginBottom: 6 } }, lang)
+            : null,
+          h('pre', {
+            key: 'pre',
+            style: {
+              margin: 0, fontFamily: F.mono, fontSize: TYPE.sub.fontSize,
+              lineHeight: 1.72, color: C.bone, whiteSpace: 'pre', tabSize: 2,
+            },
+          }, h('code', { style: { fontFamily: F.mono } }, lines.join('\n'))),
+        ]))
+      }
+
+      for (const rawLine of blocks) {
+        const line = rawLine.replace(/\r$/, '')
         const trimmed = line.trim()
-        // **列表项的折行。** 简历里一条 bullet 经常被手工折成两行
-        // （第二行缩进两个空格）。不接上的话，它会被渲染成一段独立的
-        // 段落，读起来像"这条 bullet 后面跟了一句无关的话"。
-        if (listItems.length > 0 && /^\s{2,}\S/.test(line)) {
+
+        // ① 围栏代码块：保留原始缩进，绝不把代码里的 # / - / * 解析成标题或列表。
+        if (codeFence !== undefined) {
+          const closeRe = new RegExp(`^${codeFence.marker}{${codeFence.len},}\\s*$`)
+          if (closeRe.test(trimmed)) {
+            flushCodeFence()
+          } else {
+            codeFence.lines.push(line)
+          }
+          continue
+        }
+        const openFence = /^(`{3,}|~{3,})\s*([^\s`~]*).*$/.exec(trimmed)
+        if (openFence !== null) {
+          flushList()
+          flushTable()
+          codeFence = {
+            marker: openFence[1][0],
+            len: openFence[1].length,
+            lang: openFence[2] ?? '',
+            lines: [],
+          }
+          continue
+        }
+
+        // ④ 多列表格：连续行聚合为原生 <table>，保证列宽对齐。
+        if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length >= 2) {
+          flushList()
+          const cells = trimmed.slice(1, -1).split('|').map(cell => cell.trim())
+          const isSeparator = cells.length > 0 && cells.every(cell => cell === '' || /^:?-{2,}:?$/.test(cell))
+          if (isSeparator) {
+            if (tableRows.length > 0) tableHasHeader = true
+            tableAligns = cells.map(cell => {
+              if (cell.startsWith(':') && cell.endsWith(':')) return 'center'
+              if (cell.endsWith(':')) return 'right'
+              return 'left'
+            })
+          } else {
+            tableRows.push(cells)
+          }
+          continue
+        }
+        flushTable()
+
+        // ③ 水平分割线（--- / *** / ___，须在列表前判定）。
+        if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) {
+          flushList()
+          rendered.push(h('hr', {
+            key: `hr${rendered.length}`,
+            style: { border: 'none', borderTop: `1px solid ${C.ruleSoft}`, margin: '16px 0' },
+          }))
+          continue
+        }
+
+        // **列表项的折行。** 简历里一条 bullet 经常被手工折成两行（第二行缩进两个空格）。
+        if (listItems.length > 0 && /^\s{2,}\S/.test(line)
+          && !/^[-*+]\s+/.test(trimmed) && !/^\d+\.\s+/.test(trimmed)) {
           listItems[listItems.length - 1] = `${listItems[listItems.length - 1]} ${trimmed}`
           continue
         }
-        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-          listItems.push(trimmed.slice(2))
+        const unordered = /^[-*+]\s+(.*)$/.exec(trimmed)
+        if (unordered !== null) {
+          if (listKind !== 'ul') {
+            flushList()
+            listKind = 'ul'
+          }
+          listItems.push(unordered[1])
           continue
         }
-        if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-          flushList()
-          const cells = trimmed.slice(1, -1).split('|').map(cell => cell.trim())
-          const isHead = cells.every(cell => cell === '' || /^:?-{2,}:?$/.test(cell))
-          if (isHead) continue
-          rendered.push(h('div', {
-            key: `tr${rendered.length}`,
-            style: {
-              display: 'flex', gap: 14, padding: '8px 0',
-              borderBottom: `1px solid ${C.ruleSoft}`, fontSize: TYPE.sub.fontSize,
-            },
-          }, cells.map((cell, index) => h('div', {
-            key: `td${index}`,
-            style: { flex: index === 0 ? '0 0 26%' : '1 1 auto', color: index === 0 ? C.bone : C.boneDim, lineHeight: 1.6 },
-          }, inline(cell)))))
+        // ② 有序列表（1. 2. 3.）。
+        const ordered = /^(\d+)\.\s+(.*)$/.exec(trimmed)
+        if (ordered !== null) {
+          if (listKind !== 'ol') {
+            flushList()
+            listKind = 'ol'
+            listStart = Number(ordered[1]) || 1
+          }
+          listItems.push(ordered[2])
           continue
         }
+
         flushList()
         if (trimmed === '') continue
-        const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed)
+
+        // ③ 标题（# ~ ######），收敛至 DESIGN.md §2 六档标准字号。
+        const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed)
         if (heading !== null) {
-          const size = [21, 17.5, 15.5, 14][heading[1].length - 1]
+          const level = heading[1].length
+          const sizes = [
+            TYPE.display.fontSize,
+            TYPE.title.fontSize,
+            TYPE.title.fontSize,
+            TYPE.body.fontSize,
+            TYPE.sub.fontSize,
+            TYPE.meta.fontSize,
+          ]
           rendered.push(h('div', {
             key: `h${rendered.length}`,
             style: {
-              fontFamily: F.display, fontSize: size, fontWeight: 600,
-              marginTop: heading[1].length === 1 ? 8 : 22, marginBottom: 9, color: C.bone,
-              letterSpacing: '0.012em', lineHeight: 1.35,
-              paddingBottom: heading[1].length <= 2 ? 8 : 0,
-              borderBottom: heading[1].length <= 2 ? `1px solid ${C.ruleSoft}` : 'none',
+              fontFamily: level <= 3 ? F.display : level === 6 ? F.mono : F.ui,
+              fontSize: sizes[level - 1],
+              fontWeight: 600,
+              marginTop: level === 1 ? 8 : level <= 3 ? 20 : 14,
+              marginBottom: level <= 3 ? 8 : 6,
+              color: level <= 4 ? C.bone : level === 5 ? C.boneDim : C.boneFaint,
+              letterSpacing: level === 6 ? '0.14em' : '0.012em',
+              lineHeight: 1.35,
+              paddingBottom: level <= 2 ? 8 : 0,
+              borderBottom: level <= 2 ? `1px solid ${C.ruleSoft}` : 'none',
             },
           }, inline(heading[2])))
           continue
         }
-        if (trimmed.startsWith('> ')) {
+        if (trimmed.startsWith('> ') || trimmed === '>') {
           rendered.push(h('div', {
             key: `q${rendered.length}`,
             style: {
               borderLeft: `2px solid ${C.amber}`, paddingLeft: 14, margin: '12px 0',
-              color: C.boneDim, fontFamily: F.display, fontSize: 14.5, lineHeight: 1.75,
+              color: C.boneDim, fontFamily: F.display, fontSize: TYPE.body.fontSize, lineHeight: 1.75,
             },
-          }, inline(trimmed.slice(2))))
+          }, inline(trimmed.slice(1).trim())))
           continue
         }
         rendered.push(h('div', {
@@ -688,32 +843,41 @@
           style: { fontSize: TYPE.body.fontSize, color: C.boneDim, lineHeight: 1.85, marginBottom: 11 },
         }, inline(trimmed)))
       }
+      flushCodeFence()
       flushList()
+      flushTable()
       return h('div', { style: { lineHeight: 1.7 } }, rendered)
     }
 
-    /** Inline markdown: `code`, **bold**, *italic*. */
-    function inline(text) {
+    /** Inline markdown: `code`, **bold** (including inner * like **O(N * M)**), *italic*. */
+    function inline(text, prefix = 'i') {
       const pieces = []
-      const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g
+      const pattern = /(`[^`]+`|\*\*\S(?:.*?\S)?\*\*|\*[^\s*](?:[^*]*?[^\s*])?\*)/g
       let last = 0
       let match
       let key = 0
       while ((match = pattern.exec(text)) !== null) {
         if (match.index > last) pieces.push(text.slice(last, match.index))
         const token = match[0]
+        const itemKey = `${prefix}${key++}`
         if (token.startsWith('`')) {
           pieces.push(h('code', {
-            key: `i${key++}`,
+            key: itemKey,
             style: {
               ...S.mono, background: C.field, padding: '2px 6px', borderRadius: 5,
               fontSize: TYPE.sub.fontSize, color: C.amber, border: `1px solid ${C.ruleSoft}`,
             },
           }, token.slice(1, -1)))
         } else if (token.startsWith('**')) {
-          pieces.push(h('strong', { key: `i${key++}`, style: { color: C.bone, fontWeight: 600 } }, token.slice(2, -2)))
+          pieces.push(h('strong', {
+            key: itemKey,
+            style: { color: C.bone, fontWeight: 600 },
+          }, inline(token.slice(2, -2), `${itemKey}_`)))
         } else {
-          pieces.push(h('em', { key: `i${key++}`, style: { color: C.boneFaint } }, token.slice(1, -1)))
+          pieces.push(h('em', {
+            key: itemKey,
+            style: { color: C.boneFaint },
+          }, inline(token.slice(1, -1), `${itemKey}_`)))
         }
         last = match.index + token.length
       }
@@ -744,7 +908,24 @@
     function GuardDialog(props) {
       const { guard, onCancel, onToggleRemember, onConfirm } = props
       const danger = guard.inInterview === true
-      return h('div', { style: S.overlay, role: 'dialog', 'aria-modal': 'true' }, [
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const handler = event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            onCancel?.()
+          }
+        }
+        window.addEventListener('keydown', handler)
+        return () => window.removeEventListener('keydown', handler)
+      }, [onCancel])
+      return h('div', {
+        style: S.overlay,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': danger ? '正在面试中，确定要离开？' : '离开面试间？',
+        onClick: event => { if (event.target === event.currentTarget) onCancel?.() },
+      }, [
         h('div', { key: 'm', style: S.modal }, [
           h('div', { key: 't', style: { ...S.cardTitle, marginBottom: 8 } },
             danger ? '正在面试中，确定要离开？' : '离开面试间？'),

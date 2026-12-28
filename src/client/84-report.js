@@ -12,26 +12,36 @@
       const tooShortForReport = durationMs > 0 && durationMs < 3 * 60 * 1000
       const reportTask = session?.agentTasks?.report
       const reportWaiting = reportTask?.status === 'waiting'
+      const [busy, setBusy] = useState('')
       const dismissTask = async kind => {
+        if (busy !== '') return
+        setBusy('dismiss')
         try {
           await apiPost('agent/task', { sessionId: session?.session?.id, kind, action: 'dismiss' })
           onChanged?.()
         } catch (failure) {
           notify('没清掉', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setBusy('')
         }
       }
       const dispatchReport = async () => {
-        if (reportWaiting) return
+        if (reportWaiting || busy !== '') return
+        setBusy('report')
         try {
           const result = await apiPost('agent/report', { sessionId: session?.session?.id })
           notify('已让助手写报告', result?.message ?? '产出后会自动出现在这里。', 'ok')
           onChanged?.()
         } catch (failure) {
           notify('派不出去', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setBusy('')
         }
       }
       /** 看完报告还能接着面：续接回面试间（转录、底稿、计时都保留）。 */
       const continueSession = async () => {
+        if (busy !== '') return
+        setBusy('continue')
         try {
           await apiPost(`sessions/${session?.session?.id}/continue`, {})
           notify('续接上了', '去「面试中」，助手会从上一问接着问。', 'ok')
@@ -39,6 +49,8 @@
           props.onGoLive?.()
         } catch (failure) {
           notify('没法续接', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setBusy('')
         }
       }
 
@@ -78,19 +90,21 @@
             session?.session?.status === 'done'
               ? h('button', {
                 key: 'cont',
-                style: S.btn(false, false),
+                style: S.btn(false, busy !== ''),
+                disabled: busy !== '',
                 title: '续接这场面试：转录、底稿、计时都保留，接着上一问继续',
                 onClick: () => { void continueSession() },
-              }, '续接面试')
+              }, busy === 'continue' ? '续接中…' : '续接面试')
               : null,
             report === ''
               ? null
               : h('button', {
                 key: 're',
-                style: S.btn(false, reportWaiting),
+                style: S.btn(false, reportWaiting || busy !== ''),
+                disabled: reportWaiting || busy !== '',
                 title: '让助手重新写一份',
                 onClick: () => { void dispatchReport() },
-              }, reportWaiting ? '生成中…' : '重新生成'),
+              }, reportWaiting || busy === 'report' ? '生成中…' : '重新生成'),
           ]),
         ]),
 
@@ -122,9 +136,10 @@
               title: tooShortForReport ? `这场只有 ${formatClock(durationMs)}` : '还没有报告',
               action: h('button', {
                 key: 'go',
-                style: S.btn('primary', reportWaiting),
+                style: S.btn('primary', reportWaiting || busy !== ''),
+                disabled: reportWaiting || busy !== '',
                 onClick: () => { void dispatchReport() },
-              }, reportWaiting ? '助手正在写报告…' : tooShortForReport ? '仍然生成' : '让助手写报告'),
+              }, reportWaiting || busy === 'report' ? '助手正在写报告…' : tooShortForReport ? '仍然生成' : '让助手写报告'),
             }),
             tooShortForReport
               ? h(Quiet, { key: 'q', tone: 'warn' }, '太短的一场分析不出什么；真需要就点「仍然生成」。')

@@ -52,8 +52,16 @@
         const script = document.createElement('script')
         script.src = AVATAR_RUNTIME_URL
         script.async = true
+        const removeScript = () => {
+          if (typeof script.remove === 'function') script.remove()
+          else if (script.parentNode !== null && script.parentNode !== undefined
+            && typeof script.parentNode.removeChild === 'function') {
+            script.parentNode.removeChild(script)
+          }
+        }
         script.onload = () => {
           if (window.MeshAvatar === undefined) {
+            removeScript()
             avatarRuntimePromise = undefined
             settle(undefined)
             return
@@ -61,7 +69,8 @@
           settle(window.MeshAvatar)
         }
         script.onerror = () => {
-          // 不缓存失败：Host 刚起来、包刚换过版本时，下一次还能成。
+          // 不缓存失败：Host 刚起来、包刚换过版本时，下一次还能成；移除失败节点防 head 堆积。
+          removeScript()
           avatarRuntimePromise = undefined
           settle(undefined)
         }
@@ -124,11 +133,25 @@
      * @param {boolean} reduced 减少动效
      */
     function avatarPose(phase, clock, gaze, blink, reduced) {
+      if (reduced) {
+        // prefers-reduced-motion：停掉头部俯仰/摇摆、视线漫游、呼吸与眨眼高频微动，
+        // 仅保留静态正视姿态（说话口型由外部 setSpeaking / setVoiceLevel 驱动）。
+        return {
+          angleX: 0, angleY: 0, angleZ: 0,
+          bodyAngleX: 0, bodyAngleZ: 0,
+          breath: 0.32,
+          eyeLOpen: 1, eyeROpen: 1,
+          eyeSmile: 0, eyeSmileL: 0,
+          gazeX: 0, gazeY: 0,
+          browY: 0, browAngle: 0,
+          mouthOpen: 0, mouthForm: 0,
+        }
+      }
       const pose = {
         // mesh-avatar 的参数表（PARAMS）：头/身体/眼/视线/嘴/呼吸。
         angleX: 0, angleY: 0, angleZ: 0,
         bodyAngleX: 0, bodyAngleZ: 0,
-        breath: 0.32,
+        breath: 0.3 + Math.sin(clock * 1.45) * 0.14,
         eyeLOpen: blink, eyeROpen: blink,
         eyeSmile: 0, eyeSmileL: 0,
         // ★ 运行时里这一对叫 gazeX / gazeY（不是 eyeBallX / eyeBallY）。
@@ -158,10 +181,7 @@
         pose.angleY = Math.sin(clock * 0.55) * 0.9
         pose.angleZ = Math.sin(clock * 0.42) * 0.8
       }
-      if (!reduced) {
-        pose.breath = 0.3 + Math.sin(clock * 1.45) * 0.14
-        pose.bodyAngleZ = Math.sin(clock * 0.7) * 0.5
-      }
+      pose.bodyAngleZ = Math.sin(clock * 0.7) * 0.5
       return pose
     }
 
@@ -212,7 +232,28 @@
         const gaze = { x: 0, y: 0 }
         const blink = { at: -1, next: 1.6 }
         let avatar
-        const reduced = avatarReducedMotion()
+        let reduced = avatarReducedMotion()
+        let mediaQuery
+        const onMotionChange = event => {
+          reduced = typeof event?.matches === 'boolean' ? event.matches : avatarReducedMotion()
+          if (reduced) {
+            pointer = undefined
+            gaze.x = 0
+            gaze.y = 0
+          }
+        }
+        if (typeof window.matchMedia === 'function') {
+          try {
+            mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+            if (mediaQuery !== undefined && mediaQuery !== null) {
+              if (typeof mediaQuery.addEventListener === 'function') {
+                mediaQuery.addEventListener('change', onMotionChange)
+              } else if (typeof mediaQuery.addListener === 'function') {
+                mediaQuery.addListener(onMotionChange)
+              }
+            }
+          } catch { /* 某些沙箱没有 matchMedia */ }
+        }
 
         /** 眨眼节奏：3.4–6.6 秒一次，闭合 170ms。比机器更像人。 */
         const blinkValue = now => {
@@ -240,6 +281,7 @@
           ? (canvas.closest('[data-iv-stage]') ?? canvas.parentElement)
           : canvas.parentElement
         const onPointerMove = event => {
+          if (reduced) return
           const rect = stage.getBoundingClientRect()
           if (rect.width <= 0 || rect.height <= 0) return
           pointer = {
@@ -254,17 +296,31 @@
           stage.addEventListener('pointerleave', onPointerLeave, { passive: true })
         }
 
+        const onContextLost = event => {
+          if (typeof event?.preventDefault === 'function') event.preventDefault()
+          if (disposed) return
+          stop()
+          setState({ status: 'failed', error: 'WebGL 上下文丢失' })
+        }
+        if (typeof canvas.addEventListener === 'function') {
+          canvas.addEventListener('webglcontextlost', onContextLost)
+        }
+
         const tick = now => {
           if (disposed) return
-          const seconds = now / 1000
           const dt = lastFrame === 0 ? 0.016 : Math.min(0.05, (now - lastFrame) / 1000)
           lastFrame = now
           clock += dt
           if (avatar !== undefined) {
-            const target = gazeTarget(clock)
-            // 平滑趋近：眼睛不会瞬移（0.18/帧 的量级，60fps 下 ~80ms 跟上）。
-            gaze.x += (target.x - gaze.x) * 0.18
-            gaze.y += (target.y - gaze.y) * 0.18
+            if (reduced) {
+              gaze.x = 0
+              gaze.y = 0
+            } else {
+              const target = gazeTarget(clock)
+              // 平滑趋近：眼睛不会瞬移（0.18/帧 的量级，60fps 下 ~80ms 跟上）。
+              gaze.x += (target.x - gaze.x) * 0.18
+              gaze.y += (target.y - gaze.y) * 0.18
+            }
             const level = Math.min(1, Math.max(0, Number(readLevelRef.current?.()) || 0))
             // **嘴跟着自己的音频动，不跟着状态机的意见动。**
             // 相态是"这一轮进行到哪"（提问 / 听 / 想），而播放可能发生在别的
@@ -273,7 +329,8 @@
             const talking = speakingRef.current === true && level > 0.02
             avatar.setSpeaking(talking)
             avatar.setVoiceLevel(talking ? level : 0)
-            avatar.setParameters(avatarPose(phaseRef.current, clock, gaze, blinkValue(clock), reduced))
+            const currentBlink = reduced ? 1 : blinkValue(clock)
+            avatar.setParameters(avatarPose(phaseRef.current, clock, gaze, currentBlink, reduced))
             avatar.advance(dt, 60)
           }
           frameHandle = typeof requestAnimationFrame === 'function'
@@ -289,6 +346,19 @@
             cancelAnimationFrame(frameHandle)
           }
           frameHandle = undefined
+          if (typeof canvas.removeEventListener === 'function') {
+            canvas.removeEventListener('webglcontextlost', onContextLost)
+          }
+          if (mediaQuery !== undefined && mediaQuery !== null) {
+            try {
+              if (typeof mediaQuery.removeEventListener === 'function') {
+                mediaQuery.removeEventListener('change', onMotionChange)
+              } else if (typeof mediaQuery.removeListener === 'function') {
+                mediaQuery.removeListener(onMotionChange)
+              }
+            } catch { /* 忽略 */ }
+            mediaQuery = undefined
+          }
           if (stage !== null && stage !== undefined && typeof stage.removeEventListener === 'function') {
             stage.removeEventListener('pointermove', onPointerMove)
             stage.removeEventListener('pointerleave', onPointerLeave)
