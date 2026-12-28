@@ -18,9 +18,10 @@
  * **诚实说明。** 它比 ffmpeg 多一个进程（冷启动 ~1–2 秒），并且依赖本机
  * 装了 Chrome 或 Edge。所以**优先 ffmpeg**，它失败才回落这条。
  */
-import { spawn, spawnSync } from 'node:child_process'
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { createServer } from 'node:http'
-import { existsSync } from 'node:fs'
+import { statSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -58,22 +59,26 @@ const CHROMIUM_CANDIDATES = {
  */
 export function locateChromium(options = {}) {
   const explicit = typeof options.chromiumPath === 'string' ? options.chromiumPath.trim() : ''
-  if (explicit !== '') return existsSync(explicit) ? { path: explicit, source: 'config' } : undefined
+  if (explicit !== '') return isFile(explicit) ? { path: explicit, source: 'config' } : undefined
 
   const fromEnv = typeof process.env.DSH_CHROMIUM_PATH === 'string' ? process.env.DSH_CHROMIUM_PATH.trim() : ''
-  if (fromEnv !== '' && existsSync(fromEnv)) return { path: fromEnv, source: 'env' }
+  if (fromEnv !== '' && isFile(fromEnv)) return { path: fromEnv, source: 'env' }
 
   const list = CHROMIUM_CANDIDATES[process.platform] ?? []
   for (const candidate of list) {
-    if (existsSync(candidate)) return { path: candidate, source: 'wellknown' }
+    if (isFile(candidate)) return { path: candidate, source: 'wellknown' }
   }
   // Windows 上 Chrome 也可能装在用户目录。
   const local = process.env.LOCALAPPDATA
   if (process.platform === 'win32' && typeof local === 'string' && local !== '') {
     const candidate = join(local, 'Google', 'Chrome', 'Application', 'chrome.exe')
-    if (existsSync(candidate)) return { path: candidate, source: 'wellknown' }
+    if (isFile(candidate)) return { path: candidate, source: 'wellknown' }
   }
   return undefined
+}
+
+function isFile(path) {
+  try { return statSync(path).isFile() } catch { return false }
 }
 
 /** The page the headless browser loads: capture → JPEG → POST. */
@@ -86,7 +91,7 @@ export function capturePage(options = {}) {
 <body style="margin:0;background:#000"><canvas id="c" style="display:none"></canvas><script>
 (async () => {
   const post = async body => {
-    try { await fetch('/frame', { method: 'POST', body }) } catch (error) { /* 宿主关了就停 */ }
+    try { await fetch(location.pathname + '/frame', { method: 'POST', body }) } catch { /* 宿主关了就停 */ }
   }
   const fail = error => post(JSON.stringify({ error: String((error && error.message) || error) }))
   try {
@@ -97,18 +102,45 @@ export function capturePage(options = {}) {
     await video.play()
     const canvas = document.getElementById('c')
     const ctx = canvas.getContext('2d')
-    setInterval(() => {
-      if (video.videoWidth === 0) return
-      canvas.width = video.videoWidth
-      canvas.height = video.videoHeight
-      ctx.drawImage(video, 0, 0)
-      canvas.toBlob(blob => { if (blob) void post(blob) }, 'image/jpeg', 0.75)
+    let busy = false
+    setInterval(async () => {
+      if (busy || video.videoWidth === 0 || video.videoHeight === 0) return
+      busy = true
+      try {
+        if (canvas.width !== video.videoWidth) canvas.width = video.videoWidth
+        if (canvas.height !== video.videoHeight) canvas.height = video.videoHeight
+        ctx.drawImage(video, 0, 0)
+        const blob = await new Promise(resolve => canvas.toBlob(resolve, 'image/jpeg', 0.75))
+        if (blob) await post(blob)
+      } catch (error) {
+        await fail(error)
+      } finally {
+        busy = false
+      }
     }, ${interval})
   } catch (error) {
     await fail(error)
   }
 })()
 </script></body>`
+}
+
+async function stopBrowserProcess(child, closed) {
+  if (child === undefined) return
+  // 先杀整棵树，避免父进程已退出、采集子进程还占着摄像头。
+  if (process.platform === 'win32' && child.pid !== undefined && child.exitCode == null && child.signalCode == null) {
+    await new Promise(resolve => {
+      try {
+        const killer = spawn('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true })
+        killer.once('error', resolve)
+        killer.once('close', resolve)
+      } catch { resolve() }
+    })
+  }
+  if (child.exitCode == null && child.signalCode == null) {
+    try { child.kill() } catch { /* 已经退出 */ }
+  }
+  await closed
 }
 
 /**
@@ -131,7 +163,6 @@ export class BrowserCamera {
     this.userDataDir = undefined
     this.started = false
     this.frames = 0
-    this.firstFrame = new Promise(resolve => { this.resolveFirstFrame = resolve })
     this.error = ''
   }
 
@@ -140,8 +171,21 @@ export class BrowserCamera {
    *
    * @returns {Promise<{ok: boolean, error?: string, backend?: string, browser?: string}>}
    */
-  async start() {
-    if (this.started) return { ok: true, backend: 'chromium-mf' }
+  start() {
+    if (this.stoppingPromise !== undefined) {
+      const starting = this.startingPromise
+      return this.stoppingPromise.then(() => starting).then(() => this.start())
+    }
+    if (this.startingPromise !== undefined) return this.startingPromise
+    if (this.started) return Promise.resolve({ ok: true, backend: 'chromium-mf', browser: this.browserPath })
+    this.error = ''
+    this.frames = 0
+    this.firstFrame = new Promise(resolve => { this.resolveFirstFrame = resolve })
+    this.startingPromise = this.startCapture().finally(() => { this.startingPromise = undefined })
+    return this.startingPromise
+  }
+
+  async startCapture() {
     const found = locateChromium({ chromiumPath: this.chromiumPath })
     if (found === undefined) {
       return {
@@ -151,15 +195,47 @@ export class BrowserCamera {
     }
     this.browserPath = found.path
     this.browserSource = found.source
+    this.launching = this.launch(found.path)
+    let timer
+    let reason
+    try {
+      await this.launching
+      const gotFrame = await Promise.race([
+        this.firstFrame,
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), FIRST_FRAME_TIMEOUT_MS) }),
+      ])
+      if (gotFrame && this.child !== undefined && this.stoppingPromise === undefined) {
+        this.started = true
+        return { ok: true, backend: 'chromium-mf', browser: found.path }
+      }
+      reason = this.error || (this.stoppingPromise === undefined ? '浏览器没有在 20 秒内送回画面' : '浏览器采集已停止')
+    } catch (error) {
+      reason = error instanceof Error ? error.message : String(error)
+    } finally {
+      clearTimeout(timer)
+    }
+    await this.stop()
+    return { ok: false, error: `浏览器采集没起来：${reason}。请检查摄像头权限或重新启动摄像头。`, detail: reason }
+  }
 
-    // 1) 本地回环服务：GET / 返回采集页；POST /frame 收一帧。
-    this.server = createServer((req, res) => {
-      if (req.method === 'GET') {
+  async launch(path) {
+    const pagePath = `/${randomBytes(16).toString('hex')}`
+    const framePath = `${pagePath}/frame`
+    const server = createServer((req, res) => {
+      const origin = `http://127.0.0.1:${server.address()?.port}`
+      const isPage = req.method === 'GET' && req.url === pagePath
+      const isFrame = req.method === 'POST' && req.url === framePath && req.headers.origin === origin
+      if (this.stoppingPromise !== undefined || (!isPage && !isFrame)
+        || (req.headers.origin !== undefined && req.headers.origin !== origin)) {
+        res.writeHead(403)
+        res.end()
+        return
+      }
+      if (isPage) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' })
         res.end(capturePage({ width: this.options.width, height: this.options.height, fps: this.options.fps }))
         return
       }
-      if (req.method !== 'POST') { res.writeHead(405); res.end(); return }
       const chunks = []
       let size = 0
       req.on('data', chunk => {
@@ -168,6 +244,7 @@ export class BrowserCamera {
         chunks.push(chunk)
       })
       req.on('end', () => {
+        if (this.stoppingPromise !== undefined) { res.end(); return }
         const body = Buffer.concat(chunks)
         // 页面上报错误用 JSON，正常帧是 JPEG（以 FFD8 开头）。
         if (body.length >= 2 && body[0] === 0xff && body[1] === 0xd8) {
@@ -188,14 +265,17 @@ export class BrowserCamera {
         res.end()
       })
     })
+    this.server = server
     await new Promise((resolvePromise, rejectPromise) => {
-      this.server.once('error', rejectPromise)
-      this.server.listen(0, '127.0.0.1', resolvePromise)
+      server.once('error', rejectPromise)
+      server.listen(0, '127.0.0.1', resolvePromise)
     })
-    const port = this.server.address().port
+    if (this.stoppingPromise !== undefined) return
+    const port = server.address().port
 
     // 2) 独立临时 profile：退出即删，不碰用户的浏览器数据。
     this.userDataDir = await mkdtemp(join(tmpdir(), 'dsh-cam-'))
+    if (this.stoppingPromise !== undefined) return
     const args = [
       '--headless=new',
       '--use-fake-ui-for-media-stream',
@@ -206,51 +286,58 @@ export class BrowserCamera {
       '--disable-background-networking',
       `--user-data-dir=${this.userDataDir}`,
       `--window-size=${Number(this.options.width) || 1280},${Number(this.options.height) || 720}`,
-      `http://127.0.0.1:${port}/`,
+      `http://127.0.0.1:${port}${pagePath}`,
     ]
-    try {
-      this.child = spawn(found.path, args, { stdio: 'ignore', windowsHide: true })
-    } catch (error) {
-      await this.stop()
-      return { ok: false, error: `拉不起浏览器：${error instanceof Error ? error.message : String(error)}` }
-    }
-    this.child.on('error', error => {
+    const child = spawn(path, args, { stdio: 'ignore', windowsHide: true })
+    this.child = child
+    child.on('error', error => {
+      if (this.child !== child) return
       this.error = `浏览器进程失败：${error instanceof Error ? error.message : String(error)}`
       this.resolveFirstFrame(false)
     })
-    this.child.on('close', () => { this.resolveFirstFrame(false) })
-
-    const gotFrame = await Promise.race([
-      this.firstFrame,
-      new Promise(resolvePromise => setTimeout(() => resolvePromise(false), FIRST_FRAME_TIMEOUT_MS)),
-    ])
-    if (gotFrame !== true) {
-      const reason = this.error !== '' ? this.error : '浏览器没有在 20 秒内送回画面'
-      await this.stop()
-      return { ok: false, error: `浏览器采集没起来：${reason}`, detail: reason }
-    }
-    this.started = true
-    return { ok: true, backend: 'chromium-mf', browser: found.path }
+    this.childClosed = new Promise(resolve => {
+      child.once('close', () => {
+        resolve()
+        if (this.child !== child) return
+        this.child = undefined
+        this.started = false
+        this.error ||= '浏览器采集进程已退出，请重新启动摄像头。'
+        void this.stop()
+      })
+    })
   }
 
   /** Stop the browser and the bridge, and remove the temporary profile. */
-  async stop() {
+  stop() {
     this.started = false
+    this.resolveFirstFrame?.(false)
+    if (this.stoppingPromise !== undefined) return this.stoppingPromise
+    // launch() may still be listening or creating the profile directory.
+    this.stoppingPromise = Promise.resolve(this.launching).catch(() => {})
+      .then(() => this.release())
+      .finally(() => {
+        this.launching = undefined
+        this.stoppingPromise = undefined
+      })
+    return this.stoppingPromise
+  }
+
+  async release() {
     const child = this.child
+    const closed = this.childClosed
     this.child = undefined
-    try { child?.kill() } catch { /* 已经退出 */ }
-    // **Windows 上必须杀进程树。** Chrome 是多进程的：只 kill 父进程时，
-    // 视频采集/GPU 子进程可能继续持有摄像头——下一次启动就会"I/O error"，
-    // 而用户看到的只是"摄像头打不开"。用 taskkill /T 把整棵树收掉。
-    if (child?.pid !== undefined && process.platform === 'win32') {
-      try { spawnSync('taskkill', ['/PID', String(child.pid), '/T', '/F'], { stdio: 'ignore' }) } catch { /* 进程已退出 */ }
-    }
-    try { this.server?.close() } catch { /* 已经关了 */ }
+    this.childClosed = undefined
+    const server = this.server
     this.server = undefined
+    const bridgeClosed = server === undefined ? undefined : new Promise(resolve => {
+      server.close(resolve)
+      server.closeAllConnections?.()
+    })
+    await Promise.all([stopBrowserProcess(child, closed), bridgeClosed])
     const dir = this.userDataDir
     this.userDataDir = undefined
     if (dir !== undefined) {
-      try { await rm(dir, { recursive: true, force: true }) } catch { /* Windows 上可能还被占用，下次再清 */ }
+      try { await rm(dir, { recursive: true, force: true, maxRetries: 3 }) } catch { /* Windows 上可能还被占用 */ }
     }
   }
 
