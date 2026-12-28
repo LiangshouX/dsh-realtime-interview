@@ -201,6 +201,13 @@ export const SETTING_SPECS = {
   // **不做静态枚举**：形象是往包里放目录加的，枚举写死就要为每一张脸改代码。
   // 合法性在 `updateSettings` 里对着真实目录校验（不存在的 id 会被拒绝并说明）。
   interviewerStyle: { kind: 'string' },
+  // 面试规格默认值（新建场次缺省继承，单场可覆盖）
+  interviewLevel: { kind: 'enum', values: ['intern', 'junior', 'senior', 'staff'] },
+  interviewStyle: { kind: 'enum', values: ['coaching', 'standard', 'stress'] },
+  interviewLanguage: { kind: 'enum', values: ['zh', 'en'] },
+  // 准备阶段与面试阶段各自指定的宿主模型 / 预设 id（留空 = 沿用宿主默认）
+  prepareModel: { kind: 'string' },
+  liveModel: { kind: 'string' },
 }
 
 export const SETTING_KEYS = Object.keys(SETTING_SPECS)
@@ -404,6 +411,11 @@ export const BUNDLE_DEFAULTS = {
   turnEndSilenceMs: 2000,
   interviewerAvatar: 'on',
   interviewerStyle: '',
+  interviewLevel: 'senior',
+  interviewStyle: 'standard',
+  interviewLanguage: 'zh',
+  prepareModel: '',
+  liveModel: '',
   ffmpegPath: '',
   chromiumPath: '',
 }
@@ -497,6 +509,11 @@ export function resolveConfig(raw) {
     // 用哪一份形象。留空 = 包里默认的那一份；写了个不存在的 id 由
     // `avatarOptions()` 回落默认（配置文件写死一个已被删掉的 id 也不至于没有形象）。
     interviewerStyle: text(config.interviewerStyle) ?? '',
+    interviewLevel: oneOf(config.interviewLevel, ['intern', 'junior', 'senior', 'staff'], 'senior'),
+    interviewStyle: oneOf(config.interviewStyle, ['coaching', 'standard', 'stress'], 'standard'),
+    interviewLanguage: oneOf(config.interviewLanguage, ['zh', 'en'], 'zh'),
+    prepareModel: text(config.prepareModel) ?? '',
+    liveModel: text(config.liveModel) ?? '',
     // ffmpeg 的位置。留空 = 自动找（DSH_FFMPEG_PATH → PATH → 常见安装位置）。
     //
     // **为什么要有这个。** 摄像头是 Host 侧用 ffmpeg 采的（桌面端的 Electron

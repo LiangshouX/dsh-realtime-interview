@@ -25,6 +25,9 @@ const MAX_BODY_BYTES = 8 * 1024 * 1024
 /** The route the camera preview is streamed on. */
 const CAMERA_STREAM_PATH = '/interviewer/camera/stream'
 
+/** The route prefix for HTTP Range session recording playback. */
+const MEDIA_STREAM_PREFIX = '/interviewer/media/'
+
 /** Read one request header. */
 function header(headers, name) {
   const value = headers[name]
@@ -212,6 +215,74 @@ export function registerApi(ctx, service) {
         return
       }
 
+      // 卷宗内录音录像的 HTTP Range 回放流（非 JSON，支持 200 / 206 / 416 与 HEAD）。
+      if (url.pathname.startsWith(MEDIA_STREAM_PREFIX)) {
+        if (!hasSameHostReferer(req)) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('forbidden')
+          return
+        }
+        let mediaSegments
+        try {
+          mediaSegments = resourceSegments(url.pathname.slice(MEDIA_STREAM_PREFIX.length))
+        } catch (error) {
+          res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end(error && error.message ? error.message : 'bad request')
+          return
+        }
+        if (mediaSegments.length !== 2) {
+          res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('not found')
+          return
+        }
+        await service.serveRecordingMedia(req, res, mediaSegments[0], mediaSegments[1])
+        return
+      }
+
+      // 单场面试的 SSE 实时事件流（text/event-stream，支持 Last-Event-ID 断线补齐）。
+      if (url.pathname.startsWith(`${API_PREFIX}/api/sessions/`) && url.pathname.endsWith('/events')) {
+        let sseSegments
+        try {
+          sseSegments = resourceSegments(url.pathname.slice(`${API_PREFIX}/api/`.length))
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: error && error.message ? error.message : String(error) })
+          return
+        }
+        if (sseSegments.length === 3 && sseSegments[0] === 'sessions' && sseSegments[2] === 'events') {
+          if (req.method !== 'GET') {
+            sendJson(res, 405, { ok: false, error: `不支持的方法：${req.method}` })
+            return
+          }
+          try {
+            await service.subscribeSessionEvents(sseSegments[1], req, res, {
+              lastEventId: url.searchParams.get('lastEventId') ?? undefined,
+            })
+          } catch (error) {
+            if (!res.headersSent) {
+              sendJson(res, 404, { ok: false, error: error && error.message ? error.message : String(error) })
+            }
+          }
+          return
+        }
+      }
+
+      // 服务端流式语音合成（二进制音频 chunk 流，首包前校验失败回 502 JSON）。
+      if (url.pathname === `${API_PREFIX}/api/tts/stream`) {
+        if (req.method !== 'POST') {
+          sendJson(res, 405, { ok: false, error: `不支持的方法：${req.method}` })
+          return
+        }
+        let body
+        try {
+          body = await readJsonBody(req)
+        } catch (error) {
+          sendJson(res, 400, { ok: false, error: error && error.message ? error.message : String(error) })
+          return
+        }
+        await service.streamSpeech(body, res)
+        return
+      }
+
       const prefix = `${API_PREFIX}/api/`
       if (!url.pathname.startsWith(prefix)) {
         sendJson(res, 404, { ok: false, error: '未知接口' })
@@ -273,6 +344,12 @@ async function readResource(service, segments, query) {
       interviewerAvatar: effective.interviewerAvatar ?? 'on',
       interviewerStyle: avatar.selected,
       interviewerAvatars: avatar.avatars,
+      // 面试规格与角色模型默认值
+      interviewLevel: effective.interviewLevel ?? 'senior',
+      interviewStyle: effective.interviewStyle ?? 'standard',
+      interviewLanguage: effective.interviewLanguage ?? 'zh',
+      prepareModel: effective.prepareModel ?? '',
+      liveModel: effective.liveModel ?? '',
       // 工作区根：界面要能回答「数据存到哪儿了、为什么是这个目录」。
       workspaceRoot: await service.location(),
       jdFetchTimeoutMs: effective.jdFetchTimeoutMs,
@@ -297,9 +374,13 @@ async function readResource(service, segments, query) {
         jdMeta: documents.jdMeta,
       }
     }
+    if (rest[1] === 'scratchpad') {
+      return { scratchpad: await service.getScratchpad(rest[0]) }
+    }
     const limit = Number(query.transcriptLimit)
     const state = await service.getState(rest[0], {
       transcriptLimit: Number.isFinite(limit) && limit > 0 ? limit : undefined,
+      afterSeq: query.afterSeq,
     })
     return state
   }
@@ -327,7 +408,27 @@ async function readResource(service, segments, query) {
     if (rest[0] === 'credentials') return { credentials: await service.voiceCredentials() }
     if (rest[0] === 'presets') return { presets: service.voicePresets() }
     if (rest[0] === 'voices') return service.voicesForModel(query.model, query.provider)
+    if (rest[0] === 'probe') {
+      return service.probeVoice({
+        kind: query.kind,
+        provider: query.provider,
+        baseUrl: query.baseUrl,
+        model: query.model,
+        apiKeyEnv: query.apiKeyEnv,
+      })
+    }
+    if (rest[0] === 'telemetry') return service.voiceTelemetrySnapshot(query.session)
+    if (rest[0] === 'custom-voices') {
+      return service.customVoices({ action: 'list', model: query.model })
+    }
     return service.voiceStatus()
+  }
+  if (head === 'avatars') {
+    return service.avatarOptions()
+  }
+  if (head === 'agent') {
+    if (rest[0] === 'models') return service.agentModelsCatalog()
+    throw new Error(`未知的助手读取资源：${rest.join('/')}`)
   }
   if (head === 'asr') {
     // 兼容旧端点：只回识别那半边。
@@ -482,6 +583,10 @@ async function runAction(service, segments, body) {
           return await service.retryAgentDispatch(sessionId)
         case 'archive':
           return { session: await service.setArchived(sessionId, body.archived === true) }
+        case 'scratchpad':
+          return { scratchpad: await service.saveScratchpad(sessionId, body) }
+        case 'mux':
+          return await service.muxSessionRecordings(sessionId, body)
         case 'delete':
           return await service.deleteSession(sessionId, body)
         default:
@@ -609,6 +714,23 @@ async function runAction(service, segments, body) {
           language: body.language,
         })
       }
+      if (rest[0] === 'probe') {
+        return await service.probeVoice({
+          kind: body.kind,
+          provider: body.provider,
+          baseUrl: body.baseUrl,
+          model: body.model,
+          apiKeyEnv: body.apiKeyEnv,
+        })
+      }
+      if (rest[0] === 'custom-voices') {
+        return await service.customVoices({
+          action: body.action,
+          voiceId: body.voiceId,
+          model: body.model,
+          type: body.type,
+        })
+      }
       throw new Error(`未知的语音操作：${rest.join('/')}`)
     }
     case 'tts': {
@@ -618,9 +740,24 @@ async function runAction(service, segments, body) {
           text: body.text,
           voice: body.voice,
           rate: body.rate,
+          sessionId: body.sessionId,
         })
       }
       throw new Error(`未知的播报操作：${rest.join('/')}`)
+    }
+    case 'avatars': {
+      if (rest[0] === 'import') {
+        return await service.importAvatar({
+          filename: body.filename,
+          dataBase64: body.dataBase64,
+          id: body.id,
+          name: body.name,
+        })
+      }
+      if (rest[0] !== undefined && rest[1] === 'delete') {
+        return await service.deleteAvatar(rest[0])
+      }
+      throw new Error(`未知的形象操作：${rest.join('/')}`)
     }
     case 'profiles': {
       if (rest.length === 0) {

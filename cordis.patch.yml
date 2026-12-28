@@ -128,5 +128,10 @@
         turnEndSilenceMs: 2000
         interviewerAvatar: 'on'
         interviewerStyle: ''
+        interviewLevel: 'senior'
+        interviewStyle: 'standard'
+        interviewLanguage: 'zh'
+        prepareModel: ''
+        liveModel: ''
         ffmpegPath: ''
         chromiumPath: ''

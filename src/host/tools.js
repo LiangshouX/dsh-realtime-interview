@@ -230,6 +230,11 @@ export function registerTools(ctx, service) {
         company: { type: 'string', description: '公司名，例如「字节跳动」。省略或留空时写入带日期的占位值（新建公司 2026-11-17）——想改就直接再调一次本工具。' },
         position: { type: 'string', description: '岗位名，例如「高级后端工程师」。省略或留空时写入带日期的占位值（新建岗位 2026-11-17）。' },
         role: { type: 'string', description: 'candidate（候选人自测，默认）或 interviewer（面试官主持）。' },
+        level: { type: 'string', description: '目标职级难度：intern / junior / senior（默认）/ staff。' },
+        style: { type: 'string', description: '面试官风格：coaching / standard（默认）/ stress。' },
+        language: { type: 'string', description: '面试语种：zh（默认）/ en。' },
+        roundIndex: { type: 'number', description: '第几轮面试（1、2、3……；传入 parentSessionId 时缺省自动 +1）。' },
+        parentSessionId: { type: 'string', description: '上一面会话 id（多轮递进面试时传入，自动继承简历、JD 与岗位档案）。' },
         resumeText: { type: 'string', description: '简历正文（纯文本）。' },
         jdText: { type: 'string', description: 'JD 正文（纯文本）。' },
         jdUrl: { type: 'string', description: '岗位链接。抓取失败时不会写脏数据，会改走手动兜底。' },
@@ -239,11 +244,16 @@ export function registerTools(ctx, service) {
         // 已有会话：**元信息可以改**。建会话时写过的标题/公司/岗位，
         // 事后发现错了也得能改——助手能读 JD，最能判断这一场是哪家公司。
         const metaPatch = {
-          title: args.sessionTitle,
-          company: args.company,
-          position: args.position,
+          ...(args.sessionTitle !== undefined ? { title: args.sessionTitle } : {}),
+          ...(args.company !== undefined ? { company: args.company } : {}),
+          ...(args.position !== undefined ? { position: args.position } : {}),
+          ...(args.level !== undefined ? { level: args.level } : {}),
+          ...(args.style !== undefined ? { style: args.style } : {}),
+          ...(args.language !== undefined ? { language: args.language } : {}),
+          ...(args.roundIndex !== undefined ? { roundIndex: args.roundIndex } : {}),
+          ...(args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {}),
         }
-        const hasMeta = metaPatch.title !== undefined || metaPatch.company !== undefined || metaPatch.position !== undefined
+        const hasMeta = Object.keys(metaPatch).length > 0
         // 只读的时候不碰 updatedAt：改一下列表顺序不是「准备面试」该有的副作用。
         const session = existingId === ''
           ? await service.createSession({
@@ -285,6 +295,11 @@ export function registerTools(ctx, service) {
           company: state.session.company ?? '',
           position: state.session.position ?? '',
           status: state.session.status,
+          level: state.session.level,
+          style: state.session.style,
+          language: state.session.language,
+          roundIndex: state.session.roundIndex,
+          parentSessionId: state.session.parentSessionId ?? '',
           resumeChars: documents.resume.length,
           jdChars: documents.jd.length,
           jdSource: jdFetch === undefined ? (documents.jd.length > 0 ? 'pasted' : 'none') : (jdFetch.ok === true ? 'link' : 'failed'),
@@ -578,6 +593,26 @@ export function registerTools(ctx, service) {
         providerId: { type: 'string', description: '宿主的语音 provider id；省略则用宿主当前选择的那个。' },
       },
       async args => await service.prepareSpeech(args.providerId),
+    ),
+    tool(
+      'interview_scratchpad',
+      '读取或更新本场技术面试的「现场演算板」（代码 / SQL / 架构草稿，落盘为 scratchpad.md）。不传 text 时为只读；传入 text 时保存最新内容。',
+      {
+        sessionId: sessionProperty,
+        text: { type: 'string', description: '要写入演算板的文本；省略则只读取当前演算板内容。' },
+        language: { type: 'string', description: '语言标识：markdown / javascript / python / java / go / cpp / sql / rust。' },
+      },
+      async args => {
+        const sessionId = await resolveSession(service, args.sessionId)
+        if (typeof args.text === 'string') {
+          const saved = await service.saveScratchpad(sessionId, {
+            text: args.text,
+            ...(typeof args.language === 'string' && args.language.trim() !== '' ? { language: args.language.trim() } : {}),
+          })
+          return { sessionId, scratchpad: saved }
+        }
+        return { sessionId, scratchpad: await service.getScratchpad(sessionId) }
+      },
     ),
     tool(
       'interview_camera_diagnose',

@@ -6,6 +6,7 @@
     "30-theme.js",
     "40-api.js",
     "50-hooks.js",
+    "55-audio-worklet.js",
     "60-voice.js",
     "61-avatar.js",
     "70-primitives.js",

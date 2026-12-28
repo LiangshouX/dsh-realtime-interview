@@ -38,10 +38,32 @@ import { CameraService, locateFfmpeg } from './camera.js'
 import { locateChromium } from './camera-browser.js'
 import { createAvatarService } from './avatar.js'
 import { VoiceService } from './voice/index.js'
+import { synthesize as synthesizeTtsDirect } from './voice/tts.js'
+import { pipeTtsStream } from './voice/stream-tts.js'
+import { createRealtimeAsrSession, transcribeDashScopeSegment } from './voice/stream-asr.js'
+import { probeVoiceEndpoint, createVoiceTelemetry, manageCustomVoices } from './voice/probe.js'
 import { clearSecret, discoverCredentials, setSecret } from './voice/credentials.js'
 import { voicePresets } from './voice/presets.js'
 import { voiceTable, voicesFor } from './voice/voices.js'
 import { measureFluency, summarizeFluency } from './fluency.js'
+import { createSessionEventBus, normalizeTranscriptSeq, sliceTranscriptAfterSeq } from './sse.js'
+import { muxInterviewMedia } from './muxer.js'
+import { serveSessionMedia } from './media-stream.js'
+import {
+  getScratchpad as readSessionScratchpad,
+  saveScratchpad as writeSessionScratchpad,
+  formatScratchpadForPrompt,
+} from './scratchpad.js'
+import {
+  normalizeInterviewLevel,
+  normalizeInterviewStyle,
+  normalizeInterviewLanguage,
+  buildSessionDirectiveBlock,
+  discoverHostAgentModels,
+  resolveRoleModelSpec,
+  hostSessionModelOptions,
+  applyModelToHostSession,
+} from './agent-routing.js'
 
 /** Session lifecycle. */
 export const SESSION_STATUS = {
@@ -320,6 +342,38 @@ function nextRev(current) {
   return (Number.isInteger(current) && current >= 0 ? current : 0) + 1
 }
 
+/** Normalize round index (1-based positive integer). */
+function normalizeRoundIndexValue(value, fallback = 1) {
+  const num = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value
+  return Number.isSafeInteger(num) && num >= 1 ? num : fallback
+}
+
+/** Normalize per-session voice override preferences (`CONTRACTS-V1 §3`). */
+function normalizeVoicePrefs(raw, base = undefined) {
+  const current = base !== null && typeof base === 'object' ? base : {}
+  const src = raw !== null && typeof raw === 'object' ? raw : {}
+  const str = (next, prev) => (typeof next === 'string' ? next.trim() : (typeof prev === 'string' ? prev.trim() : ''))
+  const rawRate = src.ttsRate !== undefined ? Number(src.ttsRate) : Number(current.ttsRate)
+  const ttsRate = Number.isFinite(rawRate) ? Math.min(2, Math.max(0.5, rawRate)) : 1.0
+  return {
+    ttsProvider: str(src.ttsProvider, current.ttsProvider),
+    ttsModel: str(src.ttsModel, current.ttsModel),
+    ttsVoice: str(src.ttsVoice, current.ttsVoice),
+    ttsRate,
+  }
+}
+
+/** Normalize per-session role model routing preferences (`CONTRACTS-V1 §3`). */
+function normalizeAgentModels(raw, base = undefined) {
+  const current = base !== null && typeof base === 'object' ? base : {}
+  const src = raw !== null && typeof raw === 'object' ? raw : {}
+  const str = (next, prev) => (typeof next === 'string' ? next.trim() : (typeof prev === 'string' ? prev.trim() : ''))
+  return {
+    prepare: str(src.prepare, current.prepare),
+    live: str(src.live, current.live),
+  }
+}
+
 /**
  * One interview session, with every operation the callers need.
  */
@@ -365,7 +419,11 @@ export class InterviewService {
      * 有字节就发，没有就 404。面试本身从不依赖它——
      * 客户端拿不到形象只是「舞台上没那张脸」，不是面试失败。
      */
-    this.avatar = createAvatarService()
+    this.avatar = createAvatarService({ getWorkspaceRoot: () => this.effectiveRoot() })
+    /** Per-session real-time SSE event bus (`CONTRACTS-V1 §4.1`). */
+    this.events = createSessionEventBus()
+    /** Bounded in-memory voice latency & failure telemetry ring (`WP-23`). */
+    this.voiceTelemetry = createVoiceTelemetry()
     /**
      * 语音能力的门面（识别链路 + 合成链路）。
      *
@@ -375,6 +433,74 @@ export class InterviewService {
      * → 浏览器"。
      */
     this.voice = new VoiceService(this)
+  }
+
+  /** Best-effort SSE publish that never disrupts disk persistence. */
+  _publishSessionEvent(sessionId, eventType, payload) {
+    try {
+      this.events?.publish?.(sessionId, eventType, payload)
+    } catch {
+      // SSE 订阅广播异常不阻断主流程
+    }
+  }
+
+  /** Subscribe an HTTP client to a session's real-time SSE stream. */
+  async subscribeSessionEvents(sessionId, req, res, options = {}) {
+    const id = assertValidSessionId(sessionId)
+    await this.getSession(id)
+    this.events.subscribe(id, req, res, options)
+  }
+
+  /** Ensure `session.json.recordingStartedAt` is anchored once on first recording start. */
+  async _ensureRecordingStartedAtUnlocked(dir, now = Date.now()) {
+    const metaPath = join(dir, 'session.json')
+    const meta = await readJsonIfExists(metaPath)
+    if (meta === undefined) return 0
+    if (Number.isFinite(meta.recordingStartedAt) && meta.recordingStartedAt > 0) {
+      return meta.recordingStartedAt
+    }
+    meta.recordingStartedAt = now
+    meta.updatedAt = now
+    meta.rev = nextRev(meta.rev)
+    await writeJsonAtomic(metaPath, meta)
+    return now
+  }
+
+  /** Load prior round summary from `parentSessionId` dossier for progressive interviews. */
+  async _loadParentRoundSummary(parentSessionId) {
+    const parentId = typeof parentSessionId === 'string' ? parentSessionId.trim() : ''
+    if (parentId === '' || !SESSION_ID_PATTERN.test(parentId)) return undefined
+    let parentDir
+    try {
+      parentDir = await this.sessionDir(parentId)
+    } catch {
+      return undefined
+    }
+    const [parentMeta, parentReport, parentChecklist] = await Promise.all([
+      readJsonIfExists(join(parentDir, 'session.json')),
+      readTextIfExists(join(parentDir, 'report.md')),
+      readJsonIfExists(join(parentDir, 'checklist.json')),
+    ])
+    if (parentMeta === undefined) return undefined
+    const items = Array.isArray(parentChecklist?.items) ? parentChecklist.items : []
+    const uncoveredTopics = items
+      .filter(item => item?.probed !== true && typeof item?.topic === 'string' && item.topic.trim() !== '')
+      .map(item => item.topic.trim())
+    const probedNotes = items
+      .filter(item => item?.probed === true && typeof item?.note === 'string' && item.note.trim() !== '')
+      .map(item => `${item.topic}：${item.note.trim()}`)
+    const reportText = typeof parentReport === 'string' ? parentReport.trim() : ''
+    if (reportText !== '') {
+      const tail = uncoveredTopics.length > 0 ? `\n未覆盖考点：${uncoveredTopics.join('、')}` : ''
+      return `${reportText.slice(0, 1600)}${tail}`
+    }
+    if (probedNotes.length > 0 || uncoveredTopics.length > 0) {
+      return {
+        conclusion: probedNotes.join('；'),
+        uncoveredTopics,
+      }
+    }
+    return undefined
   }
 
   // ── paths ────────────────────────────────────────────────────────────────
@@ -700,6 +826,7 @@ export class InterviewService {
     if (await nonEmpty('jd.txt')) return false
     if (await nonEmpty('report.md')) return false
     if (await nonEmpty('transcript.jsonl')) return false
+    if (await nonEmpty('scratchpad.md')) return false
     const recordings = await listDirIfExists(join(dir, 'recordings'))
     if (recordings.length > 0) return false
     const checklist = await readJsonIfExists(join(dir, 'checklist.json'))
@@ -802,6 +929,12 @@ export class InterviewService {
         // 岗位是给列表分组的（同一岗位的几场要聚在一起）。
         position: meta.position ?? '',
         company: meta.company ?? '',
+        profileId: meta.profileId ?? '',
+        level: normalizeInterviewLevel(meta.level),
+        style: normalizeInterviewStyle(meta.style),
+        language: normalizeInterviewLanguage(meta.language),
+        roundIndex: normalizeRoundIndexValue(meta.roundIndex),
+        parentSessionId: typeof meta.parentSessionId === 'string' ? meta.parentSessionId : '',
         archived: meta.archived === true,
         archivedAt: meta.archivedAt ?? 0,
         // **只判断存不存在，不要读内容。** 简历/报告可能有几十 KB，
@@ -829,6 +962,18 @@ export class InterviewService {
     await this.sessionsDir()
     const id = input.id ?? makeSessionId()
     const dir = await this.sessionDir(id)
+    const rawParentId = typeof input.parentSessionId === 'string' ? input.parentSessionId.trim() : ''
+    let parentMeta
+    let parentDocs
+    if (rawParentId !== '') {
+      if (rawParentId === id || !SESSION_ID_PATTERN.test(rawParentId)) {
+        throw new Error(`非法的上一面会话 id：${rawParentId}`)
+      }
+      parentMeta = await this.getSession(rawParentId)
+      parentDocs = await this.getDocuments(rawParentId)
+    }
+    const effective = await this.effectiveConfig()
+
     return this.sessionLock(id, async () => {
       if (await isDirectory(dir)) throw new Error(`会话已存在：${id}`)
       await mkdir(join(dir, 'recordings'), { recursive: true })
@@ -836,13 +981,31 @@ export class InterviewService {
       const now = Date.now()
       // **元信息只认显式写入。** 公司 / 岗位 / 标题在助手或用户写进来之前，
       // 就先落**带日期的占位值**——它们不是从 JD 里猜的（猜出来的「基础信息」
-      // 「专家」比空着更糟），而是明摆着的「还没填」。
+      // 「专家」比空着更糟），而是明摆着的「还没填」。多轮递进时继承上一面元信息。
       const stub = defaultIdentity(now)
       const inputTitle = typeof input.title === 'string' ? input.title.trim() : ''
       const inputCompany = typeof input.company === 'string' ? input.company.trim() : ''
       const inputPosition = typeof input.position === 'string' ? input.position.trim() : ''
-      const company = inputCompany === '' ? stub.company : inputCompany
-      const position = inputPosition === '' ? stub.position : inputPosition
+      const inheritedCompany = typeof parentMeta?.company === 'string' ? parentMeta.company.trim() : ''
+      const inheritedPosition = typeof parentMeta?.position === 'string' ? parentMeta.position.trim() : ''
+      const company = inputCompany !== '' ? inputCompany : (inheritedCompany !== '' ? inheritedCompany : stub.company)
+      const position = inputPosition !== '' ? inputPosition : (inheritedPosition !== '' ? inheritedPosition : stub.position)
+      const roundIndex = input.roundIndex !== undefined
+        ? normalizeRoundIndexValue(input.roundIndex)
+        : (parentMeta !== undefined ? normalizeRoundIndexValue(parentMeta.roundIndex) + 1 : 1)
+      const level = normalizeInterviewLevel(input.level ?? parentMeta?.level ?? effective.interviewLevel)
+      const style = normalizeInterviewStyle(input.style ?? parentMeta?.style ?? effective.interviewStyle)
+      const language = normalizeInterviewLanguage(input.language ?? parentMeta?.language ?? effective.interviewLanguage)
+      const jdUrl = typeof input.jdUrl === 'string' && input.jdUrl !== ''
+        ? input.jdUrl
+        : (typeof parentMeta?.jdUrl === 'string' ? parentMeta.jdUrl : '')
+      const profileId = typeof input.profileId === 'string' && input.profileId !== ''
+        ? input.profileId
+        : (typeof parentMeta?.profileId === 'string' ? parentMeta.profileId : '')
+      const resumeId = typeof input.resumeId === 'string' && input.resumeId !== ''
+        ? input.resumeId
+        : (typeof parentMeta?.resumeId === 'string' ? parentMeta.resumeId : '')
+
       const meta = {
         id,
         rev: 1,
@@ -852,10 +1015,19 @@ export class InterviewService {
         position,
         role: input.role === 'interviewer' ? 'interviewer' : 'candidate',
         status: SESSION_STATUS.DRAFT,
+        level,
+        style,
+        language,
+        roundIndex,
+        parentSessionId: rawParentId,
         createdAt: now,
         updatedAt: now,
-        jdUrl: typeof input.jdUrl === 'string' ? input.jdUrl : '',
-        profileId: typeof input.profileId === 'string' ? input.profileId : '',
+        jdUrl,
+        profileId,
+        ...(resumeId !== '' ? { resumeId } : {}),
+        recordingStartedAt: 0,
+        voicePrefs: normalizeVoicePrefs(input.voicePrefs),
+        agentModels: normalizeAgentModels(input.agentModels),
         // 这一场专属的宿主助手会话（派活寻址用，AGENTS §6.14）。
         // **两个角色两个对话**：prepare = 抓 JD / 出底稿；live = 开场 / 追问 / 报告。
         // 空串 = 「明确还没有」，第一次派活会各建一个（谁也不继承全局
@@ -866,11 +1038,21 @@ export class InterviewService {
       await writeJsonAtomic(join(dir, 'session.json'), meta)
       await writeJsonAtomic(join(dir, 'checklist.json'), { version: 1, items: [], adjustments: [] })
 
-      if (typeof input.resumeText === 'string' && input.resumeText.trim() !== '') {
-        await this.setResume(id, input.resumeText)
+      const resumeToWrite = typeof input.resumeText === 'string' && input.resumeText.trim() !== ''
+        ? input.resumeText
+        : (typeof parentDocs?.resume === 'string' && parentDocs.resume.trim() !== '' ? parentDocs.resume : '')
+      if (resumeToWrite !== '') {
+        await this.setResume(id, resumeToWrite)
       }
-      if (typeof input.jdText === 'string' && input.jdText.trim() !== '') {
-        await this.setJd(id, { text: input.jdText, url: input.jdUrl ?? '', meta: input.jdMeta })
+      const jdToWrite = typeof input.jdText === 'string' && input.jdText.trim() !== ''
+        ? input.jdText
+        : (typeof parentDocs?.jd === 'string' && parentDocs.jd.trim() !== '' ? parentDocs.jd : '')
+      if (jdToWrite !== '') {
+        await this.setJd(id, {
+          text: jdToWrite,
+          url: jdUrl,
+          meta: input.jdMeta ?? parentDocs?.jdMeta,
+        })
       }
       return this.getSession(id)
     })
@@ -918,12 +1100,32 @@ export class InterviewService {
       const before = { ...meta }
       const allowed = [
         'title', 'role', 'status', 'jdUrl', 'startedAt', 'endedAt', 'notes',
-        'position', 'company', 'archived', 'archivedAt', 'resumeId',
+        'position', 'company', 'archived', 'archivedAt', 'resumeId', 'profileId',
         // 暂停/继续（docs/TURN-TAKING.md §6.2）与 per-session 助手会话。
         'pausedAt', 'pausedMs', 'agentSessionId', 'agentSessions',
       ]
       for (const key of allowed) {
         if (input[key] !== undefined) meta[key] = input[key]
+      }
+      if (input.level !== undefined) meta.level = normalizeInterviewLevel(input.level)
+      if (input.style !== undefined) meta.style = normalizeInterviewStyle(input.style)
+      if (input.language !== undefined) meta.language = normalizeInterviewLanguage(input.language)
+      if (input.roundIndex !== undefined) meta.roundIndex = normalizeRoundIndexValue(input.roundIndex, meta.roundIndex ?? 1)
+      if (input.parentSessionId !== undefined) {
+        const pid = typeof input.parentSessionId === 'string' ? input.parentSessionId.trim() : ''
+        if (pid !== '' && (pid === sessionId || !SESSION_ID_PATTERN.test(pid))) {
+          throw new Error(`非法的上一面会话 id：${pid}`)
+        }
+        meta.parentSessionId = pid
+      }
+      if (input.recordingStartedAt !== undefined && Number.isFinite(input.recordingStartedAt) && input.recordingStartedAt >= 0) {
+        meta.recordingStartedAt = Math.trunc(input.recordingStartedAt)
+      }
+      if (input.voicePrefs !== undefined) {
+        meta.voicePrefs = normalizeVoicePrefs(input.voicePrefs, meta.voicePrefs)
+      }
+      if (input.agentModels !== undefined) {
+        meta.agentModels = normalizeAgentModels(input.agentModels, meta.agentModels)
       }
       normalizeIdentity(before, meta, input)
       // 取消归档：把归档时间也抹掉，别留一个「归档过但没归档」的时间戳。
@@ -931,6 +1133,12 @@ export class InterviewService {
       meta.updatedAt = Date.now()
       meta.rev = nextRev(before.rev)
       await writeJsonAtomic(join(dir, 'session.json'), meta)
+      this._publishSessionEvent(sessionId, 'session.updated', {
+        sessionId,
+        rev: meta.rev,
+        status: meta.status,
+        updatedAt: meta.updatedAt,
+      })
       return { ...meta, dir }
     })
   }
@@ -1150,6 +1358,12 @@ export class InterviewService {
         if (await isFile(join(dir, 'transcript.jsonl'))) {
           await cp(join(dir, 'transcript.jsonl'), join(archivedTo, 'transcript.jsonl'))
         }
+        if (await isFile(join(dir, 'scratchpad.md'))) {
+          await cp(join(dir, 'scratchpad.md'), join(archivedTo, 'scratchpad.md'))
+        }
+        if (await isFile(join(dir, 'scratchpad.json'))) {
+          await cp(join(dir, 'scratchpad.json'), join(archivedTo, 'scratchpad.json'))
+        }
         if (hasReport) await cp(join(dir, 'report.md'), join(archivedTo, 'report.md'))
         for (const name of recordings) {
           await cp(join(recordingsDir, name), join(archivedTo, 'recordings', name), { recursive: true })
@@ -1168,8 +1382,10 @@ export class InterviewService {
         })
       }
 
-      // 1. 转录与报告：删文件（留副本模式已经搬走）。
+      // 1. 转录、演算板与报告：删文件（留副本模式已经搬走）。
       await rm(join(dir, 'transcript.jsonl'), { force: true })
+      await rm(join(dir, 'scratchpad.md'), { force: true })
+      await rm(join(dir, 'scratchpad.json'), { force: true })
       if (hasReport) await rm(join(dir, 'report.md'), { force: true })
 
       // 2. 录音录像：留副本模式已经搬走；彻底模式一律删（要留就选留副本）。
@@ -1211,7 +1427,7 @@ export class InterviewService {
         }
       }
       const detached = Object.values(previousAgents).filter(id => id !== '').length
-      for (const key of ['startedAt', 'endedAt', 'pausedAt', 'pausedMs', 'agentTasks']) delete meta[key]
+      for (const key of ['startedAt', 'endedAt', 'pausedAt', 'pausedMs', 'agentTasks', 'recordingStartedAt']) delete meta[key]
       meta.status = SESSION_STATUS.DRAFT
       meta.agentSessions = { prepare: '', live: '' }
       meta.agentSessionId = ''
@@ -1224,6 +1440,12 @@ export class InterviewService {
       }
       meta.agentLog = log.slice(-AGENT_LOG_MAX)
       await writeJsonAtomic(join(dir, 'session.json'), meta)
+      this._publishSessionEvent(sessionId, 'session.updated', {
+        sessionId,
+        rev: meta.rev,
+        status: meta.status,
+        updatedAt: meta.updatedAt,
+      })
 
       return {
         ok: true,
@@ -1739,6 +1961,38 @@ export class InterviewService {
     return flight
   }
 
+  async _resolveSessionRoleModelSpec(sessionMeta, role) {
+    const effective = await this.effectiveConfig()
+    const sources = Object.fromEntries([...this.explicitKeys].map(key => [key, 'config']))
+    const discovered = await discoverHostAgentModels(this.ctx)
+    return resolveRoleModelSpec(role, {
+      sessionMeta,
+      effectiveConfig: { ...effective, sources },
+      discovered,
+    })
+  }
+
+  /** Discover available host LLM models/presets and resolved role bindings. */
+  async agentModelsCatalog(sessionId = undefined) {
+    const [effective, discovered, sessionMeta] = await Promise.all([
+      this.effectiveConfig(),
+      discoverHostAgentModels(this.ctx),
+      typeof sessionId === 'string' && SESSION_ID_PATTERN.test(sessionId.trim())
+        ? readJsonIfExists(join(await this.sessionDir(sessionId.trim()), 'session.json'))
+        : Promise.resolve(undefined),
+    ])
+    const sources = Object.fromEntries([...this.explicitKeys].map(key => [key, 'config']))
+    const cfg = { ...effective, sources }
+    return {
+      models: discovered.models,
+      presets: discovered.presets,
+      roles: {
+        prepare: resolveRoleModelSpec('prepare', { sessionMeta, effectiveConfig: cfg, discovered }),
+        live: resolveRoleModelSpec('live', { sessionMeta, effectiveConfig: cfg, discovered }),
+      },
+    }
+  }
+
   async _ensureAgentSessionUnlocked(id, wanted) {
     const workspacePath = await this.effectiveRoot()
     const describe = (sessionId, extra) => ({
@@ -1750,20 +2004,30 @@ export class InterviewService {
       ...extra,
     })
 
+    const controller = this.ctx?.get?.('sessionController')
+    let meta
+    let modelSpec
     if (id !== '') {
       // 会话不存在就抛——派活落错地方比失败更糟。
-      const meta = await this.getSession(id)
+      meta = await this.getSession(id)
+      modelSpec = await this._resolveSessionRoleModelSpec(meta, wanted)
       const stored = this.agentSessionsOf(meta)[wanted]
       if (stored !== '') {
         // **先问宿主它在不在。** 只在 prompt 失败时才重建，等于让用户先
         // 看一次失败；宿主有 `state()` 就先探一次（读不到 ≠ 不在，见
         // `hostAgentState`——`unknown` 一律当还在）。
         const alive = await this.agentSessionAlive(stored)
-        if (alive !== 'gone') return describe(stored, { reused: true })
+        if (alive !== 'gone') {
+          if (modelSpec?.model) await applyModelToHostSession(controller, stored, modelSpec)
+          return describe(stored, { reused: true, modelSpec })
+        }
         await this.clearAgentSession(id, wanted, 'gone-before-dispatch', stored)
       } else {
         const adopted = await this.adoptLegacyAgentSession(id, meta, wanted)
-        if (adopted !== '') return describe(adopted, { reused: true, migrated: true })
+        if (adopted !== '') {
+          if (modelSpec?.model) await applyModelToHostSession(controller, adopted, modelSpec)
+          return describe(adopted, { reused: true, migrated: true, modelSpec })
+        }
       }
     } else {
       // 没给面试 id（诊断路径）：全局键只读不寻址。
@@ -1773,18 +2037,22 @@ export class InterviewService {
     }
 
     // 完全没有会话，才 create 一次。
-    const controller = this.ctx?.get?.('sessionController')
     if (controller === undefined || controller === null || typeof controller.create !== 'function') {
       throw new Error('这个宿主没有提供建会话接口，不能把请求派给助手')
     }
     const workspace = await this.ensureAgentWorkspace()
     // 优先用 **已登记的工作区 id** 绑定；宿主没有工作区接口时才退回 cwd。
-    const request = workspace.workspaceId !== ''
-      ? { workspaceId: workspace.workspaceId }
-      : { cwd: workspace.path }
+    const modelOptions = hostSessionModelOptions(modelSpec)
+    const request = {
+      ...(workspace.workspaceId !== '' ? { workspaceId: workspace.workspaceId } : { cwd: workspace.path }),
+      ...modelOptions,
+    }
     const created = await controller.create(request)
     const agentSessionId = String(created?.sessionId ?? '')
     if (agentSessionId === '') throw new Error('宿主没有返回会话 id')
+    if (modelSpec?.model) {
+      await applyModelToHostSession(controller, agentSessionId, modelSpec)
+    }
     if (id !== '') {
       await this.setAgentSessionId(id, wanted, agentSessionId)
       await this.noteAgentLog(id, {
@@ -1806,6 +2074,7 @@ export class InterviewService {
       workspaceId: workspace.workspaceId,
       registered: workspace.registered,
       workspaceCreated: workspace.created === true,
+      ...(modelSpec !== undefined ? { modelSpec } : {}),
     })
   }
 
@@ -2011,13 +2280,32 @@ export class InterviewService {
       ? { sessionId: explicitId, workspace: undefined, explicit: true, role }
       : { ...(await this.ensureAgentSession(id, role)), explicit: false }
     const trackTask = dispatch.trackTask === true && AGENT_TASK_KINDS.includes(dispatch.kind)
+    // 组装本场规格块（难度 / 风格 / 语种 / 轮次 / 上一面摘要 / 现场演算板）：
+    // 若该会话在磁盘存在且 prompt 尚未附带规格块，则追加在调度指令末尾。
+    let promptText = String(dispatch.text ?? '')
+    if (!promptText.includes('[本场面试规格]')) {
+      try {
+        const dir = await this.sessionDir(id)
+        const sessionMeta = await readJsonIfExists(join(dir, 'session.json'))
+        if (sessionMeta !== undefined) {
+          const [parentSummary, scratchpad] = await Promise.all([
+            this._loadParentRoundSummary(sessionMeta.parentSessionId),
+            role === 'live' ? readSessionScratchpad(dir).catch(() => undefined) : Promise.resolve(undefined),
+          ])
+          const directive = buildSessionDirectiveBlock(sessionMeta, parentSummary, scratchpad)
+          promptText = `${promptText}\n\n${directive}`
+        }
+      } catch {
+        // 显式 hostSessionId 指向未落盘虚拟会话时不阻断派活
+      }
+    }
     // **signal 是必填的第二个参数。** 宿主实现的第一句就是
     // `signal.throwIfAborted()`——不传就炸。
     const send = target => controller.prompt({
       requestId: dispatch.requestId,
       sessionId: target,
       mode: 'queue',
-      content: [{ type: 'text', text: dispatch.text }],
+      content: [{ type: 'text', text: promptText }],
     }, new AbortController().signal)
     const note = (target, extra = {}) => this.noteAgentLog(id, {
       event: 'dispatch',
@@ -2398,6 +2686,13 @@ export class InterviewService {
         meta.updatedAt = at
         meta.rev = nextRev(meta.rev)
         await writeJsonAtomic(join(dir, 'session.json'), meta)
+        this._publishSessionEvent(sessionId, 'task.updated', {
+          sessionId,
+          kind,
+          status: 'waiting',
+          requestId: meta.agentTasks[kind].requestId,
+          at,
+        })
       })
     } catch { /* 记录丢了只影响 loading 文案 */ }
   }
@@ -2424,6 +2719,12 @@ export class InterviewService {
         meta.updatedAt = Date.now()
         meta.rev = nextRev(meta.rev)
         await writeJsonAtomic(join(dir, 'session.json'), meta)
+        this._publishSessionEvent(sessionId, 'task.updated', {
+          sessionId,
+          kind,
+          status: 'cleared',
+          at: meta.updatedAt,
+        })
       })
     } catch { /* 同 recordAgentTask：清不掉只影响文案 */ }
   }
@@ -2670,6 +2971,12 @@ export class InterviewService {
       await this.touch(sessionId)
       // 底稿落盘 = 这次「等助手出底稿」有结果了。
       if (normalized.length > 0) await this.clearAgentTask(sessionId, 'checklist')
+      this._publishSessionEvent(sessionId, 'checklist.updated', {
+        sessionId,
+        count: normalized.length,
+        probedCount: normalized.filter(item => item.probed === true).length,
+        updatedAt: doc.updatedAt,
+      })
       return doc
     })
   }
@@ -2737,6 +3044,13 @@ export class InterviewService {
       const next = { version: 2, updatedAt: now, items, adjustments: [...doc.adjustments, adjustment] }
       await writeJsonAtomic(join(dir, 'checklist.json'), next)
       await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'checklist.updated', {
+        sessionId,
+        op: op.op,
+        count: items.length,
+        probedCount: items.filter(item => item.probed === true).length,
+        updatedAt: now,
+      })
       return next
     })
   }
@@ -2754,21 +3068,30 @@ export class InterviewService {
     const text = String(turn.text ?? '').trim()
     if (text === '') throw new Error('空的转录内容不记录')
     const outcome = await this.sessionLock(sessionId, async () => {
-      const { dir } = await this._requireSessionUnlocked(sessionId)
+      const { dir, meta: sessionMeta } = await this._requireSessionUnlocked(sessionId)
       const meta = turn.meta !== undefined && typeof turn.meta === 'object' ? { ...turn.meta } : {}
       // 语流：客户端只上报原始测量（每段说话/静音/段间停顿），指标在 Host 算。
       // **单一实现**：面板、agent 上下文、报告读到的都是这一份。
       if (meta.fluency !== undefined && typeof meta.fluency === 'object' && Array.isArray(meta.fluency.segments)) {
         meta.fluency = measureFluency({ text, segments: meta.fluency.segments })
       }
+      const existingRows = await readJsonl(join(dir, 'transcript.jsonl'))
+      const ts = Date.now()
+      const seq = existingRows.length + 1
+      const recStart = Number.isFinite(sessionMeta.recordingStartedAt) && sessionMeta.recordingStartedAt > 0
+        ? sessionMeta.recordingStartedAt
+        : 0
       const row = {
-        ts: Date.now(),
+        seq,
+        ts,
+        ...(recStart > 0 && ts >= recStart ? { offsetMs: ts - recStart } : {}),
         role,
         text,
         meta,
       }
       await appendJsonl(join(dir, 'transcript.jsonl'), row)
       await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'turn.appended', { sessionId, turn: row })
 
       let shouldDispatch = false
       if (role === 'candidate' && meta.source === 'panel') {
@@ -2804,7 +3127,45 @@ export class InterviewService {
    */
   async getTranscript(sessionId) {
     const dir = await this.sessionDir(sessionId)
-    return readJsonl(join(dir, 'transcript.jsonl'))
+    const [rows, meta] = await Promise.all([
+      readJsonl(join(dir, 'transcript.jsonl')),
+      readJsonIfExists(join(dir, 'session.json')),
+    ])
+    return normalizeTranscriptSeq(rows, { recordingStartedAt: meta?.recordingStartedAt })
+  }
+
+  // ── 现场演算板（scratchpad.md） ──────────────────────────────────────────
+
+  /**
+   * 读取本场面试的现场演算板（代码 / SQL / 架构草稿）。
+   *
+   * @param {string} sessionId
+   */
+  async getScratchpad(sessionId) {
+    const { dir } = await this._requireSessionUnlocked(sessionId)
+    return readSessionScratchpad(dir)
+  }
+
+  /**
+   * 保存本场面试的现场演算板，并通过 SSE 广播 `scratchpad.updated`。
+   *
+   * @param {string} sessionId
+   * @param {{text: string, language?: string}} input
+   */
+  async saveScratchpad(sessionId, input = {}) {
+    return this.sessionLock(sessionId, async () => {
+      const { dir } = await this._requireSessionUnlocked(sessionId)
+      const saved = await writeSessionScratchpad(dir, input)
+      await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'scratchpad.updated', {
+        sessionId,
+        language: saved.language,
+        chars: saved.chars,
+        lines: saved.lines,
+        updatedAt: saved.updatedAt,
+      })
+      return saved
+    })
   }
 
   // ── recordings ───────────────────────────────────────────────────────────
@@ -2917,6 +3278,9 @@ export class InterviewService {
       presets: voicePresets(),
       // 模型 → 音色对照表：设置页音色下拉的真源（前端不硬编码）。只有 id/名字，无密钥。
       voices: voiceTable(),
+      customVoices: (await this.customVoices({ action: 'list' })).voices ?? [],
+      voiceTelemetry: this.voiceTelemetrySnapshot(sessionId),
+      agentModels: await this.agentModelsCatalog(sessionId),
       camera,
       backends: {
         ffmpeg: ffmpeg === undefined ? { path: '', source: '', found: false } : { ...ffmpeg, found: true },
@@ -2972,7 +3336,7 @@ export class InterviewService {
    */
   async sessionFacts(sessionId) {
     const dir = await this.sessionDir(sessionId)
-    const names = ['session.json', 'resume.txt', 'jd.txt', 'checklist.json', 'transcript.jsonl', 'report.md']
+    const names = ['session.json', 'resume.txt', 'jd.txt', 'checklist.json', 'transcript.jsonl', 'scratchpad.md', 'report.md']
     const artifacts = []
     for (const name of names) {
       const path = join(dir, name)
@@ -3075,6 +3439,40 @@ export class InterviewService {
     return this.avatar.resolve(effective.interviewerStyle)
   }
 
+  /**
+   * 导入自定义形象包（`.yxavatar` / `.zip`，落盘 `<workspaceRoot>/avatars/<id>/`）。
+   *
+   * @param {{filename?: string, dataBase64?: string, buffer?: Buffer, id?: string, name?: string}} input
+   */
+  async importAvatar(input = {}) {
+    const buffer = Buffer.isBuffer(input.buffer)
+      ? input.buffer
+      : Buffer.from(String(input.dataBase64 ?? ''), 'base64')
+    const avatar = await this.avatar.importAvatarPackage({
+      filename: input.filename,
+      buffer,
+      id: input.id,
+      name: input.name,
+    })
+    return { ok: true, avatar, ...(await this.avatarOptions()) }
+  }
+
+  /**
+   * 删除工作区里的自定义形象（包内预置形象受保护不可删）。
+   *
+   * @param {string} id
+   */
+  async deleteAvatar(id) {
+    const result = await this.avatar.deleteCustomAvatar(id)
+    if (result.deleted) {
+      const saved = await readSettings()
+      if (saved.interviewerStyle === id) {
+        await writeSettings({ interviewerStyle: '' })
+      }
+    }
+    return { ok: true, ...result, ...(await this.avatarOptions()) }
+  }
+
   // ── voice ────────────────────────────────────────────────────────────────
 
   /**
@@ -3099,17 +3497,87 @@ export class InterviewService {
     return this.voice.prepare(providerId)
   }
 
+  /** Resolve per-session `voicePrefs` overrides when `input.sessionId` is supplied. */
+  async _resolveVoiceScope(input = {}) {
+    const sessionId = typeof input?.sessionId === 'string' ? input.sessionId.trim() : ''
+    let prefs
+    if (sessionId !== '' && SESSION_ID_PATTERN.test(sessionId)) {
+      try {
+        const dir = await this.sessionDir(sessionId)
+        const meta = await readJsonIfExists(join(dir, 'session.json'))
+        prefs = meta?.voicePrefs
+      } catch {
+        prefs = undefined
+      }
+    }
+    const providerOverride = typeof input?.ttsProvider === 'string' && input.ttsProvider.trim() !== ''
+      ? input.ttsProvider.trim()
+      : (typeof prefs?.ttsProvider === 'string' ? prefs.ttsProvider.trim() : '')
+    const modelOverride = typeof input?.ttsModel === 'string' && input.ttsModel.trim() !== ''
+      ? input.ttsModel.trim()
+      : (typeof prefs?.ttsModel === 'string' ? prefs.ttsModel.trim() : '')
+    const voiceOverride = typeof input?.voice === 'string' && input.voice.trim() !== ''
+      ? input.voice.trim()
+      : (typeof prefs?.ttsVoice === 'string' ? prefs.ttsVoice.trim() : '')
+    const rateOverride = Number.isFinite(input?.rate)
+      ? input.rate
+      : (Number.isFinite(prefs?.ttsRate) ? prefs.ttsRate : undefined)
+
+    const effectiveInput = {
+      ...input,
+      ...(voiceOverride !== '' ? { voice: voiceOverride } : {}),
+      ...(rateOverride !== undefined ? { rate: rateOverride } : {}),
+    }
+    if (providerOverride === '' && modelOverride === '') {
+      return { scopedService: this, effectiveInput }
+    }
+    const baseConfig = await this.effectiveConfig()
+    const mergedConfig = {
+      ...baseConfig,
+      ...(providerOverride !== '' ? { ttsProvider: providerOverride } : {}),
+      ...(modelOverride !== '' ? { ttsModel: modelOverride } : {}),
+      ...(voiceOverride !== '' ? { ttsVoice: voiceOverride } : {}),
+      ...(rateOverride !== undefined ? { ttsRate: rateOverride } : {}),
+    }
+    return {
+      scopedService: {
+        ctx: this.ctx,
+        config: mergedConfig,
+        voiceConfig: async () => mergedConfig,
+      },
+      effectiveInput,
+    }
+  }
+
   /**
    * 转写一段音频。输入是 base64 编码的 16 kHz 单声道 PCM16 WAV。
    *
    * 面板录制分段后调它，agent 不需要这条路（它直接读转录）。
    *
-   * @param {{dataBase64?: string, mimeType?: string, language?: string}} input
+   * @param {{dataBase64?: string, mimeType?: string, language?: string, sessionId?: string}} input
    * @param {{signal?: AbortSignal}} [options]
    * @returns {Promise<object>}
    */
   async transcribeAudio(input, options = {}) {
-    return this.voice.transcribe(input, options)
+    const startedAt = Date.now()
+    const result = await this.voice.transcribe(input, options)
+    const ms = Date.now() - startedAt
+    const rawB64 = typeof input?.dataBase64 === 'string' ? input.dataBase64 : ''
+    this.voiceTelemetry.record({
+      at: startedAt,
+      kind: 'asr',
+      provider: result?.provider,
+      model: result?.model,
+      sessionId: input?.sessionId,
+      ok: result?.ok === true,
+      ms,
+      firstByteMs: result?.ok === true ? ms : null,
+      chars: typeof result?.text === 'string' ? result.text.length : 0,
+      audioBytes: rawB64 !== '' ? Math.floor((rawB64.length * 3) / 4) : 0,
+      fallbackUsed: Array.isArray(result?.attempts) && result.attempts.length > 1,
+      reason: result?.reason,
+    })
+    return result
   }
 
   /**
@@ -3118,11 +3586,112 @@ export class InterviewService {
    * 返回 base64 音频（mp3/wav）；这条链路失败时面板会回落到浏览器音色，
    * 所以**失败不是错误状态**，是一条要说清原因的降级。
    *
-   * @param {{text: string, voice?: string, rate?: number, signal?: AbortSignal}} input
+   * @param {{text: string, voice?: string, rate?: number, sessionId?: string, signal?: AbortSignal}} input
    * @returns {Promise<object>}
    */
   async synthesizeSpeech(input) {
-    return this.voice.speak(input)
+    const startedAt = Date.now()
+    const { scopedService, effectiveInput } = await this._resolveVoiceScope(input)
+    const result = scopedService === this
+      ? await this.voice.speak(effectiveInput)
+      : await synthesizeTtsDirect(scopedService, effectiveInput)
+    const ms = Date.now() - startedAt
+    const rawB64 = typeof result?.audioBase64 === 'string' ? result.audioBase64 : ''
+    this.voiceTelemetry.record({
+      at: startedAt,
+      kind: 'tts',
+      provider: result?.provider,
+      model: result?.model,
+      voice: result?.voice ?? effectiveInput?.voice,
+      sessionId: input?.sessionId,
+      ok: result?.ok === true,
+      ms,
+      firstByteMs: result?.ok === true ? ms : null,
+      chars: String(input?.text ?? '').length,
+      audioBytes: rawB64 !== '' ? Math.floor((rawB64.length * 3) / 4) : 0,
+      fallbackUsed: Array.isArray(result?.attempts) && result.attempts.length > 1,
+      reason: result?.reason,
+    })
+    return result
+  }
+
+  /**
+   * 服务端流式语音合成（`POST /interviewer/api/tts/stream`），边收边播并记录首包耗时。
+   *
+   * @param {{text?: string, voice?: string, rate?: number, sessionId?: string, signal?: AbortSignal}} input
+   * @param {import('node:http').ServerResponse} res
+   */
+  async streamSpeech(input = {}, res) {
+    const startedAt = Date.now()
+    const { scopedService, effectiveInput } = await this._resolveVoiceScope(input)
+    let firstByteMs = null
+    let audioBytes = 0
+    const origWriteHead = res.writeHead.bind(res)
+    const origWrite = res.write.bind(res)
+    res.writeHead = (statusCode, ...restArgs) => {
+      if (statusCode === 200 && firstByteMs === null) {
+        firstByteMs = Math.max(0, Date.now() - startedAt)
+      }
+      return origWriteHead(statusCode, ...restArgs)
+    }
+    res.write = (chunk, ...restArgs) => {
+      if (firstByteMs !== null && chunk !== undefined && chunk !== null) {
+        audioBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(String(chunk))
+      }
+      return origWrite(chunk, ...restArgs)
+    }
+    try {
+      const result = await pipeTtsStream(scopedService, effectiveInput, res)
+      const ms = Date.now() - startedAt
+      this.voiceTelemetry.record({
+        at: startedAt,
+        kind: 'tts',
+        provider: result?.provider,
+        model: result?.model,
+        voice: result?.voice ?? effectiveInput?.voice,
+        sessionId: input?.sessionId,
+        ok: result?.ok === true,
+        ms,
+        firstByteMs: result?.ok === true ? (firstByteMs ?? ms) : null,
+        chars: String(input?.text ?? '').length,
+        audioBytes,
+        fallbackUsed: Array.isArray(result?.attempts) && result.attempts.length > 1,
+        reason: result?.reason,
+      })
+      return result
+    } finally {
+      res.writeHead = origWriteHead
+      res.write = origWrite
+    }
+  }
+
+  /** 非计费语音端点与模型可用性预探测（带 60s 缓存）。 */
+  async probeVoice(options = {}) {
+    return probeVoiceEndpoint(this, options)
+  }
+
+  /** 读取语音首包延迟与失败分布指标快照。 */
+  voiceTelemetrySnapshot(sessionId = undefined) {
+    const scope = typeof sessionId === 'string' && sessionId.trim() !== '' ? sessionId.trim() : undefined
+    return {
+      summary: this.voiceTelemetry.summary(scope),
+      entries: this.voiceTelemetry.entries(scope),
+    }
+  }
+
+  /** 管理本机工作区自定义音色注册表（clone / design 绑定）。 */
+  async customVoices(options = {}) {
+    return manageCustomVoices(this, options)
+  }
+
+  /** 打开 DashScope 准实时流式识别会话（Qwen3-ASR-Realtime / Paraformer-Realtime）。 */
+  async openRealtimeAsr(options = {}) {
+    return createRealtimeAsrSession(this, options)
+  }
+
+  /** 调用 DashScope 单段识别（qwen3-asr-flash / paraformer-v2 / sensevoice-v1）。 */
+  async transcribeDashScope(input = {}, options = {}) {
+    return transcribeDashScopeSegment(this, input, options)
   }
 
   /**
@@ -3302,7 +3871,13 @@ export class InterviewService {
       const result = this.camera.startRecording(folder, `video-${stamp}-${nonce}`)
       if (!result.ok) return result
       this.cameraRecordingSessionId = sessionId
+      await this._ensureRecordingStartedAtUnlocked(dir)
       await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'recording.updated', {
+        sessionId,
+        action: 'camera-started',
+        kind: 'video',
+      })
       return result
     })
   }
@@ -3324,6 +3899,13 @@ export class InterviewService {
       const name = result.path.split(/[\\/]/u).pop() ?? ''
       const info = await stat(result.path).catch(() => undefined)
       await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'recording.updated', {
+        sessionId,
+        action: 'camera-stopped',
+        name,
+        kind: 'video',
+        bytes: info?.size ?? 0,
+      })
       return {
         ok: true,
         name,
@@ -3360,7 +3942,15 @@ export class InterviewService {
       const target = resolveWithin(folder, finalName)
 
       await writeFile(target, buffer)
+      await this._ensureRecordingStartedAtUnlocked(dir)
       await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'recording.updated', {
+        sessionId,
+        action: 'saved',
+        name: finalName,
+        kind,
+        bytes: buffer.length,
+      })
       return { name: finalName, kind, bytes: buffer.length, path: target }
     })
   }
@@ -3393,8 +3983,16 @@ export class InterviewService {
       const name = `${kind}-${tag}-${stamp}-${nonce}.webm`
       const target = resolveWithin(folder, name)
       await writeFile(target, Buffer.alloc(0))
+      const recordingStartedAt = await this._ensureRecordingStartedAtUnlocked(dir)
       await this.touch(sessionId)
-      return { name, kind, path: target, bytes: 0 }
+      this._publishSessionEvent(sessionId, 'recording.updated', {
+        sessionId,
+        action: 'started',
+        name,
+        kind,
+        recordingStartedAt,
+      })
+      return { name, kind, path: target, bytes: 0, recordingStartedAt }
     })
   }
 
@@ -3438,12 +4036,120 @@ export class InterviewService {
       const info = await stat(target).catch(() => undefined)
       if (info === undefined) return { ok: false, name, bytes: 0, reason: '这段录像没有落盘' }
       await this.touch(sessionId)
+      const kind = name.startsWith('audio') ? 'audio' : 'video'
+      this._publishSessionEvent(sessionId, 'recording.updated', {
+        sessionId,
+        action: 'finished',
+        name,
+        kind,
+        bytes: info.size,
+      })
       return {
         ok: true,
         name,
         bytes: info.size,
-        kind: name.startsWith('audio') ? 'audio' : 'video',
+        kind,
         empty: info.size === 0,
+      }
+    })
+  }
+
+  /**
+   * Serve a session recording file with HTTP Range (`200` / `206` / `416`) support.
+   *
+   * @param {import('node:http').IncomingMessage} req
+   * @param {import('node:http').ServerResponse} res
+   * @param {string} sessionId
+   * @param {string} filename
+   */
+  async serveRecordingMedia(req, res, sessionId, filename) {
+    let dir
+    try {
+      dir = await this.sessionDir(sessionId)
+    } catch {
+      res.writeHead(404).end()
+      return
+    }
+    if (!await isFile(join(dir, 'session.json'))) {
+      res.writeHead(404).end()
+      return
+    }
+    await serveSessionMedia(req, res, dir, filename)
+  }
+
+  /**
+   * 将本场摄像头无声 MP4 与录音合成为带题号章节轨（ffmetadata）的单文件回放 MP4。
+   * 失败时保留原始 `.mjpeg` / `.mp4` / `.webm` 文件，绝不删除原始证据（`CONTRACTS-V1 §4.5`）。
+   *
+   * @param {string} sessionId
+   * @param {{videoName?: string, audioName?: string, outputName?: string, audioOffsetMs?: number}} [options]
+   */
+  async muxSessionRecordings(sessionId, options = {}) {
+    return this.sessionLock(sessionId, async () => {
+      const { dir, meta } = await this._requireSessionUnlocked(sessionId)
+      await this._syncCameraConfig()
+      const located = await locateFfmpeg({ ffmpegPath: this.camera.ffmpegPathOption || this.config.ffmpegPath })
+      if (!located?.path) {
+        return {
+          ok: false,
+          reason: '未检测到 ffmpeg',
+          hint: '在设置里指定 ffmpegPath 后可合流音视频轨道；原始录像与录音已在 recordings/ 目录完整保留。',
+        }
+      }
+      const folder = join(dir, 'recordings')
+      const recordings = await this.listRecordings(sessionId)
+      const pickVideo = () => {
+        if (typeof options.videoName === 'string' && options.videoName.trim() !== '') {
+          return resolveWithin(folder, options.videoName.trim())
+        }
+        const candidates = recordings.filter(item => item.name.toLowerCase().endsWith('.mp4') && !item.name.startsWith('muxed-'))
+        return candidates.at(-1)?.path
+      }
+      const pickAudio = () => {
+        if (typeof options.audioName === 'string' && options.audioName.trim() !== '') {
+          return resolveWithin(folder, options.audioName.trim())
+        }
+        const candidates = recordings.filter(item => item.kind === 'audio' && item.bytes > 0)
+        return candidates.at(-1)?.path
+      }
+      const videoPath = pickVideo()
+      const audioPath = pickAudio()
+      if (!videoPath || !audioPath) {
+        return {
+          ok: false,
+          reason: '缺少可合流的摄像头 MP4 录像或录音文件',
+          hint: '仅在同时拥有摄像头 MP4 与非空音频录制时可合成单文件回放；现有单轨文件可直接回放。',
+        }
+      }
+      const rawOut = sanitizeName(options.outputName) || `muxed-${Date.now()}.mp4`
+      const outputName = rawOut.toLowerCase().endsWith('.mp4') ? rawOut : `${rawOut}.mp4`
+      const outputPath = resolveWithin(folder, outputName)
+      const turns = await this.getTranscript(sessionId)
+      const muxed = await muxInterviewMedia({
+        ffmpegPath: located.path,
+        videoPath,
+        audioPath,
+        outputPath,
+        audioOffsetMs: Number.isFinite(options.audioOffsetMs) ? options.audioOffsetMs : 0,
+        turns,
+        recordingStartedAt: Number.isFinite(meta.recordingStartedAt) ? meta.recordingStartedAt : 0,
+      })
+      if (!muxed.ok) return muxed
+      const info = await stat(outputPath).catch(() => undefined)
+      await this.touch(sessionId)
+      this._publishSessionEvent(sessionId, 'recording.updated', {
+        sessionId,
+        action: 'muxed',
+        name: outputName,
+        kind: 'video',
+        bytes: info?.size ?? 0,
+      })
+      return {
+        ok: true,
+        name: outputName,
+        kind: 'video',
+        bytes: info?.size ?? 0,
+        path: outputPath,
       }
     })
   }
@@ -3554,13 +4260,15 @@ export class InterviewService {
    * @param {{transcriptLimit?: number}} [options]
    */
   async _loadStateBundle(sessionId, options = {}) {
-    const [meta, checklist, transcript, documents, recordings, report] = await Promise.all([
+    const dir = await this.sessionDir(sessionId)
+    const [meta, checklist, transcript, documents, recordings, report, scratchpad] = await Promise.all([
       this.getSession(sessionId),
       this.getChecklist(sessionId),
       this.getTranscript(sessionId),
       this.getDocuments(sessionId),
       this.listRecordings(sessionId),
       this.getReport(sessionId),
+      readSessionScratchpad(dir),
     ])
     const rawLimit = options.transcriptLimit
     const limit = rawLimit === Infinity
@@ -3575,7 +4283,10 @@ export class InterviewService {
       .map(kind => `${kind}:${agentTasks[kind].status}`)
       .join(',')
     const revision = `${await this.revisionOf(meta.dir, meta)}|agent:${taskSignature}`
-    const visible = transcript.length > limit ? transcript.slice(-limit) : transcript
+    const sliced = sliceTranscriptAfterSeq(transcript, {
+      afterSeq: options.afterSeq,
+      limit,
+    })
     const turns = transcript.filter(row => row.role !== 'system')
     const asked = turns.filter(row => row.role === 'interviewer').length
     const answered = turns.filter(row => row.role === 'candidate').length
@@ -3586,10 +4297,18 @@ export class InterviewService {
         title: meta.title,
         role: meta.role,
         status: meta.status,
+        level: normalizeInterviewLevel(meta.level),
+        style: normalizeInterviewStyle(meta.style),
+        language: normalizeInterviewLanguage(meta.language),
+        roundIndex: normalizeRoundIndexValue(meta.roundIndex),
+        parentSessionId: typeof meta.parentSessionId === 'string' ? meta.parentSessionId : '',
         createdAt: meta.createdAt,
         startedAt: meta.startedAt ?? 0,
         endedAt: meta.endedAt ?? 0,
         updatedAt: meta.updatedAt,
+        recordingStartedAt: Number.isFinite(meta.recordingStartedAt) ? meta.recordingStartedAt : 0,
+        voicePrefs: normalizeVoicePrefs(meta.voicePrefs),
+        agentModels: normalizeAgentModels(meta.agentModels),
         profileId: meta.profileId ?? '',
         // 岗位与公司：列表靠它们分组，准备页靠它们显示「公司 · 岗位」。
         position: meta.position ?? '',
@@ -3615,9 +4334,17 @@ export class InterviewService {
       // 最常见的来源。有了它，客户端比对相同就跳过 setState。
       revision,
       checklist,
-      transcript: visible,
-      transcriptTotal: transcript.length,
-      transcriptTruncated: transcript.length > visible.length,
+      transcript: sliced.rows,
+      transcriptTotal: sliced.total,
+      transcriptLatestSeq: sliced.latestSeq,
+      transcriptIncremental: sliced.incremental === true,
+      transcriptTruncated: sliced.incremental ? false : Boolean(sliced.truncated),
+      scratchpad: {
+        language: scratchpad.language,
+        chars: scratchpad.chars,
+        lines: scratchpad.lines,
+        updatedAt: scratchpad.updatedAt,
+      },
       documents: {
         resumeChars: documents.resume.length,
         jdChars: documents.jd.length,
@@ -3645,7 +4372,7 @@ export class InterviewService {
         adjustments: checklist.adjustments.length,
       },
     }
-    return { state, documents }
+    return { state, documents, scratchpad }
   }
 
   /**
@@ -3673,8 +4400,9 @@ export class InterviewService {
    * @param {string} sessionId
    */
   async getAgentContext(sessionId) {
-    const { state, documents } = await this._loadStateBundle(sessionId, { transcriptLimit: Infinity })
+    const { state, documents, scratchpad } = await this._loadStateBundle(sessionId, { transcriptLimit: Infinity })
     const pending = state.checklist.items.filter(item => item.probed !== true)
+    const parentRound = await this._loadParentRoundSummary(state.session.parentSessionId)
     return {
       session: state.session,
       resume: documents.resume,
@@ -3682,6 +4410,8 @@ export class InterviewService {
       checklist: state.checklist.items,
       pendingTopics: pending.map(item => ({ id: item.id, topic: item.topic, why: item.why, level: item.level })),
       transcript: state.transcript,
+      scratchpad,
+      ...(parentRound !== undefined ? { parentRound } : {}),
       // 语流汇总：面试官可以据此调整追问方式（停顿长的地方换更小的切口），
       // 但**不要**把"你语速 2.1 字/秒"这种话回给候选人。
       fluency: state.fluency,
@@ -3820,6 +4550,13 @@ export class InterviewService {
         meta.rev = nextRev(meta.rev)
         await writeJsonAtomic(join(dir, 'session.json'), meta)
       }
+      this._publishSessionEvent(sessionId, 'checklist.updated', {
+        sessionId,
+        op: 'inherit',
+        count: items.length,
+        probedCount: 0,
+        updatedAt: Date.now(),
+      })
       return { sessionId, profileId: profile.id, title: profile.title, items: items.length }
     })
   }
@@ -3907,7 +4644,7 @@ export class InterviewService {
   async revisionOf(dir, meta = undefined) {
     const loadedMeta = meta !== undefined ? meta : await readJsonIfExists(join(dir, 'session.json'))
     const rev = Number.isInteger(loadedMeta?.rev) ? loadedMeta.rev : 0
-    const files = ['session.json', 'checklist.json', 'transcript.jsonl', 'report.md', 'resume.txt', 'jd.txt', 'jd.json']
+    const files = ['session.json', 'checklist.json', 'transcript.jsonl', 'scratchpad.md', 'report.md', 'resume.txt', 'jd.txt', 'jd.json']
     const parts = [`rev:${rev}`]
     for (const name of files) {
       try {

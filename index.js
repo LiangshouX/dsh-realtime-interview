@@ -56,7 +56,10 @@ export function apply(ctx, config) {
   // The agent tools: the same service methods, under model-facing names.
   ctx.effect(() => registerTools(ctx, service), 'dsh-realtime-interview: agent tools')
 
-  ctx.effect(() => () => { void service.camera.stopAndWait() }, 'dsh-realtime-interview: camera cleanup')
+  ctx.effect(() => () => {
+    service.events?.closeAll?.()
+    void service.camera.stopAndWait()
+  }, 'dsh-realtime-interview: camera & sse cleanup')
 
   // Expose the service for other plugins on the same context. Cordis warns
   // about unknown context members in some builds; the tools and the HTTP route

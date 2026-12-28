@@ -85,17 +85,17 @@ const ANCHORS = [
 // ANCHORS:BEGIN
 // | 文件 | 行号 | 内容 | 特征串 |
 // |---|---|---|---|
-// | `src/client/60-voice.js` | 162 | 音频解锁 | `function unlockAudio` |
-// | `src/client/60-voice.js` | 293 | 播报停止 | `const stop = useCallback` |
-// | `src/client/60-voice.js` | 328 | 服务端音频 base64 | `typeof result.audioBase64` |
-// | `src/client/60-voice.js` | 343 | 浏览器音色兜底 | `const speakBrowser = useCallback` |
-// | `src/client/60-voice.js` | 433 | 播报入口 | `const speak = useCallback` |
-// | `src/client/60-voice.js` | 446 | 播报音频元素 | `audioRef.current = new Audio()` |
-// | `src/client/60-voice.js` | 792 | ASR 麦克风（回声消除已补） | `echoCancellation: true, noiseSuppression: true` |
-// | `src/client/60-voice.js` | 220 | 播报音频接分析器（口型） | `const attachAnalyser = useCallback` |
-// | `src/client/60-voice.js` | 253 | 非响应式音量通道 | `const readLevel = useCallback` |
-// | `src/client/60-voice.js` | 831 | ASR 帧回调 | `processor.onaudioprocess` |
-// | `src/client/60-voice.js` | 835 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
+// | `src/client/60-voice.js` | 134 | 音频解锁 | `function unlockAudio` |
+// | `src/client/60-voice.js` | 283 | 播报停止 | `const stop = useCallback` |
+// | `src/client/60-voice.js` | 327 | 服务端音频 base64 | `typeof result.audioBase64` |
+// | `src/client/60-voice.js` | 342 | 浏览器音色兜底 | `const speakBrowser = useCallback` |
+// | `src/client/60-voice.js` | 748 | 播报入口 | `const speak = useCallback` |
+// | `src/client/60-voice.js` | 197 | 播报音频元素 | `audioRef.current = new Audio()` |
+// | `src/client/60-voice.js` | 1136 | ASR 麦克风（回声消除已补） | `echoCancellation: true, noiseSuppression: true` |
+// | `src/client/60-voice.js` | 203 | 播报音频接分析器（口型） | `const attachAnalyser = useCallback` |
+// | `src/client/60-voice.js` | 243 | 非响应式音量通道 | `const readLevel = useCallback` |
+// | `src/client/60-voice.js` | 1330 | ASR 帧回调 | `processor.onaudioprocess` |
+// | `src/client/60-voice.js` | 1334 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
 // | `src/client/61-avatar.js` | 41 | 运行时按需加载 | `function loadAvatarRuntime` |
 // | `src/client/61-avatar.js` | 198 | 形象 hook | `function useAvatar({` |
 // | `src/client/61-avatar.js` | 331 | 外部驱动口型 | `avatar.setVoiceLevel(` |
@@ -118,19 +118,19 @@ const ANCHORS = [
 // | `src/client/83-live.js` | 1592 | 宿主画面 | `h('img', {` |
 // | `src/client/50-hooks.js` | 486 | 摄像头音频约束（样板） | `echoCancellation: true` |
 // | `src/host/api.js` | 26 | 非 JSON 路由先例 | `const CAMERA_STREAM_PATH` |
-// | `src/host/api.js` | 182 | 摄像头流分支（资源路由的插入先例） | `if (url.pathname === CAMERA_STREAM_PATH)` |
-// | `src/host/api.js` | 91 | 信任围栏 | `export function isTrustedRequest` |
-// | `src/host/api.js` | 110 | JSON 响应 | `function sendJson` |
-// | `src/host/api.js` | 164 | 路由注册 | `export function registerApi` |
-// | `src/host/api.js` | 215 | 资源路由要插在它之前 | `const prefix = `${API_PREFIX}/api/`` |
+// | `src/host/api.js` | 185 | 摄像头流分支（资源路由的插入先例） | `if (url.pathname === CAMERA_STREAM_PATH)` |
+// | `src/host/api.js` | 94 | 信任围栏 | `export function isTrustedRequest` |
+// | `src/host/api.js` | 113 | JSON 响应 | `function sendJson` |
+// | `src/host/api.js` | 167 | 路由注册 | `export function registerApi` |
+// | `src/host/api.js` | 286 | 资源路由要插在它之前 | `const prefix = `${API_PREFIX}/api/`` |
 // | `src/host/paths.js` | 36 | 包根目录 | `export const PACKAGE_DIR` |
 // | `src/host/paths.js` | 51 | 包内只读素材目录 | `export const ASSET_DIR` |
 // | `src/host/paths.js` | 54 | 路由前缀 | `export const API_PREFIX` |
 // | `src/host/paths.js` | 152 | 设置白名单 | `export const SETTING_SPECS` |
-// | `src/host/paths.js` | 373 | 发版默认值 | `export const BUNDLE_DEFAULTS` |
-// | `src/host/paths.js` | 370 | BUNDLE_DEFAULTS 一致性注释 | `必须与 cordis.patch.yml` |
-// | `src/host/paths.js` | 431 | 配置归一 | `export function resolveConfig` |
-// | `src/host/avatar.js` | 180 | 形象资源服务 | `export function createAvatarService` |
+// | `src/host/paths.js` | 380 | 发版默认值 | `export const BUNDLE_DEFAULTS` |
+// | `src/host/paths.js` | 377 | BUNDLE_DEFAULTS 一致性注释 | `必须与 cordis.patch.yml` |
+// | `src/host/paths.js` | 443 | 配置归一 | `export function resolveConfig` |
+// | `src/host/avatar.js` | 304 | 形象资源服务 | `export function createAvatarService` |
 // ANCHORS:END
 
 /** 把文件读成行数组。 */
