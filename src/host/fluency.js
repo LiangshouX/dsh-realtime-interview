@@ -20,8 +20,23 @@
 /** 一个停顿算「长停顿」的门槛（毫秒）。人说话的自然换气大约 200–300ms。 */
 export const LONG_PAUSE_MS = 300
 
-/** 口头语词表。**保守**为主：宁可漏，不可冤枉。 */
-const FILLERS = ['呃', '嗯', '额', '啊', '那个', '就是说', '怎么说呢', '这个']
+/** 口头语按长度排序，单字需要两侧边界，指示词需要停顿或重复。 */
+const FILLERS = new Map([
+  ['怎么说呢', /怎么说呢/g],
+  ['就是说', /就是说/g],
+  ['那个', /(?:那个(?:[ \t]*那个)+|那个(?=\s*(?:\p{P}|$)))/gu],
+  ['这个', /(?:这个(?:[ \t]*这个)+|这个(?=\s*(?:\p{P}|$)))/gu],
+  ...['呃', '嗯', '额', '啊'].map(word => [word, new RegExp(
+    `(?<![^\\s\\p{P}])${word}(?![^\\s\\p{P}])`, 'gu',
+  )]),
+])
+const REDUPLICATIONS = new Set([
+  '谢谢', '看看', '说说', '聊聊', '想想', '试试', '听听', '问问', '讲讲', '等等', '写写', '走走',
+  '刚刚', '常常', '往往', '层层', '步步', '渐渐', '仅仅', '慢慢', '轻轻', '稍稍', '早早',
+  '人人', '个个', '天天', '年年', '处处', '样样', '多多', '种种', '纷纷', '偷偷', '悄悄',
+  '讨论讨论', '梳理梳理', '思考思考', '尝试尝试', '沟通沟通', '研究研究', '考虑考虑', '了解了解',
+  '检查检查', '练习练习', '总结总结', '交流交流', '分析分析', '整理整理', '调整调整', '复习复习',
+])
 
 /** 自我修正的标记词。 */
 const CORRECTION_PATTERNS = [/不是[，,]?\s*我(?:是)?说/, /我说错/, /重新说/, /不对[，,]/, /换(?:个|一种)说法/]
@@ -43,12 +58,13 @@ export function measureFluency(input = {}) {
 
   let speechMs = 0
   let silenceMs = 0
-  let gaps = []
+  const pauses = []
+  let longestPauseMs = 0
   let energyWeighted = 0
   let energyWeight = 0
   let segmentCount = 0
 
-  for (const segment of segments) {
+  for (const [index, segment] of segments.entries()) {
     const speech = clampNumber(segment?.speechMs, 0, 10 * 60 * 1000)
     const silence = clampNumber(segment?.silenceMs, 0, 10 * 60 * 1000)
     const gap = clampNumber(segment?.gapBeforeMs, 0, 10 * 60 * 1000)
@@ -56,16 +72,17 @@ export function measureFluency(input = {}) {
     segmentCount += 1
     speechMs += speech
     silenceMs += silence
-    if (gap > 0) gaps.push(gap)
-    const cv = clampNumber(segment?.energyCv, 0, 10)
-    if (cv > 0) {
-      energyWeighted += cv * speech
+    if (index > 0 && gap >= LONG_PAUSE_MS) {
+      pauses.push(gap)
+      longestPauseMs = Math.max(longestPauseMs, gap)
+    }
+    const cv = numberOr(segment?.energyCv, -1)
+    if (cv >= 0) {
+      energyWeighted += Math.min(cv, 10) * speech
       energyWeight += speech
     }
   }
 
-  const pauses = gaps.filter(gap => gap >= LONG_PAUSE_MS)
-  const longestPauseMs = pauses.length === 0 ? 0 : Math.max(...pauses)
   const speechSeconds = speechMs / 1000
   const chars = countChars(text)
   const speechRate = speechSeconds > 0.5 ? round(chars / speechSeconds, 1) : 0
@@ -130,11 +147,12 @@ export function summarizeFluency(rows) {
   }
 }
 
-/** Count CJK characters plus latin words. */
+/** 汉字逐字计数，英文单词及数字串平均每三个字符折算一个发音单位。 */
 export function countChars(text) {
   const value = typeof text === 'string' ? text : ''
   const cjk = (value.match(/[\u4e00-\u9fff]/g) ?? []).length
-  const latin = (value.match(/[A-Za-z0-9]+/g) ?? []).length
+  const latin = (value.match(/[A-Za-z0-9]+/g) ?? [])
+    .reduce((total, word) => total + Math.max(1, Math.round(word.length / 3)), 0)
   return cjk + latin
 }
 
@@ -142,15 +160,15 @@ export function countChars(text) {
 export function countFillers(text) {
   const value = typeof text === 'string' ? text : ''
   if (value === '') return []
-  const ordered = [...FILLERS].sort((left, right) => right.length - left.length)
   let rest = value
   const found = []
-  for (const word of ordered) {
-    const matches = rest.split(word).length - 1
-    if (matches > 0) {
-      found.push({ word, count: matches })
-      rest = rest.split(word).join('')
-    }
+  for (const [word, pattern] of FILLERS) {
+    let count = 0
+    rest = rest.replace(pattern, match => {
+      count += match.replace(/[ \t]/g, '').length / word.length
+      return ' '
+    })
+    if (count > 0) found.push({ word, count })
   }
   return found.sort((left, right) => right.count - left.count)
 }
@@ -165,9 +183,11 @@ export function countFillers(text) {
  */
 export function countRepeats(text) {
   const value = typeof text === 'string' ? text : ''
-  const charRuns = (value.match(/([\u4e00-\u9fff])\1{1,}/g) ?? []).length
-  const wordRuns = (value.match(/([\u4e00-\u9fff]{2})\1/g) ?? []).length
-  return charRuns + wordRuns
+  let count = 0
+  for (const [run] of value.matchAll(/(\p{Script=Han})\1+|(\p{Script=Han}{2})\2+/gu)) {
+    if (!REDUPLICATIONS.has(run)) count += 1
+  }
+  return count
 }
 
 /** Count self-corrections. */
