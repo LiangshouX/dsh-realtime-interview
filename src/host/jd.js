@@ -11,39 +11,138 @@
  *
  * 永远不要返回空正文当成功。
  */
+import dns from 'node:dns/promises'
+import http from 'node:http'
+import https from 'node:https'
+import { BlockList, isIP } from 'node:net'
+import { pipeline } from 'node:stream/promises'
+import { createBrotliDecompress, createInflate, createGunzip } from 'node:zlib'
 import { extractTextFromHtml, splitJobDescription } from './html.js'
 
 /** Content types we can turn into text. */
 const TEXTUAL_TYPES = /text\/html|text\/plain|application\/json|text\/xml/i
+const MAX_REDIRECTS = 5
+const MAX_BODY_BYTES = 2 * 1024 * 1024
+const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308])
+const DECODERS = new Map([
+  ['gzip', createGunzip], ['x-gzip', createGunzip], ['deflate', createInflate], ['br', createBrotliDecompress],
+])
+const blocked = new BlockList()
+for (const [address, bits] of [
+  ['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8],
+  ['168.63.129.16', 32], ['169.254.0.0', 16], ['172.16.0.0', 12], ['192.0.0.0', 24],
+  ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3],
+]) blocked.addSubnet(address, bits)
+// Exclude transition prefixes that can forward traffic to an embedded IPv4 address.
+blocked.addSubnet('2001::', 32, 'ipv6')
+blocked.addSubnet('2002::', 16, 'ipv6')
+const ipv6GlobalUnicast = new BlockList()
+ipv6GlobalUnicast.addSubnet('2000::', 3, 'ipv6')
 
-/**
- * Fetch one URL and return its body.
- *
- * @param {string} url
- * @param {number} timeoutMs
- * @returns {Promise<{status: number, contentType: string, body: string}>}
- */
-async function fetchRaw(url, timeoutMs) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    const response = await fetch(url, {
-      signal: controller.signal,
-      redirect: 'follow',
+function isPublicAddress(address) {
+  const family = isIP(address)
+  if (family === 4) return !blocked.check(address)
+  return family === 6 && ipv6GlobalUnicast.check(address, 'ipv6') && !blocked.check(address, 'ipv6')
+}
+
+function requestOnce(url, addresses, signal) {
+  return new Promise((resolve, reject) => {
+    const transport = url.protocol === 'https:' ? https : http
+    const request = transport.get(url, {
+      agent: false,
+      signal,
+      // Dial only the vetted DNS results, while preserving Host and TLS hostname verification.
+      lookup: (_hostname, options, callback) => {
+        if (options.all) callback(null, addresses)
+        else callback(null, addresses[0].address, addresses[0].family)
+      },
       headers: {
         // Some job boards serve a stripped page to unknown agents.
         'User-Agent':
           'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
         Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
         'Accept-Language': 'zh-CN,zh;q=0.9,en;q=0.8',
+        'Accept-Encoding': 'gzip, deflate, br',
       },
-    })
-    const body = await response.text()
-    return {
-      status: response.status,
-      contentType: response.headers.get('content-type') ?? '',
-      body,
+    }, resolve)
+    request.once('error', reject)
+  })
+}
+
+async function* limitBody(source) {
+  let bytes = 0
+  for await (const chunk of source) {
+    bytes += chunk.length
+    if (bytes > MAX_BODY_BYTES) throw new Error('页面响应超过 2 MB 上限')
+    yield chunk
+  }
+}
+
+async function readBody(response, signal) {
+  if (Number(response.headers['content-length']) > MAX_BODY_BYTES) {
+    response.destroy()
+    throw new Error('页面响应超过 2 MB 上限')
+  }
+  const encodings = (response.headers['content-encoding'] ?? '').toLowerCase().split(',')
+    .map(value => value.trim()).filter(value => value !== '' && value !== 'identity').reverse()
+  if (encodings.some(encoding => !DECODERS.has(encoding))) {
+    response.destroy()
+    throw new Error('页面使用了不支持的内容编码')
+  }
+  const stages = [response, limitBody]
+  for (const encoding of encodings) stages.push(DECODERS.get(encoding)(), limitBody)
+  return pipeline(...stages, async source => {
+    const decoder = new TextDecoder()
+    let body = ''
+    for await (const chunk of source) body += decoder.decode(chunk, { stream: true })
+    return body + decoder.decode()
+  }, { signal })
+}
+
+async function fetchWithRedirects(url, signal) {
+  // The native HTTP clients expose redirects directly (equivalent to redirect: 'manual').
+  for (let hop = 0; ; hop += 1) {
+    if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+      throw new Error(`不支持的协议：${url.protocol}（只接受 http/https）`)
     }
+    if (url.username || url.password) throw new Error('网址不能包含用户名或密码')
+    const host = url.hostname.replace(/^\[|\]$/g, '')
+    const family = isIP(host)
+    const addresses = family ? [{ address: host, family }] : await dns.lookup(host, { all: true })
+    signal.throwIfAborted()
+    if (addresses.length === 0 || addresses.some(({ address }) => !isPublicAddress(address))) {
+      throw new Error('JD 链接只能访问公网地址')
+    }
+
+    const response = await requestOnce(url, addresses, signal)
+    const status = response.statusCode
+    const location = response.headers.location
+    if (REDIRECT_STATUSES.has(status) && location) {
+      response.destroy()
+      if (hop === MAX_REDIRECTS) throw new Error('页面重定向超过 5 跳')
+      url = new URL(location, url)
+      continue
+    }
+    if (status < 200 || status >= 300) {
+      response.destroy()
+      return { status }
+    }
+    const body = await readBody(response, signal)
+    return { status, contentType: response.headers['content-type'] ?? '', body }
+  }
+}
+
+async function fetchRaw(url, timeoutMs) {
+  const controller = new AbortController()
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort()
+      reject(controller.signal.reason)
+    }, timeoutMs)
+  })
+  try {
+    return await Promise.race([fetchWithRedirects(url, controller.signal), deadline])
   } finally {
     clearTimeout(timer)
   }
@@ -75,7 +174,7 @@ export async function fetchJobDescription(url, options = {}) {
 
   let raw
   try {
-    raw = await fetchRaw(url, timeoutMs)
+    raw = await fetchRaw(parsed, timeoutMs)
   } catch (error) {
     const message = error && error.name === 'AbortError'
       ? `请求超时（${timeoutMs}ms）`

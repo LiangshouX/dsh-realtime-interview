@@ -26,11 +26,16 @@ const SECTION_PATTERNS = [
   { key: 'requirements', labels: ['任职要求', '岗位要求', '任职资格', '我们期望', '技能要求', '你具备', '职位要求'] },
   { key: 'bonus', labels: ['加分项', '优先条件', 'bonus', '优先', '加分'] },
 ]
+const SECTION_KEYS = new Map(SECTION_PATTERNS.flatMap(({ key, labels }) => labels.map(label => [label, key])))
+const CONTENT_HINT = new RegExp(CONTENT_HINTS.join('|'), 'i')
+const HTML_TAG = /<(\/?)([a-z][a-z0-9-]*)(?=[\s/>])((?:[^'"<>]|"[^"]*"|'[^']*')*)>/gi
+const ATTRIBUTES = /([^\s=/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g
+const HEADING_BRACKETS = { '【': '】', '[': ']', '（': '）', '(': ')' }
 
 /** Collapse whitespace and drop empty lines. */
 function tidy(text) {
   return text
-    .replace(/\r/g, '')
+    .replace(/\r\n?/g, '\n')
     .replace(/[ \t ]+/g, ' ')
     .split('\n')
     .map(line => line.trim())
@@ -45,34 +50,46 @@ function tidy(text) {
  * @returns {{title: string, text: string}}
  */
 export function extractTextFromHtml(html) {
-  let document = html
+  let document = html.replace(/<!--[\s\S]*?(?:-->|$)/g, '')
 
   for (const tag of DROP_TAGS) {
     document = document.replace(new RegExp(`<${tag}\\b[^>]*>[\\s\\S]*?</${tag}>`, 'gi'), ' ')
     document = document.replace(new RegExp(`<${tag}\\b[^>]*\\/?>`, 'gi'), ' ')
   }
 
-  // <title> survives the strip above only if it was not inside <script>.
-  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(document)
   const title = titleMatch ? decodeEntities(titleMatch[1]).trim() : ''
 
-  // Prefer the densest content-looking container.
-  const candidates = []
-  for (const hint of CONTENT_HINTS) {
-    const pattern = new RegExp(
-      `<([a-z][a-z0-9-]*)[^>]*(?:id|class)=["'][^"']*${hint}[^"']*["'][^>]*>([\\s\\S]*?)</\\1>`,
-      'gi',
-    )
-    let match
-    while ((match = pattern.exec(document)) !== null) {
-      candidates.push(match[2])
-    }
-  }
-  const best = candidates.sort((a, b) => stripTags(b).length - stripTags(a).length)[0]
-
-  const source = best ?? document
+  const source = findContent(document)
   const text = tidy(decodeEntities(stripTags(source)))
   return { title, text }
+}
+
+/** Match each candidate to the closing tag at its own nesting depth. */
+function findContent(document) {
+  const open = new Map()
+  let best
+  let textLength = 0
+  let previousEnd = 0
+  for (const match of document.matchAll(HTML_TAG)) {
+    const tag = match[2].toLowerCase()
+    const end = match.index + match[0].length
+    textLength += match.index - previousEnd
+    previousEnd = end
+    if (match[1]) {
+      const candidate = open.get(tag)?.pop()
+      if (!candidate) continue
+      const length = textLength - candidate.textLength
+      if (!best || length > best.length) best = { start: candidate.start, end: match.index, length }
+    } else if (!match[3].endsWith('/')) {
+      const stack = open.get(tag) ?? []
+      const hinted = [...match[3].matchAll(ATTRIBUTES)].some(([, name, double, single, bare]) =>
+        /^(?:id|class)$/i.test(name) && CONTENT_HINT.test(double ?? single ?? bare ?? ''))
+      stack.push(hinted ? { start: end, textLength } : null)
+      open.set(tag, stack)
+    }
+  }
+  return best ? document.slice(best.start, best.end) : document
 }
 
 /**
@@ -82,10 +99,13 @@ export function extractTextFromHtml(html) {
  */
 function stripTags(html) {
   return html
-    .replace(/<(br|hr)\s*\/?>/gi, '\n')
-    .replace(/<\/(p|div|li|tr|h[1-6]|section)>/gi, '\n')
-    .replace(/<li\b[^>]*>/gi, '\n- ')
-    .replace(/<[^>]+>/g, '')
+    .replace(/<!doctype\b[^>]*>/gi, '')
+    .replace(HTML_TAG, (_, closing, name) => {
+      const tag = name.toLowerCase()
+      if (tag === 'br' || tag === 'hr') return '\n'
+      if (closing && /^(?:p|div|li|tr|h[1-6]|section)$/.test(tag)) return '\n'
+      return !closing && tag === 'li' ? '\n- ' : ''
+    })
 }
 
 /**
@@ -100,8 +120,10 @@ export function decodeEntities(text) {
     hellip: '…', mdash: '—', ndash: '–', middot: '·',
   }
   return text
-    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&#(?:x([0-9a-f]+)|(\d+));/gi, (whole, hex, dec) => {
+      const point = hex === undefined ? Number(dec) : parseInt(hex, 16)
+      return point <= 0x10ffff && (point < 0xd800 || point > 0xdfff) ? String.fromCodePoint(point) : whole
+    })
     .replace(/&([a-z]+);/gi, (whole, name) => named[name.toLowerCase()] ?? whole)
 }
 
@@ -115,39 +137,20 @@ export function decodeEntities(text) {
  * @returns {{overview: string, responsibilities: string, requirements: string, bonus: string}}
  */
 export function splitJobDescription(text) {
-  const source = tidy(text)
   const result = { overview: '', responsibilities: '', requirements: '', bonus: '' }
-
-  /** Index of the earliest section heading in the text. */
-  const findHeading = labels => {
-    let best = -1
-    let bestLabel = ''
-    for (const label of labels) {
-      const index = source.indexOf(label)
-      if (index >= 0 && (best === -1 || index < best)) {
-        best = index
-        bestLabel = label
-      }
+  let key = 'overview'
+  for (const line of tidy(text).split('\n')) {
+    const start = line.replace(/^-\s+/, '')
+    const bracket = HEADING_BRACKETS[start[0]]
+    const end = bracket ? start.indexOf(bracket, 1) : start.search(/[:：]/)
+    const label = end === -1 ? start : start.slice(bracket ? 1 : 0, end).trim()
+    const section = SECTION_KEYS.get(label.toLowerCase())
+    let body = line
+    if (section) {
+      key = section
+      body = end === -1 ? '' : start.slice(end + 1).replace(/^\s*[:：]?\s*/, '')
     }
-    return best === -1 ? undefined : { index: best, label: bestLabel }
-  }
-
-  const found = SECTION_PATTERNS.map(pattern => ({ key: pattern.key, labels: pattern.labels, heading: findHeading(pattern.labels) }))
-    .filter(entry => entry.heading !== undefined)
-    .sort((a, b) => a.heading.index - b.heading.index)
-
-  if (found.length === 0) {
-    result.overview = source
-    return result
-  }
-
-  result.overview = source.slice(0, found[0].heading.index).trim()
-  for (let index = 0; index < found.length; index += 1) {
-    const entry = found[index]
-    const start = entry.heading.index + entry.heading.label.length
-    const end = index + 1 < found.length ? found[index + 1].heading.index : source.length
-    const body = source.slice(start, end).trim()
-    result[entry.key] = result[entry.key] === '' ? body : `${result[entry.key]}\n${body}`
+    if (body) result[key] += (result[key] ? '\n' : '') + body
   }
   return result
 }

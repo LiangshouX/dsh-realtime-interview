@@ -16,6 +16,8 @@
  */
 import { inflateRawSync, inflateSync } from 'node:zlib'
 
+const INFLATE_OPTIONS = { maxOutputLength: 32 * 1024 * 1024 }
+
 /** Result of an extraction attempt. */
 export const EXTRACT_KIND = {
   PLAIN: 'plain',
@@ -129,10 +131,18 @@ export function extractTextFromUpload(file, options = {}) {
  * @param {Buffer} buffer
  */
 function decodeText(buffer) {
+  if (buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf) {
+    return buffer.toString('utf8', 3)
+  }
+  if (buffer[0] === 0xff && buffer[1] === 0xfe) return new TextDecoder('utf-16le').decode(buffer)
+  if (buffer[0] === 0xfe && buffer[1] === 0xff) return new TextDecoder('utf-16be').decode(buffer)
   const utf8 = buffer.toString('utf8')
-  // A lot of single-byte encodings decode as UTF-8 into replacement characters.
   if (!utf8.includes('\uFFFD')) return utf8
-  return buffer.toString('latin1')
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer)
+  } catch {
+    return new TextDecoder('gb18030', { fatal: false }).decode(buffer)
+  }
 }
 
 /**
@@ -152,8 +162,15 @@ export function extractDocx(buffer) {
         chars: 0,
       }
     }
-    const text = docxXmlToText(xml)
-    if (text.trim() === '') {
+    const headers = new Set()
+    for (let number = 1; number <= 3; number += 1) {
+      const header = docxXmlToText(readZipEntry(buffer, `word/header${number}.xml`) ?? '')
+      for (const line of header.split('\n').map(value => value.trim())) {
+        if (line) headers.add(line)
+      }
+    }
+    const text = [...headers, docxXmlToText(xml).trim()].filter(Boolean).join('\n')
+    if (text === '') {
       return {
         ok: false,
         kind: EXTRACT_KIND.DOCX,
@@ -162,7 +179,7 @@ export function extractDocx(buffer) {
         chars: 0,
       }
     }
-    return { ok: true, kind: EXTRACT_KIND.DOCX, text: text.trim(), warnings: [], chars: text.trim().length }
+    return { ok: true, kind: EXTRACT_KIND.DOCX, text, warnings: [], chars: text.length }
   } catch (error) {
     return {
       ok: false,
@@ -180,19 +197,20 @@ export function extractDocx(buffer) {
  * @param {string} xml
  */
 function docxXmlToText(xml) {
+  const entities = { lt: '<', gt: '>', quot: '"', apos: "'", amp: '&' }
   return xml
+    .replace(/<(mc:Fallback|w:delText|w:instrText)\b(?:[^>]*\/>|[^>]*>[\s\S]*?<\/\1>)/g, '')
     .replace(/<w:tab\b[^>]*\/>/g, '\t')
     .replace(/<w:br\b[^>]*\/>/g, '\n')
     .replace(/<\/w:p>/g, '\n')
-    .replace(/<\/w:tr>/g, '\n')
-    .replace(/<w:t\b[^>]*>([\s\S]*?)<\/w:t>/g, '$1')
+    .replace(/[\t\r\n ]*<\/w:tc>/g, '\t')
+    .replace(/(?:\t[\r\n ]*)?<\/w:tr>/g, '\n')
     .replace(/<[^>]+>/g, '')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&amp;/g, '&')
-    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(Number(dec)))
+    .replace(/&(?:#(?:x([0-9a-f]+)|(\d+))|(lt|gt|quot|apos|amp));/gi, (whole, hex, dec, name) => {
+      if (name) return entities[name] ?? whole
+      const point = hex === undefined ? Number(dec) : parseInt(hex, 16)
+      return point <= 0x10ffff && (point < 0xd800 || point > 0xdfff) ? String.fromCodePoint(point) : whole
+    })
     .replace(/\n{3,}/g, '\n\n')
 }
 
@@ -230,7 +248,7 @@ export function readZipEntry(buffer, entryName) {
       const dataStart = localOffset + 30 + localNameLength + localExtraLength
       const data = buffer.subarray(dataStart, dataStart + compressedSize)
       if (method === 0) return data.toString('utf8')
-      if (method === 8) return inflateRawSync(data).toString('utf8')
+      if (method === 8) return inflateRawSync(data, INFLATE_OPTIONS).toString('utf8')
       throw new Error(`不支持的压缩方式：${method}`)
     }
 
@@ -266,35 +284,41 @@ function findEndOfCentralDirectory(buffer) {
 export function extractPdf(buffer) {
   const warnings = []
   const raw = buffer.toString('latin1')
-
-  const streams = inflatePdfStreams(buffer, raw)
-  if (streams.length === 0) {
-    return {
-      ok: false,
-      kind: EXTRACT_KIND.PDF,
-      text: '',
-      warnings: ['PDF 里没有可解压的文本流——多半是扫描件（图片型简历）。请粘贴文字，或换一个带文本层的 PDF。'],
-      chars: 0,
+  const { objects, streams } = readPdfObjects(raw)
+  inflatePdfStreams(buffer, objects, streams, warnings)
+  const toUnicode = collectToUnicodeMaps(streams)
+  const fallbacks = [...toUnicode.values()]
+  const used = new Set()
+  const pieces = []
+  for (const page of objects.values()) {
+    if (!/\/Type\s*\/Page\b/.test(page.dictionary)) continue
+    const contents = pdfEntry(page.dictionary, 'Contents')
+    const parts = []
+    for (const reference of contents.matchAll(/(\d+)\s+(\d+)\s+R\b/g)) {
+      const stream = objects.get(reference[1] + ' ' + reference[2])
+      if (stream?.text === undefined) continue
+      used.add(stream)
+      parts.push(stream.text)
+    }
+    if (parts.length) {
+      pieces.push(extractTextOperators(parts.join('\n'), pageFonts(page, objects, toUnicode), fallbacks))
     }
   }
-
-  const toUnicode = collectToUnicodeMaps(streams)
-  const pieces = []
   for (const stream of streams) {
-    pieces.push(...extractTextOperators(stream, toUnicode))
+    if (stream.text === undefined || toUnicode.has(stream) || used.has(stream)) continue
+    pieces.push(extractTextOperators(stream.text, pageFonts(stream, objects, toUnicode), fallbacks))
   }
-  const text = pieces.join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+  const text = pieces.filter(Boolean).join('\n').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
 
   if (text === '') {
     return {
       ok: false,
       kind: EXTRACT_KIND.PDF,
       text: '',
-      warnings: ['PDF 的文本层读不出内容（可能是扫描件或用了特殊编码）。请粘贴文字，或换一个带文本层的 PDF。'],
+      warnings: [...warnings, 'PDF 的文本层读不出内容（可能是扫描件或用了特殊编码）。请粘贴文字，或换一个带文本层的 PDF。'],
       chars: 0,
     }
   }
-  // A "text layer" full of replacement characters means the encoding was wrong.
   const garbage = (text.match(/[\uFFFD\u0000-\u0008]/g) ?? []).length
   if (garbage > text.length / 20) {
     warnings.push('PDF 文本层编码不完整，提取结果可能有乱码。请核对预览，必要时改为粘贴文本。')
@@ -302,174 +326,304 @@ export function extractPdf(buffer) {
   return { ok: true, kind: EXTRACT_KIND.PDF, text, warnings, chars: text.length }
 }
 
-/**
- * Inflate every flate-encoded stream in the document.
- *
- * @param {Buffer} buffer
- * @param {string} raw the buffer as latin1, for regex work
- * @returns {string[]}
- */
-function inflatePdfStreams(buffer, raw) {
+/** Index ordinary indirect objects and keep compressed bytes out of the object scan. */
+function readPdfObjects(raw) {
+  const objects = new Map()
   const streams = []
-  const pattern = /stream\r?\n/g
-  let match
-  while ((match = pattern.exec(raw)) !== null) {
-    const start = match.index + match[0].length
-    const end = raw.indexOf('endstream', start)
-    if (end === -1) continue
-    const slice = buffer.subarray(start, end)
-    // zlib header (0x78) → zlib stream; otherwise raw deflate.
-    try {
-      streams.push(inflateRawSync(slice).toString('latin1'))
-    } catch {
-      try {
-        streams.push(inflateSync(slice).toString('latin1'))
-      } catch {
-        // Not a flate stream (or truncated); skip it.
-      }
+  const markers = /(?:^|[\s>])(?:(\d+)\s+(\d+)\s+obj\b|(endobj)\b|stream(?:\r\n|\n|\r))/g
+  let offset = 0
+  let object
+  let marker
+  while ((marker = markers.exec(raw)) !== null) {
+    if (marker[1] !== undefined) {
+      object = { dictionary: '' }
+      objects.set(marker[1] + ' ' + marker[2], object)
+    } else if (marker[3]) {
+      if (object && !object.dictionary) object.dictionary = raw.slice(offset, marker.index + 1)
+      object = undefined
+    } else {
+      const stream = object ?? {}
+      stream.dictionary = raw.slice(offset, marker.index + 1)
+      stream.start = markers.lastIndex
+      const length = /\/Length\s+(\d+)\b(?!\s+\d+\s+R\b)/.exec(stream.dictionary)
+      const declaredEnd = length ? stream.start + Number(length[1]) : -1
+      const ending = /(?:\r\n|\r|\n)?endstream\b/y
+      ending.lastIndex = declaredEnd
+      const hasLength = declaredEnd >= stream.start && ending.test(raw)
+      stream.end = hasLength ? declaredEnd : raw.indexOf('endstream', stream.start)
+      if (stream.end === -1) break
+      streams.push(stream)
+      markers.lastIndex = hasLength ? ending.lastIndex : stream.end + 'endstream'.length
     }
-    pattern.lastIndex = end
+    offset = markers.lastIndex
   }
-  return streams
+  return { objects, streams }
 }
 
-/**
- * Collect ToUnicode maps from the document's streams.
- *
- * @param {string[]} streams
- * @returns {Map<string, string>} code → character
- */
-function collectToUnicodeMaps(streams) {
-  const map = new Map()
+function inflatePdfStreams(buffer, objects, streams, warnings) {
+  const binary = new Set()
+  for (const object of objects.values()) {
+    for (const match of object.dictionary.matchAll(/\/FontFile[23]?\s+(\d+)\s+(\d+)\s+R\b/g)) {
+      binary.add(objects.get(match[1] + ' ' + match[2]))
+    }
+  }
+  let remaining = INFLATE_OPTIONS.maxOutputLength
+  let limited = false
   for (const stream of streams) {
-    const charPattern = /beginbfchar([\s\S]*?)endbfchar/g
-    let block
-    while ((block = charPattern.exec(stream)) !== null) {
-      const pairPattern = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]*)>/g
-      let pair
-      while ((pair = pairPattern.exec(block[1])) !== null) {
-        const code = parseInt(pair[1], 16)
-        map.set(code, hexToString(pair[2]))
+    const { dictionary, start, end } = stream
+    if (binary.has(stream) || /\/Length1\b/.test(dictionary) ||
+        /\/Subtype\s*\/(?:Image|Type1C|CIDFontType0C|OpenType)\b/.test(dictionary) ||
+        /\/Type\s*\/(?:ObjStm|XRef|Metadata)\b/.test(dictionary)) continue
+    const flate = /\/Filter\s*(?:\[\s*)?\/(?:FlateDecode|Fl)\b/.test(dictionary)
+    if (!flate && /\/Filter\b/.test(dictionary)) continue
+    const bytes = buffer.subarray(start, end)
+    const plain = flate ? '' : bytes.toString('latin1')
+    let decoded = bytes
+    if (flate || !/\b(?:BT|ET|Tj|TJ|Tf|Td|TD|beginbfchar|beginbfrange)\b/.test(plain)) {
+      try {
+        try {
+          decoded = inflateSync(bytes, INFLATE_OPTIONS)
+        } catch (error) {
+          if (error.code === 'ERR_BUFFER_TOO_LARGE') throw error
+          decoded = inflateRawSync(bytes, INFLATE_OPTIONS)
+        }
+      } catch (error) {
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') {
+          limited = true
+          continue
+        }
+        if (flate) continue
       }
     }
-    const rangePattern = /beginbfrange([\s\S]*?)endbfrange/g
-    while ((block = rangePattern.exec(stream)) !== null) {
-      const rangePattern2 = /<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]+)>\s*<([0-9a-fA-F]*)>/g
-      let range
-      while ((range = rangePattern2.exec(block[1])) !== null) {
-        const from = parseInt(range[1], 16)
-        const to = parseInt(range[2], 16)
-        const start = range[3]
-        const base = parseInt(start.slice(0, 4), 16)
-        for (let code = from; code <= to && code - from < 65536; code += 1) {
-          map.set(code, String.fromCodePoint(base + (code - from)))
+    if (decoded.length > remaining) {
+      limited = true
+      continue
+    }
+    remaining -= decoded.length
+    stream.text = plain && decoded === bytes ? plain : decoded.toString('latin1')
+  }
+  if (limited) warnings.push('PDF 文本流超过 32 MB 解压上限，部分内容未读取。请核对预览，或把正文粘贴进来。')
+}
+
+/** Read a dictionary-valued or reference-valued entry from a PDF object. */
+function pdfEntry(dictionary, key) {
+  // A name ends before whitespace or a PDF delimiter; /Font must not match /FontDescriptor.
+  const match = new RegExp('/' + key + '(?=[\\s/<>()\\[\\]])\\s*').exec(dictionary)
+  if (!match) return ''
+  const start = match.index + match[0].length
+  if (dictionary.startsWith('<<', start)) {
+    const delimiters = /<<|>>/g
+    let depth = 0
+    delimiters.lastIndex = start
+    let token
+    while ((token = delimiters.exec(dictionary)) !== null) {
+      depth += token[0] === '<<' ? 1 : -1
+      if (depth === 0) return dictionary.slice(start, delimiters.lastIndex)
+    }
+    return ''
+  }
+  return /^(\d+\s+\d+\s+R\b|\[[^\]]*\])/.exec(dictionary.slice(start))?.[0] ?? ''
+}
+
+function referencedObject(entry, objects) {
+  const match = /^(\d+)\s+(\d+)\s+R\b/.exec(entry)
+  return match ? objects.get(match[1] + ' ' + match[2]) : undefined
+}
+
+function pageFonts(object, objects, toUnicode) {
+  let resources = ''
+  const visited = new Set()
+  while (object && !visited.has(object)) {
+    visited.add(object)
+    resources = pdfEntry(object.dictionary, 'Resources')
+    if (resources) break
+    object = referencedObject(pdfEntry(object.dictionary, 'Parent'), objects)
+  }
+  const resourceDictionary = referencedObject(resources, objects)?.dictionary ?? resources
+  const fontEntry = pdfEntry(resourceDictionary, 'Font')
+  const dictionary = referencedObject(fontEntry, objects)?.dictionary ?? fontEntry
+  const fonts = new Map()
+  for (const font of dictionary.matchAll(/\/([^\s/<>()\[\]]+)\s+(\d+)\s+(\d+)\s+R\b/g)) {
+    const fontObject = objects.get(font[2] + ' ' + font[3])
+    if (!fontObject) continue
+    const cmap = referencedObject(pdfEntry(fontObject.dictionary, 'ToUnicode'), objects)
+    if (toUnicode.has(cmap)) fonts.set('/' + font[1], [toUnicode.get(cmap)])
+    else if (!cmap && !pdfEntry(fontObject.dictionary, 'ToUnicode')) fonts.set('/' + font[1], [])
+  }
+  return fonts
+}
+
+/** Preserve the encoded width of each source code and keep large ranges compact. */
+function collectToUnicodeMaps(streams) {
+  const maps = new Map()
+  for (const stream of streams) {
+    if (!stream.text || !/beginbf(?:char|range)\b/.test(stream.text)) continue
+    const chars = new Map()
+    const ranges = [[], [], [], [], []]
+    const spaces = [[], [], [], [], []]
+    const source = stream.text.replace(/%[^\r\n]*/g, '')
+    for (const block of source.matchAll(/begin(codespacerange|bfchar|bfrange)\b([\s\S]*?)end\1\b/g)) {
+      const entries = /<([0-9a-f\s]*)>\s*<([0-9a-f\s]*)>(?:\s*(?:\[(.*?)\]|<([0-9a-f\s]*)>))?/gis
+      // In bfchar and codespacerange blocks each entry has exactly two operands.
+      const pairs = /<([0-9a-f\s]*)>\s*<([0-9a-f\s]*)>/gi
+      for (const match of block[2].matchAll(block[1] === 'bfrange' ? entries : pairs)) {
+        const first = match[1].replace(/\s/g, '').toUpperCase()
+        const second = match[2].replace(/\s/g, '').toUpperCase()
+        const width = first.length / 2
+        if (!Number.isInteger(width) || width < 1 || width > 4) continue
+        if (block[1] === 'bfchar') {
+          chars.set(first, hexToString(second))
+          continue
+        }
+        const low = parseInt(first, 16)
+        const high = parseInt(second, 16)
+        if (first.length !== second.length || high < low) continue
+        if (block[1] === 'codespacerange') {
+          spaces[width].push({ low, high })
+        } else if (match[3] !== undefined) {
+          let code = low
+          for (const dest of match[3].matchAll(/<([0-9a-f\s]*)>/gi)) {
+            if (code > high) break
+            const key = code.toString(16).toUpperCase().padStart(first.length, '0')
+            chars.set(key, hexToString(dest[1].replace(/\s/g, '')))
+            code += 1
+          }
+        } else if (match[4]) {
+          const dest = match[4].replace(/\s/g, '')
+          if (dest) ranges[width].push({ low, high, dest })
         }
       }
     }
+    for (const list of ranges) list.sort((a, b) => a.low - b.low)
+    maps.set(stream, { chars, ranges, spaces })
   }
-  return map
+  return maps
 }
 
-/**
- * Decode a hex string of UTF-16BE code units.
- *
- * @param {string} hex
- */
+/** Decode a PDF CMap destination in UTF-16BE. */
 function hexToString(hex) {
-  if (hex.length < 4) return String.fromCharCode(parseInt(hex, 16))
-  const units = []
-  for (let index = 0; index + 3 < hex.length; index += 4) {
-    units.push(parseInt(hex.slice(index, index + 4), 16))
-  }
-  return String.fromCharCode(...units)
+  const bytes = Buffer.from(hex, 'hex')
+  if (bytes.length === 1) return bytes.toString('latin1')
+  return bytes.subarray(0, bytes.length & ~1).swap16().toString('utf16le')
 }
 
-/**
- * Read the text-showing operators out of one content stream.
- *
- * @param {string} stream
- * @param {Map<string, string>} toUnicode
- * @returns {string[]}
- */
-function extractTextOperators(stream, toUnicode) {
-  const pieces = []
-  const operator = /\((?:\\.|[^\\()])*\)|<[0-9a-fA-F\s]*>|\bTJ\b|\bTj\b|\bTd\b|\bTD\b|\bT\*\b|\bTf\b|\bET\b/g
-  let match
-  while ((match = operator.exec(stream)) !== null) {
-    const token = match[0]
-    if (token.startsWith('(')) {
-      pieces.push(decodePdfLiteral(token.slice(1, -1), toUnicode))
-    } else if (token.startsWith('<')) {
-      pieces.push(decodePdfHex(token.slice(1, -1), toUnicode))
-    } else if (token === 'Td' || token === 'TD' || token === 'T*' || token === 'ET') {
-      pieces.push('\n')
+function lookupRange(ranges, code) {
+  let start = 0
+  let end = ranges.length
+  while (start < end) {
+    const middle = (start + end) >>> 1
+    const range = ranges[middle]
+    if (code < range.low) end = middle
+    else if (code > range.high) start = middle + 1
+    else {
+      const offset = code - range.low
+      if (offset === 0) return hexToString(range.dest)
+      const next = BigInt('0x' + range.dest) + BigInt(offset)
+      return hexToString(next.toString(16).padStart(range.dest.length, '0').slice(-range.dest.length))
     }
   }
-  return pieces
+  return undefined
 }
 
-/**
- * Decode a PDF literal string.
- *
- * @param {string} literal
- * @param {Map<string, string>} toUnicode
- */
-function decodePdfLiteral(literal, toUnicode) {
-  const bytes = []
-  for (let index = 0; index < literal.length; index += 1) {
-    const char = literal[index]
-    if (char !== '\\') {
-      bytes.push(literal.charCodeAt(index) & 0xff)
-      continue
-    }
-    index += 1
-    const next = literal[index]
-    if (next === 'n') bytes.push(10)
-    else if (next === 'r') bytes.push(13)
-    else if (next === 't') bytes.push(9)
-    else if (next === 'b' || next === 'f') bytes.push(8)
-    else if (next >= '0' && next <= '7') {
-      const octal = /^[0-7]{1,3}/.exec(literal.slice(index))
-      if (octal) {
-        bytes.push(parseInt(octal[0], 8) & 0xff)
-        index += octal[0].length - 1
-      }
-    } else {
-      bytes.push(next.charCodeAt(0) & 0xff)
-    }
+/** Find the closing delimiter without treating escaped parentheses as nesting. */
+function pdfLiteralEnd(stream, start) {
+  let depth = 1
+  for (let index = start; index < stream.length; index += 1) {
+    const char = stream[index]
+    if (char === '\\') index += 1
+    else if (char === '(') depth += 1
+    else if (char === ')' && --depth === 0) return index
   }
-  return bytesToText(bytes, toUnicode)
+  return stream.length
 }
 
-/**
- * Decode a PDF hex string.
- *
- * @param {string} hex
- * @param {Map<string, string>} toUnicode
- */
-function decodePdfHex(hex, toUnicode) {
+function decodePdfLiteral(literal) {
+  const escapes = { n: '\n', r: '\r', t: '\t', b: '\b', f: '\f' }
+  const decoded = literal.replace(/\\(\r\n?|\n|[0-7]{1,3}|[\s\S]|$)|\r\n?/g, (_, escaped) => {
+    if (escaped === undefined) return '\n'
+    if (escaped === '' || escaped[0] === '\r' || escaped === '\n') return ''
+    if (/^[0-7]/.test(escaped)) return String.fromCharCode(parseInt(escaped, 8) & 0xff)
+    return escapes[escaped] ?? escaped
+  })
+  return Buffer.from(decoded, 'latin1')
+}
+
+function decodePdfHex(hex) {
   const clean = hex.replace(/\s+/g, '')
-  const bytes = []
-  for (let index = 0; index + 1 < clean.length; index += 2) {
-    bytes.push(parseInt(clean.slice(index, index + 2), 16))
-  }
-  return bytesToText(bytes, toUnicode)
+  return Buffer.from(clean.length % 2 === 0 ? clean : clean + '0', 'hex')
 }
 
-/**
- * Turn raw character bytes into text, through ToUnicode when we have it.
- *
- * @param {number[]} bytes
- * @param {Map<string, string>} toUnicode
- */
-function bytesToText(bytes, toUnicode) {
-  if (toUnicode.size > 0) {
-    let out = ''
-    for (const byte of bytes) {
-      const mapped = toUnicode.get(byte)
-      out += mapped ?? String.fromCharCode(byte)
+function bytesToText(bytes, maps) {
+  if (maps.length === 0) return bytes.toString('latin1')
+  const hex = bytes.toString('hex').toUpperCase()
+  let text = ''
+  for (let index = 0; index < bytes.length;) {
+    let width = Math.min(4, bytes.length - index)
+    let unmappedWidth = 1
+    let mapped
+    for (; width >= 1; width -= 1) {
+      const key = hex.slice(index * 2, (index + width) * 2)
+      const code = parseInt(key, 16)
+      for (const map of maps) {
+        mapped = map.chars.get(key) ?? lookupRange(map.ranges[width], code)
+        if (mapped !== undefined) break
+        if (map.spaces[width].some(range => code >= range.low && code <= range.high)) {
+          unmappedWidth = Math.max(unmappedWidth, width)
+        }
+      }
+      if (mapped !== undefined) break
     }
-    return out
+    text += mapped ?? (unmappedWidth === 1 ? String.fromCharCode(bytes[index]) : '\uFFFD')
+    index += mapped === undefined ? unmappedWidth : width
   }
-  return Buffer.from(bytes).toString('latin1')
+  return text
+}
+
+/** Emit only strings consumed by text operators and keep TJ fragments on one line. */
+function extractTextOperators(stream, fonts, fallbacks) {
+  const pieces = []
+  const tokens = /%[^\r\n]*|\(|<[0-9a-f\s]*>|<<|>>|\[|\]|\/[^\s()<>\[\]{}/%]+|[^\s()<>\[\]{}/%]+/gi
+  let operands = []
+  let array
+  let maps = fallbacks
+  let insideText = false
+  let match
+  while ((match = tokens.exec(stream)) !== null) {
+    const token = match[0]
+    if (token[0] === '%') continue
+    if (token === '(') {
+      const start = tokens.lastIndex
+      const end = pdfLiteralEnd(stream, start)
+      if (insideText) (array ?? operands).push(decodePdfLiteral(stream.slice(start, end)))
+      tokens.lastIndex = end + 1
+    } else if (token === 'BT') {
+      insideText = true
+      operands = []
+    } else if (!insideText) {
+      continue
+    } else if (token[0] === '<' && token !== '<<') {
+      (array ?? operands).push(decodePdfHex(token.slice(1, -1)))
+    } else if (token === '[') {
+      array = []
+    } else if (token === ']') {
+      operands.push(array)
+      array = undefined
+    } else if (token[0] === '/' || /^[-+]?(?:\d|\.\d)/.test(token)) {
+      if (!array) operands.push(token)
+    } else if (!array) {
+      const last = operands.at(-1)
+      if (token === 'Tf') maps = fonts.get(operands.at(-2)) ?? fallbacks
+      if (token === 'TJ' && Array.isArray(last)) {
+        for (const bytes of last) pieces.push(bytesToText(bytes, maps))
+      }
+      if (token === "'" || token === '"' || token === 'T*' || token === 'ET' ||
+          ((token === 'Td' || token === 'TD') && Number(last))) pieces.push('\n')
+      if ((token === 'Tj' || token === "'" || token === '"') && Buffer.isBuffer(last)) {
+        pieces.push(bytesToText(last, maps))
+      }
+      if (token === 'ET') insideText = false
+      operands = []
+    }
+  }
+  return pieces.join('').replace(/^\n+|\n+$/g, '')
 }

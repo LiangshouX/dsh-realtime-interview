@@ -21,7 +21,7 @@ test('段间停顿只统计超过门槛的，并取最长', () => {
   const metrics = measureFluency({
     text: '我做过一个项目',
     segments: [
-      { speechMs: 2000, silenceMs: 400, gapBeforeMs: 0 },
+      { speechMs: 2000, silenceMs: 400, gapBeforeMs: 4500 },
       { speechMs: 1500, silenceMs: 450, gapBeforeMs: LONG_PAUSE_MS + 1200 },
       { speechMs: 1000, silenceMs: 0, gapBeforeMs: 100 },
     ],
@@ -34,11 +34,23 @@ test('段间停顿只统计超过门槛的，并取最长', () => {
   assert.deepEqual(metrics.pausesMs, [1500])
 })
 
-test('语速按「字/秒」算，中英混说按字符与单词近似', () => {
-  assert.equal(countChars('我做了 React 项目'), 5 + 1)
+test('语速按「字/秒」算，长英文词按长度折算', () => {
+  assert.equal(countChars('我做了 React 项目'), 5 + 2)
+  assert.equal(countChars('Kubernetes 和 API'), 3 + 1 + 1)
   const metrics = measureFluency({ text: '一二三四五六七八九十', segments: [{ speechMs: 2000, silenceMs: 0 }] })
   assert.equal(metrics.chars, 10)
   assert.equal(metrics.speechRate, 5)
+})
+
+test('零能量波动按说话时长参与加权，缺失值不参与', () => {
+  const metrics = measureFluency({
+    segments: [
+      { speechMs: 3000, energyCv: 0 },
+      { speechMs: 1000, energyCv: 0.8 },
+      { speechMs: 1500 },
+    ],
+  })
+  assert.equal(metrics.energyCv, 0.2)
 })
 
 test('口头语按词表计数，长词优先（「就是说」不算成「说」）', () => {
@@ -54,6 +66,23 @@ test('重复只算"立刻重复"，自我修正单独计', () => {
   assert.equal(countRepeats('我觉得这个方案'), 0)
   assert.equal(countCorrections('不是，我是说另一个方案'), 1)
   assert.equal(countCorrections('我做过三个方案'), 0)
+})
+
+test('常用叠词正常保留，四连字和多次连续重复各记一次', () => {
+  assert.equal(countRepeats('谢谢，刚刚看看、说说聊聊，往往常常层层步步渐渐仅仅'), 0)
+  assert.equal(countRepeats('讨论讨论、梳理梳理、思考思考、尝试尝试、沟通沟通'), 0)
+  assert.equal(countRepeats('我我我我，方案方案方案'), 2)
+})
+
+test('口头语有停顿或重复才计数，移除词语不会拼出新口头语', () => {
+  assert.deepEqual(countFillers('金额、额度、名额。你好啊。这个模块，那个系统，这个 项目。'), [])
+  assert.deepEqual(countFillers('额，啊！嗯，呃。'), [
+    { word: '呃', count: 1 }, { word: '嗯', count: 1 }, { word: '额', count: 1 }, { word: '啊', count: 1 },
+  ])
+  assert.deepEqual(countFillers('这个这个项目，那个，啊'), [
+    { word: '这个', count: 2 }, { word: '那个', count: 1 }, { word: '啊', count: 1 },
+  ])
+  assert.deepEqual(countFillers('这怎么说呢个。'), [{ word: '怎么说呢', count: 1 }])
 })
 
 test('整场汇总只算候选人、只算有语流的那几轮', () => {
