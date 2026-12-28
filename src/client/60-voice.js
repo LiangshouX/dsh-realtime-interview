@@ -160,16 +160,57 @@
       }
     }
 
+    /** 安全获取单调毫秒时钟（兼容无 performance 的 Node vm 渲染探针沙箱）。 */
+    function voiceNowMs() {
+      return typeof performance !== 'undefined' && typeof performance.now === 'function'
+        ? performance.now()
+        : Date.now()
+    }
+
+    /**
+     * 浏览器音色（Web Speech API 无法挂 WebAudio AnalyserNode）的合成口型包络（0..1）。
+     *
+     * - 有 `utterance.onboundary` 时：每次字词/音节边界触发快速起音 + 指数衰减脉冲；
+     * - 无 `onboundary`（或长词内部）：叠加 ~4.75–5.35 Hz 双正弦音节韵律与短语呼吸起伏；
+     * - 全程仅通过 ref 与时间戳实时计算，**0 次 setState、0 个定时器**。
+     */
+    function computeBrowserSpeechEnvelope(env, now) {
+      if (!env || env.active !== true) return 0
+      const elapsedSec = Math.max(0, (now - env.startedAt) / 1000)
+      const rate = Math.min(1.6, Math.max(0.7, Number(env.rate) || 1))
+      const onset = Math.min(1, elapsedSec / 0.045)
+      const phaseA = elapsedSec * 4.75 * rate * Math.PI * 2 + env.seed
+      const phaseB = elapsedSec * 5.35 * rate * Math.PI * 2 + env.seed * 1.73
+      const syllable = 0.52 + 0.28 * Math.sin(phaseA) + 0.20 * Math.sin(phaseB)
+      const phrase = 0.72 + 0.28 * Math.sin(elapsedSec * 1.32 * Math.PI * 2 + env.seed * 0.61)
+      const prosody = Math.max(0, syllable * phrase * 0.72)
+
+      let level = prosody
+      if (env.boundaryAt > 0) {
+        const sinceMs = now - env.boundaryAt
+        if (sinceMs >= 0 && sinceMs < 240) {
+          const pulse = sinceMs < 32
+            ? (sinceMs / 32)
+            : Math.exp(-(sinceMs - 32) / 85)
+          level = Math.min(1, pulse * 0.62 + prosody * 0.48)
+        }
+      }
+      return Math.min(1, Math.max(0, level * onset))
+    }
+
     /**
      * 语音播报：**服务端模型优先，浏览器音色兜底**。
      *
      * @param {object|undefined} status `GET /voice` 的 tts 段
-     * @param {object|undefined} config 面板配置
+     * @param {object|undefined} config 面板配置（可带 `sessionId` 透传单场音色覆盖）
      */
     function useSpeech(status, config) {
       const [speaking, setSpeaking] = useState(false)
       const [loading, setLoading] = useState(false)
       const [notice, setNotice] = useState(undefined)
+      const sessionId = typeof config?.sessionId === 'string' && config.sessionId.trim() !== ''
+        ? config.sessionId.trim()
+        : undefined
       const cacheRef = useRef(new Map())
       const audioRef = useRef(undefined)
       /** 每次新的朗读 +1；旧的请求回来时看到代际不对就丢弃。 */
@@ -186,6 +227,15 @@
 
       const levelRef = useRef(0)
       const analyserRef = useRef(undefined)
+      /** 浏览器音色合成口型状态（纯 ref 存储，零重渲染）。 */
+      const browserEnvelopeRef = useRef({
+        active: false,
+        startedAt: 0,
+        boundaryAt: 0,
+        boundaryCount: 0,
+        seed: 0,
+        rate: 1,
+      })
 
       useEffect(() => {
         cacheRef.current.clear()
@@ -241,6 +291,24 @@
        * 当前播报音量 0..1。**恒定身份**，调用方可以直接放进 rAF 循环。
        */
       const readLevel = useCallback(() => {
+        const browserEnv = browserEnvelopeRef.current
+        if (browserEnv.active) {
+          const now = voiceNowMs()
+          if (
+            typeof window !== 'undefined'
+            && window.speechSynthesis !== undefined
+            && window.speechSynthesis.speaking === false
+            && window.speechSynthesis.pending === false
+            && now - browserEnv.startedAt > 250
+          ) {
+            browserEnv.active = false
+            levelRef.current = 0
+            return 0
+          }
+          const synthLevel = computeBrowserSpeechEnvelope(browserEnv, now)
+          levelRef.current = synthLevel
+          return synthLevel
+        }
         const entry = analyserRef.current
         if (entry === undefined) return 0
         const { analyser, buffer } = entry
@@ -256,6 +324,9 @@
       /** 停止/播完：嘴必须立刻闭上（别半张着）。 */
       const quieten = useCallback(() => {
         levelRef.current = 0
+        browserEnvelopeRef.current.active = false
+        browserEnvelopeRef.current.boundaryAt = 0
+        browserEnvelopeRef.current.boundaryCount = 0
       }, [])
 
       const revokeOneUrl = useCallback(url => {
@@ -317,13 +388,20 @@
 
       useEffect(() => () => stop(), [stop])
 
-      /** 取一句的音频（命中缓存就不请求）；失败返回 undefined。 */
+      /** 取一句的音频（命中缓存就不请求；缓存键含 sessionId 防不同场次单场音色串音）；失败返回 undefined。 */
       const fetchClip = useCallback(async (sentence, rate) => {
-        const key = `${status?.provider}|${config?.ttsModel}|${config?.ttsVoice}|${config?.ttsStyle}|${config?.ttsFormat}|${rate}|${sentence}`
+        const prefsKey = config?.voicePrefs !== undefined && config?.voicePrefs !== null && typeof config.voicePrefs === 'object'
+          ? `${config.voicePrefs.ttsProvider ?? ''}:${config.voicePrefs.ttsModel ?? ''}:${config.voicePrefs.ttsVoice ?? ''}:${config.voicePrefs.ttsRate ?? ''}`
+          : ''
+        const key = `${sessionId ?? ''}|${prefsKey}|${status?.provider}|${config?.ttsModel}|${config?.ttsVoice}|${config?.ttsStyle}|${config?.ttsFormat}|${rate}|${sentence}`
         const cached = cacheRef.current.get(key)
         if (cached !== undefined) return cached
         try {
-          const result = await apiPost('tts/speak', { text: sentence, rate })
+          const result = await apiPost('tts/speak', {
+            text: sentence,
+            rate,
+            ...(sessionId !== undefined ? { sessionId } : {}),
+          })
           if (result?.ok === true && typeof result.audioBase64 === 'string') {
             const clip = { base64: result.audioBase64, mimeType: result.mimeType ?? 'audio/mpeg' }
             cacheRef.current.set(key, clip)
@@ -336,11 +414,23 @@
           setNotice(`模型播报失败：${failure instanceof Error ? failure.message : String(failure)}`)
         }
         return undefined
-      }, [status?.provider, config?.ttsModel, config?.ttsVoice, config?.ttsStyle, config?.ttsFormat])
+      }, [
+        sessionId,
+        status?.provider,
+        config?.ttsModel,
+        config?.ttsVoice,
+        config?.ttsStyle,
+        config?.ttsFormat,
+        config?.voicePrefs?.ttsProvider,
+        config?.voicePrefs?.ttsModel,
+        config?.voicePrefs?.ttsVoice,
+        config?.voicePrefs?.ttsRate,
+      ])
 
-      /** 浏览器音色整段兜底：utterances 存入 ref 防 GC，仅在最后一句结束或报错取消时才解除 speaking。 */
+      /** 浏览器音色整段兜底：utterances 存入 ref 防 GC，朗读期间提供合成口型包络，结束或报错立即归零。 */
       const speakBrowser = useCallback((text, rate) => {
         if (typeof window === 'undefined' || window.speechSynthesis === undefined) {
+          quieten()
           setLoading(false)
           setSpeaking(false)
           return false
@@ -357,21 +447,45 @@
           window.speechSynthesis.cancel()
         } catch { /* 没有在播 */ }
         const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
+        const startedAt = voiceNowMs()
+        browserEnvelopeRef.current = {
+          active: true,
+          startedAt,
+          boundaryAt: 0,
+          boundaryCount: 0,
+          seed: (String(text).length * 1.6180339) % (Math.PI * 2),
+          rate: Number(rate) || 1,
+        }
         const utterances = sentences.map((sentence, index) => {
           const utterance = new window.SpeechSynthesisUtterance(sentence)
           utterance.lang = 'zh-CN'
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
           const isLast = index === sentences.length - 1
+          utterance.onstart = () => {
+            if (gen !== generationRef.current) return
+            browserEnvelopeRef.current.active = true
+            browserEnvelopeRef.current.boundaryAt = voiceNowMs()
+          }
+          utterance.onboundary = () => {
+            if (gen !== generationRef.current) return
+            browserEnvelopeRef.current.active = true
+            browserEnvelopeRef.current.boundaryAt = voiceNowMs()
+            browserEnvelopeRef.current.boundaryCount += 1
+          }
           utterance.onend = () => {
             if (gen !== generationRef.current) return
             if (isLast) {
+              quieten()
               utterancesRef.current = []
               setSpeaking(false)
+            } else {
+              browserEnvelopeRef.current.boundaryAt = 0
             }
           }
           utterance.onerror = () => {
             if (gen !== generationRef.current) return
+            quieten()
             utterancesRef.current = []
             try { window.speechSynthesis.cancel() } catch { /* ignore */ }
             setSpeaking(false)
@@ -380,8 +494,15 @@
         })
         utterancesRef.current = utterances
         setSpeaking(true)
-        for (const utterance of utterances) {
-          window.speechSynthesis.speak(utterance)
+        try {
+          for (const utterance of utterances) {
+            window.speechSynthesis.speak(utterance)
+          }
+        } catch {
+          quieten()
+          utterancesRef.current = []
+          setSpeaking(false)
+          return false
         }
         return true
       }, [quieten])
@@ -401,7 +522,10 @@
             settled = true
             if (safetyTimer !== undefined) clearTimeout(safetyTimer)
             if (pendingResolveRef.current === cancelSingle) pendingResolveRef.current = undefined
-            if (gen === generationRef.current) utterancesRef.current = []
+            if (gen === generationRef.current) {
+              quieten()
+              utterancesRef.current = []
+            }
             resolve(ok)
           }
           const cancelSingle = () => finish(false)
@@ -414,6 +538,25 @@
           utterance.lang = 'zh-CN'
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
+          browserEnvelopeRef.current = {
+            active: true,
+            startedAt: voiceNowMs(),
+            boundaryAt: 0,
+            boundaryCount: 0,
+            seed: (text.length * 1.6180339) % (Math.PI * 2),
+            rate: Number(rate) || 1,
+          }
+          utterance.onstart = () => {
+            if (settled || gen !== generationRef.current) return
+            browserEnvelopeRef.current.active = true
+            browserEnvelopeRef.current.boundaryAt = voiceNowMs()
+          }
+          utterance.onboundary = () => {
+            if (settled || gen !== generationRef.current) return
+            browserEnvelopeRef.current.active = true
+            browserEnvelopeRef.current.boundaryAt = voiceNowMs()
+            browserEnvelopeRef.current.boundaryCount += 1
+          }
           utterance.onend = () => finish(true)
           utterance.onerror = () => finish(false)
           utterancesRef.current = [utterance]
@@ -448,7 +591,8 @@
             body: JSON.stringify({
               text: line,
               rate,
-              ...(config?.ttsVoice ? { voice: config.ttsVoice } : {}),
+              ...(sessionId === undefined && config?.ttsVoice ? { voice: config.ttsVoice } : {}),
+              ...(sessionId !== undefined ? { sessionId } : {}),
             }),
             ...(controller !== undefined ? { signal: controller.signal } : {}),
           })
@@ -740,7 +884,7 @@
           setSpeaking(false)
         }
         return 'played'
-      }, [config?.ttsVoice, attachAnalyser, quieten, revokeOneUrl, speakBrowser])
+      }, [sessionId, config?.ttsVoice, attachAnalyser, quieten, revokeOneUrl, speakBrowser])
 
       /**
        * 播报：**优先尝试流式音频端点，不可用时无缝回落受控并发（≤2 句预取）的逐句流水线**。
@@ -920,6 +1064,93 @@
     const ASR_RMS_THRESHOLD = 0.012
     const TURN_END_SILENCE_MS = 2000
     const LONG_SILENCE_MS = 20000
+    const REALTIME_PCM_RATE = 16000
+    const REALTIME_CHUNK_BYTES = 6400
+    const REALTIME_MAX_SEND_BYTES = 64000
+    const REALTIME_MAX_BACKLOG_BYTES = 64000
+    const REALTIME_MAX_PUSH_FAILURES = 2
+    const REALTIME_ECHO_KEEPALIVE_MS = 6000
+
+    /** 将 16 kHz 单声道 Float32 采样夹紧到 [-1, 1] 并量化为小端序 PCM16 字节。 */
+    function float32ToPcm16Le(samples) {
+      if (samples === undefined || samples === null || !(samples.length > 0)) return new Uint8Array(0)
+      const bytes = new Uint8Array(samples.length * 2)
+      const view = new DataView(bytes.buffer)
+      for (let index = 0; index < samples.length; index += 1) {
+        const value = samples[index]
+        const clamped = Number.isFinite(value) ? Math.max(-1, Math.min(1, value)) : 0
+        const scaled = clamped < 0 ? Math.round(clamped * 0x8000) : Math.round(clamped * 0x7fff)
+        view.setInt16(index * 2, Math.max(-0x8000, Math.min(0x7fff, scaled)), true)
+      }
+      return bytes
+    }
+
+    /** 从待发 PCM16 字节队列头部弹出最多 maxBytes（严格 2 字节对齐）并合并为单个 Uint8Array。 */
+    function drainPcmByteQueue(queue, maxBytes) {
+      const cap = Math.max(2, maxBytes - (maxBytes % 2))
+      let total = 0
+      let fullCount = 0
+      let partialBytes = 0
+      for (let index = 0; index < queue.length; index += 1) {
+        const item = queue[index]
+        const remain = cap - total
+        if (remain <= 0) break
+        if (item.byteLength <= remain) {
+          total += item.byteLength
+          fullCount += 1
+        } else {
+          partialBytes = remain - (remain % 2)
+          total += partialBytes
+          break
+        }
+      }
+      if (total === 0) return new Uint8Array(0)
+      const out = new Uint8Array(total)
+      let offset = 0
+      for (let index = 0; index < fullCount; index += 1) {
+        const chunk = queue.shift()
+        out.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      if (partialBytes > 0 && queue.length > 0) {
+        const head = queue[0]
+        out.set(head.subarray(0, partialBytes), offset)
+        queue[0] = head.subarray(partialBytes)
+      }
+      return out
+    }
+
+    /** 合并多段本地 VAD 原始语流统计，保持准实时 final 结果与分段识别 fluency meta 形状兼容。 */
+    function mergeVadSegmentStats(list) {
+      if (!Array.isArray(list) || list.length === 0) return undefined
+      let speechMs = 0
+      let silenceMs = 0
+      const gapBeforeMs = Math.max(0, Math.round(Number(list[0]?.gapBeforeMs) || 0))
+      let weightedCv = 0
+      let weight = 0
+      for (const item of list) {
+        const sp = Math.max(0, Number(item?.speechMs) || 0)
+        const si = Math.max(0, Number(item?.silenceMs) || 0)
+        speechMs += sp
+        silenceMs += si
+        if (sp > 0 && Number.isFinite(item?.energyCv) && item.energyCv >= 0) {
+          weightedCv += item.energyCv * sp
+          weight += sp
+        }
+      }
+      if (speechMs <= 0) return undefined
+      return {
+        speechMs: Math.round(speechMs),
+        silenceMs: Math.round(silenceMs),
+        gapBeforeMs,
+        energyCv: weight > 0 ? Math.round((weightedCv / weight) * 100) / 100 : 0,
+      }
+    }
+
+    function isFatalRealtimeStreamError(message) {
+      return /404|not[\s_-]*found|unknown[\s_-]*stream|invalid[\s_-]*stream|expired|closed|不存在|已关闭|已过期|流已失效/i
+        .test(String(message ?? ''))
+    }
 
     /** 合并 Float32 分片。 */
     function mergeChunks(chunks) {
@@ -954,10 +1185,10 @@
     }
 
     /**
-     * 麦克风分段识别（AudioWorklet 20ms 帧优先 + ScriptProcessorNode 1024 降级 + 自适应迟滞 VAD + 250ms 预卷）。
+     * 麦克风识别（准实时 HTTP 中继优先 + 无缝回落分段识别；AudioWorklet 20ms 帧优先 + ScriptProcessorNode 降级 + 自适应迟滞 VAD + 250ms 预卷）。
      *
-     * @param {(text: string, meta: {mode: string}) => void} onText
-     * @param {{language?: string, stream?: MediaStream, sessionId?: string, turnEnd?: object}} [options]
+     * @param {(text: string, meta: {mode?: string, realtime?: boolean}) => void} onText
+     * @param {{language?: string, stream?: MediaStream, sessionId?: string, realtime?: boolean, asrRealtime?: boolean, config?: object, turnEnd?: object}} [options]
      */
     function useSegmentAsr(onText, options = {}) {
       const language = options.language ?? 'zh'
@@ -968,6 +1199,11 @@
       const [timing, setTiming] = useState(undefined)
       /** 自适应环境底噪只读指标（低频节流同步，供诊断面板展示，开麦空闲 0 重渲染）。 */
       const [noiseFloor, setNoiseFloor] = useState(VAD_NOISE_FLOOR_INIT)
+      /** 准实时识别状态（`{ active: boolean, provider?: string }`）。 */
+      const [realtime, setRealtime] = useState({ active: false })
+      const [realtimeInterim, setRealtimeInterim] = useState('')
+      const realtimeStateRef = useRef({ active: false })
+      const unmountedRef = useRef(false)
       const committedNoiseFloorRef = useRef(VAD_NOISE_FLOOR_INIT)
       const lastNoiseSyncAtRef = useRef(0)
       const sessionRef = useRef(undefined)
@@ -981,6 +1217,24 @@
       const pendingRef = useRef(0)
       /** 转写严格保序队列：按切段分配递增 seq，严格按 seq 顺序触发 onTextRef 上屏。 */
       const orderRef = useRef({ nextSeq: 0, commitSeq: 0, ready: new Map() })
+
+      const syncRealtimeState = useCallback(next => {
+        const prev = realtimeStateRef.current
+        if (prev.active === next.active && prev.provider === next.provider) return
+        realtimeStateRef.current = next
+        if (!unmountedRef.current) setRealtime(next)
+      }, [])
+
+      const syncRealtimeInterim = useCallback(nextText => {
+        if (!unmountedRef.current) {
+          setRealtimeInterim(previous => (previous === nextText ? previous : nextText))
+        }
+      }, [])
+
+      const abortRealtimeStream = useCallback(streamId => {
+        if (typeof streamId !== 'string' || streamId === '') return
+        void apiPost(`asr/realtime/${encodeURIComponent(streamId)}/abort`, {}).catch(() => {})
+      }, [])
 
       const supported = typeof window !== 'undefined'
         && typeof navigator !== 'undefined'
@@ -997,6 +1251,13 @@
           if (current !== undefined) {
             purgeAsrEchoState(current.state)
             current.state.wasEchoGuard = false
+            if (current.rt !== undefined) {
+              current.rt.openingPcmChunks.length = 0
+              current.rt.openingBytes = 0
+              current.rt.queue.length = 0
+              current.rt.queuedBytes = 0
+              current.rt.vadSegments.length = 0
+            }
           }
         }
         prevEchoGuardRef.current = echoGuardNow
@@ -1066,14 +1327,17 @@
       }
 
       const stop = useCallback(() => {
-        // 递增 startEpochRef 以取消仍在等待 getUserMedia 或 ensureCaptureWorklet 的并发 start()。
+        // 递增 startEpochRef 以取消仍在等待 getUserMedia / ensureCaptureWorklet / realtime open 的并发 start()。
         startEpochRef.current += 1
         startingRef.current = false
         const session = sessionRef.current
         if (session === undefined) {
-          setActive(false)
+          if (!unmountedRef.current) setActive(false)
+          syncRealtimeInterim('')
+          syncRealtimeState({ active: false })
           return
         }
+        sessionRef.current = undefined
         if (session.captureMode === 'worklet' && session.processor?.port !== undefined) {
           try {
             session.processor.port.onmessage = null
@@ -1091,23 +1355,111 @@
         }
         const rate = session.state.sampleRate || session.context.sampleRate
         try { session.context.close() } catch { /* 已关闭 */ }
-        // 停止时仅在非 echoGuard 期间把最后一段说完的话送去转写，不丢尾句且不漏回声。
+
         const echoGuard = session.state.wasEchoGuard === true || turnOptionsRef.current?.turnEnd?.echoGuard === true
+        let tailSamples
+        let tailStats
         if (!echoGuard && session.state.chunks.length > 0) {
           const tail = mergeChunks(session.state.chunks)
-          const tailStats = statsOf(session.state)
-          session.state.chunks = []
-          session.state.preRoll?.clear()
-          if (tailStats.speechMs >= ASR_MIN_SEGMENT_MS && (tail.length / rate) * 1000 >= ASR_MIN_SEGMENT_MS) {
-            void flush(tail, rate, tailStats)
+          const stats = statsOf(session.state)
+          if (stats.speechMs >= ASR_MIN_SEGMENT_MS && (tail.length / rate) * 1000 >= ASR_MIN_SEGMENT_MS) {
+            tailSamples = tail
+            tailStats = stats
           }
-        } else {
-          session.state.chunks = []
-          session.state.preRoll?.clear()
         }
-        sessionRef.current = undefined
-        setActive(false)
-      }, [flush])
+        session.state.chunks = []
+        session.state.preRoll?.clear()
+        if (!unmountedRef.current) setActive(false)
+        syncRealtimeInterim('')
+        syncRealtimeState({ active: false })
+
+        const rt = session.rt
+        if (rt !== undefined && rt.phase === 'active' && typeof rt.streamId === 'string' && rt.streamId !== '') {
+          const finishStreamId = rt.streamId
+          rt.phase = 'finishing'
+          rt.streamId = undefined
+          if (tailStats !== undefined) rt.vadSegments.push(tailStats)
+          pendingRef.current += 1
+          if (!unmountedRef.current) setPending(count => count + 1)
+          void (async () => {
+            let finishFailed = false
+            try {
+              if (rt.inFlightPromise !== undefined) {
+                try { await rt.inFlightPromise } catch { /* ignore */ }
+              }
+              if (unmountedRef.current) {
+                abortRealtimeStream(finishStreamId)
+                return
+              }
+              while (!echoGuard && rt.queuedBytes > 0 && !unmountedRef.current) {
+                const rem = drainPcmByteQueue(rt.queue, REALTIME_MAX_SEND_BYTES)
+                if (rem.byteLength === 0) break
+                rt.queuedBytes = Math.max(0, rt.queuedBytes - rem.byteLength)
+                const pushRes = await apiPost(
+                  `asr/realtime/${encodeURIComponent(finishStreamId)}/audio`,
+                  { pcmBase64: bufferToBase64(rem.buffer) },
+                )
+                if (pushRes?.ok === false) {
+                  finishFailed = true
+                  break
+                }
+                session.applyRealtimeResults?.(pushRes)
+              }
+              if (unmountedRef.current) {
+                abortRealtimeStream(finishStreamId)
+                return
+              }
+              if (!finishFailed) {
+                const finRes = await apiPost(
+                  `asr/realtime/${encodeURIComponent(finishStreamId)}/finish`,
+                  {},
+                )
+                if (finRes?.ok === false) {
+                  finishFailed = true
+                } else {
+                  session.applyRealtimeResults?.(finRes)
+                }
+              }
+            } catch {
+              finishFailed = true
+            } finally {
+              rt.phase = 'closed'
+              rt.queue.length = 0
+              rt.queuedBytes = 0
+              rt.interimText = ''
+              syncRealtimeInterim('')
+              pendingRef.current = Math.max(0, pendingRef.current - 1)
+              if (!unmountedRef.current) setPending(count => Math.max(0, count - 1))
+            }
+            if (finishFailed && !unmountedRef.current) {
+              abortRealtimeStream(finishStreamId)
+              setError('实时识别收尾失败，尾句已切回分段识别。')
+              if (tailSamples !== undefined && tailStats !== undefined) {
+                void flush(tailSamples, rate, tailStats)
+              }
+            }
+          })()
+          return
+        }
+
+        if (rt !== undefined && rt.phase === 'opening') {
+          rt.phase = 'closed'
+          if (rt.abortController !== undefined) {
+            try { rt.abortController.abort() } catch { /* ignore */ }
+            rt.abortController = undefined
+          }
+          rt.openingPcmChunks.length = 0
+          rt.openingBytes = 0
+          const deferred = rt.deferredSegments.splice(0)
+          for (const seg of deferred) {
+            void flush(seg.samples, seg.sampleRate, seg.stats)
+          }
+        }
+
+        if (tailSamples !== undefined && tailStats !== undefined) {
+          void flush(tailSamples, rate, tailStats)
+        }
+      }, [abortRealtimeStream, flush, syncRealtimeInterim, syncRealtimeState])
 
       const start = useCallback(async externalStream => {
         if (sessionRef.current !== undefined || startingRef.current) return false
@@ -1191,6 +1543,201 @@
             longSilenceFired: false,
           }
 
+          const startOpts = turnOptionsRef.current ?? {}
+          const wantRealtime = startOpts.realtime !== false
+            && startOpts.asrRealtime !== false
+            && startOpts.config?.asrRealtime !== false
+          const rt = {
+            phase: wantRealtime ? 'opening' : 'disabled',
+            streamId: undefined,
+            provider: undefined,
+            capturedSessionId: startOpts.sessionId,
+            capturedLanguage: startOpts.language ?? language,
+            openingPcmChunks: [],
+            openingBytes: 0,
+            deferredSegments: [],
+            queue: [],
+            queuedBytes: 0,
+            inFlight: false,
+            inFlightPromise: undefined,
+            abortController: undefined,
+            pushFailures: 0,
+            interimText: '',
+            hasUnfinalizedText: false,
+            lastFinalEndMs: undefined,
+            lastPushAt: 0,
+            vadSegments: [],
+          }
+
+          const takeRealtimeSegmentStats = item => {
+            if (rt.vadSegments.length > 0) {
+              return mergeVadSegmentStats(rt.vadSegments.splice(0))
+            }
+            if (state.speech && state.speechMs > 0) {
+              const snap = statsOf(state)
+              state.chunks = []
+              state.speechMs = 0
+              state.silenceMs = 0
+              state.pendingGapMs = 0
+              state.energySum = 0
+              state.energySq = 0
+              state.energyCount = 0
+              return snap
+            }
+            if (Number.isFinite(item?.beginMs) && Number.isFinite(item?.endMs) && item.endMs > item.beginMs) {
+              const gapBeforeMs = Number.isFinite(rt.lastFinalEndMs) && item.beginMs >= rt.lastFinalEndMs
+                ? Math.round(item.beginMs - rt.lastFinalEndMs)
+                : 0
+              return {
+                speechMs: Math.max(1, Math.round(item.endMs - item.beginMs)),
+                silenceMs: 0,
+                gapBeforeMs,
+                energyCv: 0,
+              }
+            }
+            return undefined
+          }
+
+          const applyRealtimeResults = payload => {
+            const list = Array.isArray(payload?.results)
+              ? payload.results
+              : (Array.isArray(payload?.data?.results) ? payload.data.results : [])
+            if (list.length === 0) return
+            let nextInterim = rt.interimText
+            for (const item of list) {
+              if (item === undefined || item === null || typeof item !== 'object') continue
+              const itemText = typeof item.text === 'string' ? item.text.trim() : ''
+              if (item.final === true) {
+                nextInterim = ''
+                rt.hasUnfinalizedText = false
+                if (itemText !== '' && rt.capturedSessionId === turnOptionsRef.current?.sessionId) {
+                  const segment = takeRealtimeSegmentStats(item)
+                  const meta = {
+                    mode: 'realtime',
+                    realtime: true,
+                    ...(rt.provider !== undefined ? { provider: rt.provider } : {}),
+                    ...(Number.isFinite(item.beginMs) ? { beginMs: item.beginMs } : {}),
+                    ...(Number.isFinite(item.endMs) ? { endMs: item.endMs } : {}),
+                    ...(segment !== undefined ? { segment } : {}),
+                  }
+                  onTextRef.current?.(itemText, meta)
+                  if (!unmountedRef.current) setError(undefined)
+                }
+                if (Number.isFinite(item.endMs)) rt.lastFinalEndMs = item.endMs
+              } else {
+                nextInterim = itemText
+                rt.hasUnfinalizedText = itemText !== ''
+              }
+            }
+            if (nextInterim !== rt.interimText) {
+              rt.interimText = nextInterim
+              syncRealtimeInterim(nextInterim)
+            }
+          }
+
+          const degradeRealtime = noticeMessage => {
+            if (rt.phase !== 'active') return
+            const deadStreamId = rt.streamId
+            rt.phase = 'fallback'
+            rt.streamId = undefined
+            rt.provider = undefined
+            rt.queue.length = 0
+            rt.queuedBytes = 0
+            rt.inFlight = false
+            rt.hasUnfinalizedText = false
+            rt.interimText = ''
+            rt.vadSegments.length = 0
+            if (rt.abortController !== undefined) {
+              try { rt.abortController.abort() } catch { /* ignore */ }
+              rt.abortController = undefined
+            }
+            abortRealtimeStream(deadStreamId)
+            syncRealtimeInterim('')
+            syncRealtimeState({ active: false })
+            if (!unmountedRef.current && epoch === startEpochRef.current && typeof noticeMessage === 'string' && noticeMessage !== '') {
+              setError(noticeMessage)
+            }
+          }
+
+          const pumpRealtime = () => {
+            if (rt.phase !== 'active' || rt.inFlight) return
+            if (rt.queuedBytes < REALTIME_CHUNK_BYTES) return
+            const streamId = rt.streamId
+            if (typeof streamId !== 'string' || streamId === '') return
+
+            const chunk = drainPcmByteQueue(rt.queue, REALTIME_MAX_SEND_BYTES)
+            if (chunk.byteLength === 0) return
+            rt.queuedBytes = Math.max(0, rt.queuedBytes - chunk.byteLength)
+            rt.inFlight = true
+            const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+            rt.abortController = controller
+            const pcmBase64 = bufferToBase64(chunk.buffer)
+
+            const runPush = (async () => {
+              try {
+                const res = await apiPost(
+                  `asr/realtime/${encodeURIComponent(streamId)}/audio`,
+                  { pcmBase64 },
+                  controller !== undefined ? { signal: controller.signal } : {},
+                )
+                if (rt.abortController === controller) rt.abortController = undefined
+                if (rt.phase !== 'active' && rt.phase !== 'finishing') return
+                if (res?.ok === false) {
+                  const reason = res.reason ?? res.error ?? '流拒绝分片'
+                  if (rt.phase === 'active') {
+                    if (isFatalRealtimeStreamError(reason)) {
+                      degradeRealtime(`实时识别流已失效（${reason}），已切回分段识别。`)
+                      return
+                    }
+                    rt.pushFailures += 1
+                    if (rt.pushFailures >= REALTIME_MAX_PUSH_FAILURES) {
+                      degradeRealtime(`实时识别连接不稳定（${reason}），已切回分段识别。`)
+                      return
+                    }
+                    if (rt.queuedBytes + chunk.byteLength > REALTIME_MAX_BACKLOG_BYTES) {
+                      degradeRealtime('实时识别待发积压超过 2 秒，已切回分段识别。')
+                      return
+                    }
+                    rt.queue.unshift(chunk)
+                    rt.queuedBytes += chunk.byteLength
+                  }
+                  return
+                }
+                rt.pushFailures = 0
+                rt.lastPushAt = voiceNowMs()
+                applyRealtimeResults(res)
+              } catch (failure) {
+                if (rt.abortController === controller) rt.abortController = undefined
+                if (controller?.signal?.aborted || failure?.name === 'AbortError') return
+                if (rt.phase !== 'active') return
+                const reason = failure instanceof Error ? failure.message : String(failure)
+                if (isFatalRealtimeStreamError(reason)) {
+                  degradeRealtime(`实时识别流已断开（${reason}），已切回分段识别。`)
+                  return
+                }
+                rt.pushFailures += 1
+                if (rt.pushFailures >= REALTIME_MAX_PUSH_FAILURES) {
+                  degradeRealtime('实时识别连续请求失败，已切回分段识别。')
+                  return
+                }
+                if (rt.queuedBytes + chunk.byteLength > REALTIME_MAX_BACKLOG_BYTES) {
+                  degradeRealtime('实时识别待发积压超过 2 秒，已切回分段识别。')
+                  return
+                }
+                rt.queue.unshift(chunk)
+                rt.queuedBytes += chunk.byteLength
+              } finally {
+                rt.inFlight = false
+                if (rt.inFlightPromise === runPush) rt.inFlightPromise = undefined
+                if (rt.phase === 'active' && rt.pushFailures === 0 && rt.queuedBytes >= REALTIME_CHUNK_BYTES) {
+                  pumpRealtime()
+                }
+              }
+            })()
+
+            rt.inFlightPromise = runPush
+          }
+
           const processFrame = (pcmFrame, rms, frameMs, frameSampleRate) => {
             if (Number.isFinite(frameSampleRate) && frameSampleRate > 0 && frameSampleRate !== state.sampleRate) {
               state.sampleRate = frameSampleRate
@@ -1202,13 +1749,18 @@
             if (state.wasEchoGuard && !echoGuard) {
               // echoGuard 从 true → false：立刻丢弃残余扬声器回声尾巴、预卷缓冲与停顿基线！
               purgeAsrEchoState(state)
+              rt.openingPcmChunks.length = 0
+              rt.openingBytes = 0
+              rt.queue.length = 0
+              rt.queuedBytes = 0
+              rt.vadSegments.length = 0
             }
             state.wasEchoGuard = echoGuard
 
             const vadSnap = state.vad.update(rms, frameMs, echoGuard)
             const speaking = vadSnap.speaking
 
-            const now = performance.now()
+            const now = voiceNowMs()
             const roundedFloor = Math.round(vadSnap.noiseFloor * 10000) / 10000
             const firstCalibSync = vadSnap.calibrated && !state.noiseCalibratedSynced
             if (
@@ -1249,7 +1801,10 @@
               const silenceMs = Number.isFinite(turn?.silenceMs) ? turn.silenceMs : TURN_END_SILENCE_MS
               const longSilenceMs = Number.isFinite(turn?.longSilenceMs) ? turn.longSilenceMs : LONG_SILENCE_MS
               if (turn?.judge === true) {
-                if (!state.turnEndFired && state.sawVoice && pendingRef.current === 0 && silentFor >= silenceMs) {
+                const rtHold = rt.phase === 'active'
+                  && (rt.inFlight || rt.hasUnfinalizedText)
+                  && silentFor < silenceMs + 1000
+                if (!state.turnEndFired && state.sawVoice && pendingRef.current === 0 && !rtHold && silentFor >= silenceMs) {
                   state.turnEndFired = true
                   turnOptionsRef.current?.onTurnEnd?.({ silentFor: Math.round(silentFor) })
                 }
@@ -1265,7 +1820,45 @@
             // echoGuard 期间严禁积攒扬声器回声帧、污染预卷环形缓冲或跨轮停顿基线 lastEndAt。
             if (echoGuard) {
               if (state.chunks.length > 0 || state.speech || state.preRoll.size > 0) purgeAsrEchoState(state)
+              if (rt.phase === 'opening') {
+                rt.openingPcmChunks.length = 0
+                rt.openingBytes = 0
+              } else if (rt.phase === 'active') {
+                rt.queue.length = 0
+                rt.queuedBytes = 0
+                if (!rt.inFlight && rt.lastPushAt > 0 && now - rt.lastPushAt >= REALTIME_ECHO_KEEPALIVE_MS) {
+                  const keepalive = new Uint8Array(REALTIME_CHUNK_BYTES)
+                  rt.queue.push(keepalive)
+                  rt.queuedBytes += keepalive.byteLength
+                  pumpRealtime()
+                }
+              }
               return
+            }
+
+            if (rt.phase === 'opening' || rt.phase === 'active') {
+              const pcm16k = state.sampleRate === REALTIME_PCM_RATE
+                ? pcmFrame
+                : resampleTo16k(pcmFrame, state.sampleRate)
+              const pcmBytes = float32ToPcm16Le(pcm16k)
+              if (pcmBytes.byteLength > 0) {
+                if (rt.phase === 'opening') {
+                  rt.openingPcmChunks.push(pcmBytes)
+                  rt.openingBytes += pcmBytes.byteLength
+                  while (rt.openingBytes > REALTIME_MAX_BACKLOG_BYTES && rt.openingPcmChunks.length > 0) {
+                    const dropped = rt.openingPcmChunks.shift()
+                    rt.openingBytes -= dropped.byteLength
+                  }
+                } else {
+                  rt.queue.push(pcmBytes)
+                  rt.queuedBytes += pcmBytes.byteLength
+                  if (rt.queuedBytes > REALTIME_MAX_BACKLOG_BYTES) {
+                    degradeRealtime('实时识别待发积压超过 2 秒，已切回分段识别。')
+                  } else if (!rt.inFlight && rt.queuedBytes >= REALTIME_CHUNK_BYTES) {
+                    pumpRealtime()
+                  }
+                }
+              }
             }
 
             if (speaking && !state.speech) {
@@ -1308,7 +1901,14 @@
             state.speech = false
             state.lastEndAt = now
             if (stats.speechMs >= ASR_MIN_SEGMENT_MS) {
-              void flush(merged, state.sampleRate, stats)
+              if (rt.phase === 'active') {
+                // 实时模式下不再上传分段 WAV 转写，仅保留本地语流片段测量供 final 结果合并。
+                if (rt.vadSegments.length < 16) rt.vadSegments.push(stats)
+              } else if (rt.phase === 'opening') {
+                rt.deferredSegments.push({ samples: merged, sampleRate: state.sampleRate, stats })
+              } else {
+                void flush(merged, state.sampleRate, stats)
+              }
             }
           }
 
@@ -1340,7 +1940,7 @@
           source.connect(processor)
           processor.connect(sink)
           sink.connect(context.destination)
-          sessionRef.current = {
+          const currentSession = {
             context,
             source,
             processor,
@@ -1349,9 +1949,99 @@
             stream,
             ownsStream,
             state,
+            rt,
+            applyRealtimeResults,
           }
+          sessionRef.current = currentSession
+          syncRealtimeInterim('')
+          syncRealtimeState({ active: false })
           setActive(true)
           setError(undefined)
+
+          if (wantRealtime) {
+            const openController = typeof AbortController === 'function' ? new AbortController() : undefined
+            rt.abortController = openController
+            void (async () => {
+              try {
+                const openRes = await apiPost(
+                  'asr/realtime/open',
+                  {
+                    ...(rt.capturedSessionId !== undefined ? { sessionId: rt.capturedSessionId } : {}),
+                    language: rt.capturedLanguage,
+                  },
+                  openController !== undefined ? { signal: openController.signal } : {},
+                )
+                if (rt.abortController === openController) rt.abortController = undefined
+                const streamId = typeof openRes?.streamId === 'string' ? openRes.streamId.trim() : ''
+                const openedOk = openRes?.ok !== false && streamId !== ''
+                if (
+                  unmountedRef.current
+                  || epoch !== startEpochRef.current
+                  || sessionRef.current !== currentSession
+                  || rt.phase !== 'opening'
+                ) {
+                  if (openedOk) abortRealtimeStream(streamId)
+                  return
+                }
+                if (!openedOk) {
+                  // open 阶段返回 ok:false（不支持/未配置百炼）：静默回落分段识别，不报错、不丢帧。
+                  rt.phase = 'fallback'
+                  rt.openingPcmChunks.length = 0
+                  rt.openingBytes = 0
+                  const deferred = rt.deferredSegments.splice(0)
+                  for (const seg of deferred) {
+                    void flush(seg.samples, seg.sampleRate, seg.stats)
+                  }
+                  syncRealtimeState({ active: false })
+                  return
+                }
+                rt.phase = 'active'
+                rt.streamId = streamId
+                rt.provider = typeof openRes?.provider === 'string' && openRes.provider.trim() !== ''
+                  ? openRes.provider.trim()
+                  : undefined
+                rt.lastPushAt = voiceNowMs()
+                rt.deferredSegments.length = 0
+                if (rt.openingPcmChunks.length > 0) {
+                  for (const pcmChunk of rt.openingPcmChunks) {
+                    rt.queue.push(pcmChunk)
+                    rt.queuedBytes += pcmChunk.byteLength
+                  }
+                  rt.openingPcmChunks.length = 0
+                  rt.openingBytes = 0
+                }
+                syncRealtimeState({
+                  active: true,
+                  ...(rt.provider !== undefined ? { provider: rt.provider } : {}),
+                })
+                if (rt.queuedBytes > REALTIME_MAX_BACKLOG_BYTES) {
+                  degradeRealtime('实时识别待发积压超过 2 秒，已切回分段识别。')
+                } else if (rt.queuedBytes >= REALTIME_CHUNK_BYTES) {
+                  pumpRealtime()
+                }
+              } catch {
+                if (rt.abortController === openController) rt.abortController = undefined
+                if (
+                  unmountedRef.current
+                  || epoch !== startEpochRef.current
+                  || sessionRef.current !== currentSession
+                  || rt.phase !== 'opening'
+                ) {
+                  return
+                }
+                // Gate 3 接线前 HTTP 404/400 或不支持实时流：静默回落现有分段识别。
+                rt.phase = 'fallback'
+                rt.openingPcmChunks.length = 0
+                rt.openingBytes = 0
+                const deferred = rt.deferredSegments.splice(0)
+                for (const seg of deferred) {
+                  void flush(seg.samples, seg.sampleRate, seg.stats)
+                }
+                syncRealtimeState({ active: false })
+              }
+            })()
+          }
+
           return true
         } catch (failure) {
           if (acquiredOwnStream !== undefined) {
@@ -1363,11 +2053,62 @@
         } finally {
           startingRef.current = false
         }
-      }, [flush, supported])
+      }, [abortRealtimeStream, flush, language, supported, syncRealtimeInterim, syncRealtimeState])
 
-      useEffect(() => () => stop(), [stop])
+      useEffect(() => {
+        unmountedRef.current = false
+        return () => {
+          unmountedRef.current = true
+          startEpochRef.current += 1
+          startingRef.current = false
+          const session = sessionRef.current
+          sessionRef.current = undefined
+          if (session === undefined) return
+          if (session.rt !== undefined) {
+            const activeStreamId = session.rt.streamId
+            session.rt.phase = 'closed'
+            session.rt.streamId = undefined
+            session.rt.queue.length = 0
+            session.rt.queuedBytes = 0
+            if (session.rt.abortController !== undefined) {
+              try { session.rt.abortController.abort() } catch { /* ignore */ }
+              session.rt.abortController = undefined
+            }
+            abortRealtimeStream(activeStreamId)
+          }
+          if (session.captureMode === 'worklet' && session.processor?.port !== undefined) {
+            try {
+              session.processor.port.onmessage = null
+              session.processor.port.postMessage({ type: 'stop' })
+            } catch { /* ignore */ }
+          } else if (session.processor !== undefined) {
+            try { session.processor['onaudioprocess'] = null } catch { /* ignore */ }
+          }
+          try { session.processor.disconnect() } catch { /* ignore */ }
+          try { session.source.disconnect() } catch { /* ignore */ }
+          try { session.sink.disconnect() } catch { /* ignore */ }
+          if (session.ownsStream) {
+            try { session.stream.getTracks().forEach(track => track.stop()) } catch { /* ignore */ }
+            mediaRegistry.streams.delete(session.stream)
+          }
+          try { session.context.close() } catch { /* ignore */ }
+          session.state.chunks = []
+          session.state.preRoll?.clear()
+        }
+      }, [abortRealtimeStream])
 
-      return { supported, active, error, pending, timing, noiseFloor, start, stop, interim: pending > 0 ? '正在转写…' : '' }
+      return {
+        supported,
+        active,
+        error,
+        pending,
+        timing,
+        noiseFloor,
+        realtime,
+        start,
+        stop,
+        interim: realtime.active ? realtimeInterim : (pending > 0 ? '正在转写…' : ''),
+      }
     }
 
 
