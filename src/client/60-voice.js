@@ -124,34 +124,6 @@
     }
 
     /**
-     * 共用的 AudioContext。
-     *
-     * **为什么是共用的。** 浏览器的规则是「没有用户手势就没有跑起来的音频上下文」：
-     * 手势里建的那个是 `running`，之后（比如助手的回复到了才播报）再建一个只会
-     * 是 `suspended`。
-     *
-     * 这对口型是**要害**：`createMediaElementSource` 会把这个 `<audio>` 的输出
-     * **接管**进音频图——上下文没跑起来，声音就没有了。所以：
-     *
-     *   1. 只在 `unlockAudio()`（第一次用户手势）里建它；
-     *   2. 接分析器之前先看 `state === 'running'`；
-     *   3. 不 running 就**不接**（降级成无口型），绝不为了口型把声音弄没。
-     */
-    let sharedAudioContext
-    function audioGraphContext() {
-      if (typeof window === 'undefined') return undefined
-      if (sharedAudioContext !== undefined) return sharedAudioContext
-      const Ctor = window.AudioContext ?? window.webkitAudioContext
-      if (Ctor === undefined) return undefined
-      try {
-        sharedAudioContext = new Ctor()
-      } catch {
-        return undefined
-      }
-      return sharedAudioContext
-    }
-
-    /**
      * 在第一次用户手势里解锁音频。
      *
      * **为什么必须做。** 服务端合成返回的是音频字节，播放走 `new Audio()`；
@@ -208,6 +180,9 @@
       const activeUrlsRef = useRef(new Set())
       /** 悬挂中的单句播放 Promise 结算器，stop() 时主动唤醒防止协程悬挂。 */
       const pendingResolveRef = useRef(undefined)
+      /** 流式 `/tts/stream` 在途请求的取消控制器与 MSE 资源清理器。 */
+      const streamAbortRef = useRef(undefined)
+      const mediaSourceCleanupRef = useRef(undefined)
 
       const levelRef = useRef(0)
       const analyserRef = useRef(undefined)
@@ -216,31 +191,46 @@
         cacheRef.current.clear()
       }, [status?.provider, status?.model, status?.voice])
 
+      /** 获取或惰性初始化播报 `<audio>` 元素（供双声道录制混音器挂接右声道）。 */
+      const getAudioElement = useCallback(() => {
+        if (typeof Audio !== 'function') return audioRef.current
+        const el = audioRef.current ?? (audioRef.current = new Audio())
+        notifyMixersOfTtsAudio(el)
+        return el
+      }, [])
+
       /** 把播报用的 `<audio>` 接进音频图，且每次播放前确保 suspended 的上下文被唤醒。 */
       const attachAnalyser = useCallback(async audio => {
+        notifyMixersOfTtsAudio(audio)
         const context = audioGraphContext()
         if (context === undefined) return undefined
         if (context.state === 'suspended') {
           try { await context.resume() } catch { /* 唤醒失败则不接管或保持现状 */ }
         }
-        if (analyserRef.current !== undefined) {
+        if (analyserRef.current !== undefined && analyserRef.current.audio === audio) {
           if (analyserRef.current.context.state === 'suspended') {
             try { await analyserRef.current.context.resume() } catch { /* ignore */ }
           }
+          notifyMixersOfTtsAudio(audio)
           return analyserRef.current
         }
-        if (context.state !== 'running') {
+        const mediaEntry = ensureMediaElementSource(context, audio)
+        if (mediaEntry === undefined) {
           return undefined
         }
         try {
-          const source = context.createMediaElementSource(audio)
           const analyser = context.createAnalyser()
           analyser.fftSize = 1024
           analyser.smoothingTimeConstant = 0
-          source.connect(analyser)
-          // ★ 少了这一行，面试官就没有声音。
-          source.connect(context.destination)
-          analyserRef.current = { context, source, analyser, buffer: new Float32Array(analyser.fftSize) }
+          mediaEntry.source.connect(analyser)
+          notifyMixersOfTtsAudio(audio)
+          analyserRef.current = {
+            context,
+            audio,
+            source: mediaEntry.source,
+            analyser,
+            buffer: new Float32Array(analyser.fftSize),
+          }
           return analyserRef.current
         } catch {
           return undefined
@@ -293,6 +283,15 @@
       const stop = useCallback(() => {
         generationRef.current += 1
         quieten()
+        if (streamAbortRef.current !== undefined) {
+          try { streamAbortRef.current.abort() } catch { /* 已中止 */ }
+          streamAbortRef.current = undefined
+        }
+        if (mediaSourceCleanupRef.current !== undefined) {
+          const cleanupMse = mediaSourceCleanupRef.current
+          mediaSourceCleanupRef.current = undefined
+          try { cleanupMse() } catch { /* ignore */ }
+        }
         revokeAllUrls()
         const settle = pendingResolveRef.current
         pendingResolveRef.current = undefined
@@ -428,7 +427,323 @@
       }, [quieten])
 
       /**
-       * 播报：**受控并发（≤2 句预取）的逐句流水线**。
+       * 尝试走服务端流式合成端点 `/interviewer/api/tts/stream`：
+       * - 当响应 HTTP 200 且 `Content-Type` 为 `audio/*` 时：优先用 `MediaSource`（MSE）边收边播，
+       *   格式不受 MSE 支持时走快速二进制 `Blob` 流播放；
+       * - 当响应为 `404` / 非 200 / 非 `audio/*` JSON 时：静默返回 `'fallback'`，不设置误导性的错误提示，
+       *   无缝回退到既有 `apiPost('tts/speak')` 分句并发流水线（确保 Gate 2 接线前后均 100% 绿灯）。
+       *
+       * @returns {Promise<'played'|'fallback'|'cancelled'>}
+       */
+      const trySpeakStream = useCallback(async (line, rate, generation, audio) => {
+        if (typeof fetch !== 'function') return 'fallback'
+        const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+        streamAbortRef.current = controller
+        let response
+        try {
+          response = await fetch(`${API}/tts/stream`, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+              text: line,
+              rate,
+              ...(config?.ttsVoice ? { voice: config.ttsVoice } : {}),
+            }),
+            ...(controller !== undefined ? { signal: controller.signal } : {}),
+          })
+        } catch {
+          if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+          return generation === generationRef.current ? 'fallback' : 'cancelled'
+        }
+
+        if (generation !== generationRef.current) {
+          if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+          try { response?.body?.cancel?.() } catch { /* ignore */ }
+          return 'cancelled'
+        }
+
+        const contentType = String(response?.headers?.get?.('content-type') ?? '').toLowerCase()
+        if (response?.status !== 200 || !contentType.startsWith('audio/')) {
+          if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+          try { response?.body?.cancel?.() } catch { /* ignore */ }
+          return 'fallback'
+        }
+
+        const mimeType = contentType.split(';')[0].trim() || 'audio/mpeg'
+        const hasReader = response.body !== undefined
+          && response.body !== null
+          && typeof response.body.getReader === 'function'
+        const MseCtor = typeof window !== 'undefined' ? window.MediaSource : undefined
+        let mseMime = ''
+        if (hasReader && typeof MseCtor === 'function' && typeof MseCtor.isTypeSupported === 'function') {
+          const candidates = mimeType === 'audio/mp3'
+            ? ['audio/mpeg', contentType]
+            : [contentType, mimeType]
+          for (const candidate of candidates) {
+            if (candidate !== '' && MseCtor.isTypeSupported(candidate)) {
+              mseMime = candidate
+              break
+            }
+          }
+        }
+
+        // ── 路径 A：MSE（MediaSource）低延迟边收边播 ─────────────────────
+        if (mseMime !== '') {
+          const reader = response.body.getReader()
+          let firstChunk
+          try {
+            while (generation === generationRef.current) {
+              const step = await reader.read()
+              if (step.done) break
+              if (step.value !== undefined && step.value.byteLength > 0) {
+                firstChunk = step.value
+                break
+              }
+            }
+          } catch {
+            try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+            if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+            return generation === generationRef.current ? 'fallback' : 'cancelled'
+          }
+
+          if (generation !== generationRef.current) {
+            try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+            if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+            return 'cancelled'
+          }
+          if (firstChunk === undefined) {
+            if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+            return 'fallback'
+          }
+
+          await attachAnalyser(audio)
+          if (generation !== generationRef.current) {
+            try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+            if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+            return 'cancelled'
+          }
+
+          const mediaSource = new MseCtor()
+          const mseUrl = URL.createObjectURL(mediaSource)
+          activeUrlsRef.current.add(mseUrl)
+          let playStarted = false
+          let playBlocked = false
+          let sourceFailed = false
+
+          const outcome = await new Promise(resolve => {
+            let settled = false
+            const finish = statusResult => {
+              if (settled) return
+              settled = true
+              audio.onended = null
+              audio.onerror = null
+              if (pendingResolveRef.current === cancelStream) pendingResolveRef.current = undefined
+              if (mediaSourceCleanupRef.current === cancelStream) mediaSourceCleanupRef.current = undefined
+              try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+              resolve(statusResult)
+            }
+            const cancelStream = () => finish('cancelled')
+            pendingResolveRef.current = cancelStream
+            mediaSourceCleanupRef.current = cancelStream
+
+            audio.onended = () => finish('ended')
+            audio.onerror = () => finish('error')
+
+            mediaSource.addEventListener('sourceopen', () => {
+              if (settled || generation !== generationRef.current) {
+                finish('cancelled')
+                return
+              }
+              let sourceBuffer
+              try {
+                sourceBuffer = mediaSource.addSourceBuffer(mseMime)
+              } catch {
+                sourceFailed = true
+                finish('error')
+                return
+              }
+
+              const queue = [firstChunk]
+              let readerDone = false
+
+              const pumpMse = () => {
+                if (settled || sourceBuffer.updating || mediaSource.readyState !== 'open') return
+                if (queue.length > 0) {
+                  const chunk = queue.shift()
+                  try {
+                    sourceBuffer.appendBuffer(chunk)
+                  } catch {
+                    sourceFailed = true
+                    finish('error')
+                  }
+                } else if (readerDone) {
+                  try {
+                    if (mediaSource.readyState === 'open') mediaSource.endOfStream()
+                  } catch { /* ignore */ }
+                }
+              }
+
+              sourceBuffer.addEventListener('updateend', () => {
+                if (settled || generation !== generationRef.current) return
+                if (!playStarted) {
+                  playStarted = true
+                  setLoading(false)
+                  setSpeaking(true)
+                  Promise.resolve(audio.play()).catch(() => {
+                    playBlocked = true
+                    finish('blocked')
+                  })
+                }
+                pumpMse()
+              })
+
+              sourceBuffer.addEventListener('error', () => {
+                sourceFailed = true
+                finish('error')
+              })
+
+              pumpMse()
+
+              ;(async () => {
+                try {
+                  while (!settled && generation === generationRef.current) {
+                    const next = await reader.read()
+                    if (next.done) {
+                      readerDone = true
+                      pumpMse()
+                      return
+                    }
+                    if (next.value !== undefined && next.value.byteLength > 0) {
+                      queue.push(next.value)
+                      pumpMse()
+                    }
+                  }
+                } catch {
+                  if (!settled && generation === generationRef.current) {
+                    readerDone = true
+                    pumpMse()
+                  }
+                }
+              })()
+            }, { once: true })
+
+            audio.src = mseUrl
+          })
+
+          if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+          revokeOneUrl(mseUrl)
+
+          if (generation !== generationRef.current || outcome === 'cancelled') return 'cancelled'
+          if (outcome === 'blocked' || playBlocked) {
+            generationRef.current += 1
+            setNotice('浏览器拦下了自动播放，已改用系统音色。')
+            speakBrowser(line, rate)
+            return 'played'
+          }
+          if (outcome === 'error' || sourceFailed) {
+            if (!playStarted) return 'fallback'
+            setNotice('流式音频中断，已改用浏览器音色播报。')
+            speakBrowser(line, rate)
+            return 'played'
+          }
+          quieten()
+          setLoading(false)
+          setSpeaking(false)
+          return 'played'
+        }
+
+        // ── 路径 B：二进制流收集 Blob 播放（WAV/OGG 或无 MSE 环境）────────
+        const chunks = []
+        let totalBytes = 0
+        try {
+          if (hasReader) {
+            const reader = response.body.getReader()
+            while (generation === generationRef.current) {
+              const step = await reader.read()
+              if (step.done) break
+              if (step.value !== undefined && step.value.byteLength > 0) {
+                chunks.push(step.value)
+                totalBytes += step.value.byteLength
+              }
+            }
+            if (generation !== generationRef.current) {
+              try { reader.cancel().catch(() => {}) } catch { /* ignore */ }
+              if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+              return 'cancelled'
+            }
+          } else if (typeof response.arrayBuffer === 'function') {
+            const raw = new Uint8Array(await response.arrayBuffer())
+            if (raw.byteLength > 0) {
+              chunks.push(raw)
+              totalBytes = raw.byteLength
+            }
+          }
+        } catch {
+          if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+          return generation === generationRef.current ? 'fallback' : 'cancelled'
+        }
+
+        if (streamAbortRef.current === controller) streamAbortRef.current = undefined
+        if (generation !== generationRef.current) return 'cancelled'
+        if (totalBytes === 0) return 'fallback'
+
+        const url = URL.createObjectURL(new Blob(chunks, { type: mimeType }))
+        activeUrlsRef.current.add(url)
+        await attachAnalyser(audio)
+        if (generation !== generationRef.current) {
+          revokeOneUrl(url)
+          return 'cancelled'
+        }
+        setLoading(false)
+        setSpeaking(true)
+        audio.src = url
+        let playBlocked = false
+        try {
+          await audio.play()
+        } catch {
+          playBlocked = true
+        }
+        if (playBlocked) {
+          revokeOneUrl(url)
+          if (generation === generationRef.current) {
+            generationRef.current += 1
+            setNotice('浏览器拦下了自动播放，已改用系统音色。')
+            speakBrowser(line, rate)
+          }
+          return 'played'
+        }
+        const decodeFailed = await new Promise(resolve => {
+          let done = false
+          const finish = failed => {
+            if (done) return
+            done = true
+            audio.onended = null
+            audio.onerror = null
+            if (pendingResolveRef.current === cancelAudio) pendingResolveRef.current = undefined
+            resolve(failed)
+          }
+          const cancelAudio = () => finish(false)
+          pendingResolveRef.current = cancelAudio
+          audio.onended = () => finish(false)
+          audio.onerror = () => finish(true)
+        })
+        revokeOneUrl(url)
+        if (decodeFailed && generation === generationRef.current) {
+          setNotice('音频解码失败，已改用浏览器音色播报。')
+          speakBrowser(line, rate)
+          return 'played'
+        }
+        if (generation === generationRef.current) {
+          quieten()
+          setLoading(false)
+          setSpeaking(false)
+        }
+        return 'played'
+      }, [config?.ttsVoice, attachAnalyser, quieten, revokeOneUrl, speakBrowser])
+
+      /**
+       * 播报：**优先尝试流式音频端点，不可用时无缝回落受控并发（≤2 句预取）的逐句流水线**。
        */
       const speak = useCallback(async (text, options = {}) => {
         const line = String(text ?? '').trim()
@@ -439,12 +754,22 @@
 
         if (status?.mode !== 'server') return speakBrowser(line, rate)
 
+        const audio = audioRef.current ?? (audioRef.current = new Audio())
+        notifyMixersOfTtsAudio(audio)
+        setLoading(true)
+
+        if (config?.ttsStreaming !== false && options?.streaming !== false && status?.streaming !== false) {
+          const streamResult = await trySpeakStream(line, rate, generation, audio)
+          if (streamResult === 'played' || streamResult === 'cancelled') {
+            return true
+          }
+          if (generation !== generationRef.current) return true
+        }
+
         const sentences = splitSentences(line)
         const chunks = sentences.length === 0 ? [line] : sentences
         /** 按句序存放 objectURL；undefined = 还没好，null = 这句合成失败。 */
         const parts = new Array(chunks.length)
-        const audio = audioRef.current ?? (audioRef.current = new Audio())
-        setLoading(true)
         let cursor = 0
         let pumping = false
 
@@ -551,9 +876,9 @@
           void prefetchWorker()
         }
         return true
-      }, [status?.mode, config?.ttsRate, fetchClip, speakBrowser, speakBrowserSingle, stop, attachAnalyser, quieten, revokeOneUrl, revokeAllUrls])
+      }, [status?.mode, status?.streaming, config?.ttsRate, config?.ttsStreaming, trySpeakStream, fetchClip, speakBrowser, speakBrowserSingle, stop, attachAnalyser, quieten, revokeOneUrl, revokeAllUrls])
 
-      return { speak, stop, speaking, loading, notice, readLevel, supported: typeof window !== 'undefined' }
+      return { speak, stop, speaking, loading, notice, readLevel, getAudioElement, supported: typeof window !== 'undefined' }
     }
 
     /**
@@ -591,7 +916,7 @@
      */
     const ASR_SILENCE_MS = 450
     const ASR_MAX_SEGMENT_MS = 6000
-    const ASR_MIN_SEGMENT_MS = 350
+    const ASR_MIN_SEGMENT_MS = 220
     const ASR_RMS_THRESHOLD = 0.012
     const TURN_END_SILENCE_MS = 2000
     const LONG_SILENCE_MS = 20000
@@ -613,7 +938,7 @@
       return resampleFloat32(samples, sampleRate, 16000)
     }
 
-    /** 清空 VAD 分段缓冲区中的扬声器回声尾巴与跨轮停顿基线。 */
+    /** 清空 VAD 分段缓冲区、250ms 预卷环形缓冲中的扬声器回声尾巴与跨轮停顿基线。 */
     function purgeAsrEchoState(state) {
       state.chunks = []
       state.speech = false
@@ -624,10 +949,12 @@
       state.energySum = 0
       state.energySq = 0
       state.energyCount = 0
+      state.preRoll?.clear()
+      state.vad?.resetSpeech()
     }
 
     /**
-     * 麦克风分段识别。
+     * 麦克风分段识别（AudioWorklet 20ms 帧优先 + ScriptProcessorNode 1024 降级 + 自适应迟滞 VAD + 250ms 预卷）。
      *
      * @param {(text: string, meta: {mode: string}) => void} onText
      * @param {{language?: string, stream?: MediaStream, sessionId?: string, turnEnd?: object}} [options]
@@ -639,6 +966,10 @@
       const [pending, setPending] = useState(0)
       /** 上一段的「音频秒数 / 推理秒数」：准实时够不够，看这个数字。 */
       const [timing, setTiming] = useState(undefined)
+      /** 自适应环境底噪只读指标（低频节流同步，供诊断面板展示，开麦空闲 0 重渲染）。 */
+      const [noiseFloor, setNoiseFloor] = useState(VAD_NOISE_FLOOR_INIT)
+      const committedNoiseFloorRef = useRef(VAD_NOISE_FLOOR_INIT)
+      const lastNoiseSyncAtRef = useRef(0)
       const sessionRef = useRef(undefined)
       const startingRef = useRef(false)
       const startEpochRef = useRef(0)
@@ -735,13 +1066,21 @@
       }
 
       const stop = useCallback(() => {
-        // 递增 startEpochRef 以取消仍在等待 getUserMedia 的并发 start()。
+        // 递增 startEpochRef 以取消仍在等待 getUserMedia 或 ensureCaptureWorklet 的并发 start()。
         startEpochRef.current += 1
         startingRef.current = false
         const session = sessionRef.current
         if (session === undefined) {
           setActive(false)
           return
+        }
+        if (session.captureMode === 'worklet' && session.processor?.port !== undefined) {
+          try {
+            session.processor.port.onmessage = null
+            session.processor.port.postMessage({ type: 'stop' })
+          } catch { /* 已停止 */ }
+        } else if (session.processor !== undefined) {
+          try { session.processor['onaudioprocess'] = null } catch { /* ignore */ }
         }
         try { session.processor.disconnect() } catch { /* 已断开 */ }
         try { session.source.disconnect() } catch { /* 已断开 */ }
@@ -750,16 +1089,21 @@
           try { session.stream.getTracks().forEach(track => track.stop()) } catch { /* 已停止 */ }
           mediaRegistry.streams.delete(session.stream)
         }
-        const rate = session.context.sampleRate
+        const rate = session.state.sampleRate || session.context.sampleRate
         try { session.context.close() } catch { /* 已关闭 */ }
         // 停止时仅在非 echoGuard 期间把最后一段说完的话送去转写，不丢尾句且不漏回声。
         const echoGuard = session.state.wasEchoGuard === true || turnOptionsRef.current?.turnEnd?.echoGuard === true
         if (!echoGuard && session.state.chunks.length > 0) {
           const tail = mergeChunks(session.state.chunks)
+          const tailStats = statsOf(session.state)
           session.state.chunks = []
-          if ((tail.length / rate) * 1000 >= ASR_MIN_SEGMENT_MS) void flush(tail, rate, statsOf(session.state))
+          session.state.preRoll?.clear()
+          if (tailStats.speechMs >= ASR_MIN_SEGMENT_MS && (tail.length / rate) * 1000 >= ASR_MIN_SEGMENT_MS) {
+            void flush(tail, rate, tailStats)
+          }
         } else {
           session.state.chunks = []
+          session.state.preRoll?.clear()
         }
         sessionRef.current = undefined
         setActive(false)
@@ -808,12 +1152,31 @@
           } catch {
             context = new Ctor()
           }
+          if (context.state === 'suspended' && typeof context.resume === 'function') {
+            try { Promise.resolve(context.resume()).catch(() => {}) } catch { /* ignore */ }
+          }
+
+          const capture = await ensureCaptureWorklet(context)
+          if (epoch !== startEpochRef.current) {
+            try { capture.processor.disconnect() } catch { /* ignore */ }
+            try { context.close() } catch { /* ignore */ }
+            if (ownsStream) {
+              try { stream.getTracks().forEach(track => track.stop()) } catch { /* ignore */ }
+              mediaRegistry.streams.delete(stream)
+            }
+            return false
+          }
+
           const source = context.createMediaStreamSource(stream)
-          const processor = context.createScriptProcessor(4096, 1, 1)
+          const processor = capture.processor
           const sink = context.createGain()
           sink.gain.value = 0
-          /** 一段的测量状态；每次切段后清零。 */
+          /** 一段的测量状态；每次切段后清零（含自适应迟滞 VAD 与 250ms 预卷环形缓冲）。 */
           const state = {
+            sampleRate: capture.sampleRate,
+            vad: createAdaptiveVad(committedNoiseFloorRef.current),
+            preRoll: createPreRollBuffer(capture.sampleRate, ASR_PREROLL_MS),
+            noiseCalibratedSynced: false,
             chunks: [], speech: false,
             speechMs: 0, silenceMs: 0, pendingGapMs: 0, lastEndAt: undefined,
             energySum: 0, energySq: 0, energyCount: 0,
@@ -828,23 +1191,38 @@
             longSilenceFired: false,
           }
 
-          processor.onaudioprocess = event => {
-            const input = event.inputBuffer.getChannelData(0)
-            let sum = 0
-            for (let index = 0; index < input.length; index += 1) sum += input[index] * input[index]
-            const rms = Math.sqrt(sum / input.length)
-            const frameMs = (input.length / context.sampleRate) * 1000
-            const speaking = rms >= ASR_RMS_THRESHOLD
+          const processFrame = (pcmFrame, rms, frameMs, frameSampleRate) => {
+            if (Number.isFinite(frameSampleRate) && frameSampleRate > 0 && frameSampleRate !== state.sampleRate) {
+              state.sampleRate = frameSampleRate
+              state.preRoll = createPreRollBuffer(frameSampleRate, ASR_PREROLL_MS)
+            }
 
             const turn = turnOptionsRef.current?.turnEnd
             const echoGuard = turn?.echoGuard === true
             if (state.wasEchoGuard && !echoGuard) {
-              // echoGuard 从 true → false：立刻丢弃残余扬声器回声尾巴并重置停顿基线！
+              // echoGuard 从 true → false：立刻丢弃残余扬声器回声尾巴、预卷缓冲与停顿基线！
               purgeAsrEchoState(state)
             }
             state.wasEchoGuard = echoGuard
 
+            const vadSnap = state.vad.update(rms, frameMs, echoGuard)
+            const speaking = vadSnap.speaking
+
             const now = performance.now()
+            const roundedFloor = Math.round(vadSnap.noiseFloor * 10000) / 10000
+            const firstCalibSync = vadSnap.calibrated && !state.noiseCalibratedSynced
+            if (
+              firstCalibSync
+              || (now - lastNoiseSyncAtRef.current >= 1500 && Math.abs(roundedFloor - committedNoiseFloorRef.current) >= 0.001)
+            ) {
+              if (firstCalibSync) state.noiseCalibratedSynced = true
+              lastNoiseSyncAtRef.current = now
+              if (roundedFloor !== committedNoiseFloorRef.current) {
+                committedNoiseFloorRef.current = roundedFloor
+                setNoiseFloor(roundedFloor)
+              }
+            }
+
             if (speaking && !echoGuard) state.lastVoiceAt = now
             const armed = turn?.armed === true
             if (armed && !state.armed) {
@@ -884,51 +1262,94 @@
               }
             }
 
-            // echoGuard 期间严禁积攒扬声器回声帧或污染跨轮停顿基线 lastEndAt。
+            // echoGuard 期间严禁积攒扬声器回声帧、污染预卷环形缓冲或跨轮停顿基线 lastEndAt。
             if (echoGuard) {
-              if (state.chunks.length > 0 || state.speech) purgeAsrEchoState(state)
+              if (state.chunks.length > 0 || state.speech || state.preRoll.size > 0) purgeAsrEchoState(state)
               return
             }
 
             if (speaking && !state.speech) {
               state.speech = true
-              state.pendingGapMs = state.lastEndAt === undefined ? 0 : Math.max(0, performance.now() - state.lastEndAt)
+              state.pendingGapMs = state.lastEndAt === undefined ? 0 : Math.max(0, now - state.lastEndAt)
+              // 开口触发沿：立即把前 250ms 环形预卷音频头拼入本段开头，防止吞字首与短词截断。
+              const preRollHead = state.preRoll.drain()
+              state.chunks = preRollHead.length > 0 ? [preRollHead] : []
               state.speechMs = 0
               state.silenceMs = 0
               state.energySum = 0
               state.energySq = 0
               state.energyCount = 0
             }
-            if (!state.speech) return
+            if (!state.speech) {
+              state.preRoll.push(pcmFrame)
+              return
+            }
 
-            state.chunks.push(new Float32Array(input))
+            state.chunks.push(pcmFrame)
             if (speaking) {
+              state.preRoll.clear()
               state.speechMs += frameMs
               state.energySum += rms
               state.energySq += rms * rms
               state.energyCount += 1
               state.silenceMs = 0
             } else {
+              state.preRoll.push(pcmFrame)
               state.silenceMs += frameMs
             }
 
             const done = state.silenceMs >= ASR_SILENCE_MS
               || state.speechMs + state.silenceMs >= ASR_MAX_SEGMENT_MS
             if (!done) return
+            if (state.silenceMs < ASR_PREROLL_MS) state.preRoll.clear()
             const merged = mergeChunks(state.chunks)
             const stats = statsOf(state)
             state.chunks = []
             state.speech = false
-            state.lastEndAt = performance.now()
+            state.lastEndAt = now
             if (stats.speechMs >= ASR_MIN_SEGMENT_MS) {
-              void flush(merged, context.sampleRate, stats)
+              void flush(merged, state.sampleRate, stats)
+            }
+          }
+
+          if (capture.mode === 'worklet' && processor.port !== undefined) {
+            processor.port.onmessage = event => {
+              const payload = event?.data
+              if (
+                payload === undefined
+                || payload === null
+                || payload.pcm === undefined
+                || payload.pcm === null
+                || !(payload.pcm.length > 0)
+              ) {
+                return
+              }
+              processFrame(payload.pcm, payload.rms, payload.frameMs, payload.sampleRate || capture.sampleRate)
+            }
+          } else {
+            processor.onaudioprocess = event => {
+              const input = event.inputBuffer.getChannelData(0)
+              let sum = 0
+              for (let index = 0; index < input.length; index += 1) sum += input[index] * input[index]
+              const rms = Math.sqrt(sum / input.length)
+              const frameMs = (input.length / context.sampleRate) * 1000
+              processFrame(new Float32Array(input), rms, frameMs, context.sampleRate)
             }
           }
 
           source.connect(processor)
           processor.connect(sink)
           sink.connect(context.destination)
-          sessionRef.current = { context, source, processor, sink, stream, ownsStream, state }
+          sessionRef.current = {
+            context,
+            source,
+            processor,
+            captureMode: capture.mode,
+            sink,
+            stream,
+            ownsStream,
+            state,
+          }
           setActive(true)
           setError(undefined)
           return true
@@ -946,7 +1367,7 @@
 
       useEffect(() => () => stop(), [stop])
 
-      return { supported, active, error, pending, timing, start, stop, interim: pending > 0 ? '正在转写…' : '' }
+      return { supported, active, error, pending, timing, noiseFloor, start, stop, interim: pending > 0 ? '正在转写…' : '' }
     }
 
 
