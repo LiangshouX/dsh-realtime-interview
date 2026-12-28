@@ -36,6 +36,7 @@ import { registerApi } from '../src/host/api.js'
 const THRESHOLDS = {
   getStateEmpty: 30,
   getStateHeavy: 120,
+  getStateIncremental: 120,
   listSessions: 60,
   // 20 个会话的列表：p50 ~66ms，p95 在这台机器上 87–162ms 波动（目录遍历 + 杀软）。
   // 150 会把噪声判成回归；校准到 240（仍能在真实回归时拦住）。
@@ -127,6 +128,9 @@ async function main() {
   const check = process.argv.includes('--check')
   const root = await mkdtemp(join(tmpdir(), 'dsh-realtime-interview-perf-'))
   const results = []
+  const previousProfile = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = join(root, 'profile')
+  let incremental
   try {
     // ── 1. 空会话 ────────────────────────────────────────────────────────
     const light = await makeService(root, 0)
@@ -136,6 +140,10 @@ async function main() {
     const heavyRoot = join(root, 'heavy')
     const heavy = await makeService(heavyRoot, 500)
     results.push(await measure('getState（500 轮转录）', 100, async () => { await heavy.service.getState(heavy.session.id) }))
+    incremental = await measure('getState（500 轮转录 · afterSeq=490 增量切片）', 100, async () => {
+      const state = await heavy.service.getState(heavy.session.id, { afterSeq: 490 })
+      if (state.transcript.length !== 10) throw new Error('增量转录条数应为 10')
+    })
     results.push(await measure('listSessions（1 个会话）', 100, async () => { await heavy.service.listSessions() }))
 
     // ── 3. 多会话目录（20 场面试） ────────────────────────────────────────
@@ -184,12 +192,14 @@ async function main() {
       await server.close()
     }
   } finally {
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = previousProfile
     await rm(root, { recursive: true, force: true })
   }
 
   // ── 报告 ───────────────────────────────────────────────────────────────
   console.log('\n性能基线（Linux 容器；用户机是 Windows + Electron，会更慢）\n')
-  for (const result of results) {
+  for (const result of [...results.slice(0, 2), incremental, ...results.slice(2)]) {
     const size = result.bytes !== undefined ? `  响应 ${(result.bytes / 1024).toFixed(1)} KiB` : ''
     console.log(`  ${result.label.padEnd(38)} p50 ${result.p50.toFixed(2).padStart(7)} ms   p95 ${result.p95.toFixed(2).padStart(7)} ms   max ${result.max.toFixed(2).padStart(7)} ms${size}`)
   }
@@ -201,6 +211,7 @@ async function main() {
   }
   check1('getState（空会话）p95', results[0].p95, THRESHOLDS.getStateEmpty)
   check1('getState（500 轮转录）p95', results[1].p95, THRESHOLDS.getStateHeavy)
+  check1('getState（afterSeq=490）p95', incremental.p95, THRESHOLDS.getStateIncremental)
   check1('listSessions（1 个会话）p95', results[2].p95, THRESHOLDS.listSessions)
   check1('listSessions（20 个会话）p95', results[3].p95, THRESHOLDS.listSessionsMany)
   check1('appendTurn p95', results[4].p95, THRESHOLDS.appendTurn)
