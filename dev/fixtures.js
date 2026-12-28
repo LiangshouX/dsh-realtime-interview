@@ -501,9 +501,28 @@ Nginx、Prometheus / Grafana、Kubernetes`
           if (text === '') return { ok: false, kind: 'unknown', text: '', warnings: ['文件是空的'], chars: 0 }
           return { ok: true, kind: 'plain', text, warnings: [], chars: text.length }
         }
+        if (parts[0] === 'asr' && parts[1] === 'realtime') {
+          if (parts[2] === 'open') {
+            return { ok: false, reason: '预览环境使用分段识别模拟。', hint: '自动回落分段识别。' }
+          }
+          return { ok: true, results: [] }
+        }
         if (parts[0] === 'sessions') {
           if (parts.length === 1) {
-            return { session: { ...session, id: 'iv-20261117-new1', title: '新面试', status: 'draft' } }
+            const nextRound = body?.parentSessionId ? ((state.session.roundIndex ?? 1) + 1) : 1
+            return {
+              session: {
+                ...session,
+                id: 'iv-20261117-new1',
+                title: body?.parentSessionId ? `${session.title}（第 ${nextRound} 面）` : '新面试',
+                status: 'draft',
+                parentSessionId: typeof body?.parentSessionId === 'string' ? body.parentSessionId : '',
+                roundIndex: nextRound,
+                level: body?.level ?? state.session.level ?? 'senior',
+                style: body?.style ?? state.session.style ?? 'standard',
+                language: body?.language ?? state.session.language ?? 'zh',
+              },
+            }
           }
           // 生命周期动作要**真的改状态**：预览里的「开始 → 暂停 → 继续」
           // 探针靠这条链路（`dev/check-runtime.mjs`）。返回 `{ok:true}` 不动状态，
@@ -590,7 +609,28 @@ Nginx、Prometheus / Grafana、Kubernetes`
             state.session.position = position
             const title = body?.title === undefined ? text(state.session.title) : text(body.title)
             state.session.title = title === '' ? `${company} · ${position}` : title
+            if (typeof body?.level === 'string') state.session.level = body.level
+            if (typeof body?.style === 'string') state.session.style = body.style
+            if (typeof body?.language === 'string') state.session.language = body.language
+            if (body?.voicePrefs && typeof body.voicePrefs === 'object') {
+              state.session.voicePrefs = { ...(state.session.voicePrefs ?? {}), ...body.voicePrefs }
+            }
+            if (body?.agentModels && typeof body.agentModels === 'object') {
+              state.session.agentModels = { ...(state.session.agentModels ?? {}), ...body.agentModels }
+            }
             return { session: state.session }
+          }
+          if (parts[2] === 'scratchpad') {
+            const textVal = String(body?.text ?? '')
+            const langVal = String(body?.language ?? 'markdown')
+            state.scratchpad = {
+              text: textVal,
+              language: langVal,
+              updatedAt: Date.now(),
+              chars: textVal.length,
+              lines: textVal === '' ? 0 : textVal.split('\n').length,
+            }
+            return { scratchpad: state.scratchpad }
           }
           if (parts[2] === 'resume') {
             docs.resume = String(body?.text ?? '')
@@ -643,6 +683,32 @@ Nginx、Prometheus / Grafana、Kubernetes`
       if (path === '/voice/presets' || path.startsWith('/voice/presets?')) {
         return { presets }
       }
+      if (path === '/voice/voices' || path.startsWith('/voice/voices?')) {
+        return {
+          voices: [
+            { id: 'Cherry', label: '芊悦 Cherry · 温柔自然（女）', language: 'zh', gender: 'female' },
+            { id: 'Ethan', label: '晨煦 Ethan · 沉稳干练（男）', language: 'zh', gender: 'male' },
+          ],
+        }
+      }
+      if (path === '/voice/custom-voices' || path.startsWith('/voice/custom-voices?')) {
+        return { voices: [] }
+      }
+      if (path === '/voice/probe' || path.startsWith('/voice/probe?')) {
+        return { ok: configured, provider: 'dashscope', latencyMs: 42, ...(configured ? {} : { reason: '未配置密钥', hint: '在语音设置中填写密钥或改用浏览器语音。' }) }
+      }
+      if (path === '/voice/telemetry' || path.startsWith('/voice/telemetry?')) {
+        return { summary: { total: 4, successes: 4, failures: 0, successRate: 1, p50FirstByteMs: 185, p95FirstByteMs: 310 }, entries: [] }
+      }
+      if (path === '/avatars' || path.startsWith('/avatars?')) {
+        return { avatars: avatarCatalog, selected: 'interviewer' }
+      }
+      if (path === '/agent/models' || path.startsWith('/agent/models?')) {
+        return { models: [], presets: [], roles: { prepare: { model: '', source: 'host-default' }, live: { model: '', source: 'host-default' } } }
+      }
+      if (path === '/camera/diagnose' || path.startsWith('/camera/diagnose?')) {
+        return { ok: true, backend: 'browser-bridge', reason: '本机摄像头可用' }
+      }
       if (path.startsWith('/voice')) {
         return {
           ...voiceChain(configured),
@@ -660,6 +726,11 @@ Nginx、Prometheus / Grafana、Kubernetes`
             resume: docs.resume,
             jd: docs.jd,
             jdMeta: { url: 'https://jobs.example.com/position/123456/detail', sections: {}, warnings: [] },
+          }
+        }
+        if (path.endsWith('/scratchpad')) {
+          return {
+            scratchpad: state.scratchpad ?? { text: '', language: 'markdown', updatedAt: 0, chars: 0, lines: 0 },
           }
         }
         if (path === '/sessions/records') {
@@ -762,7 +833,10 @@ Nginx、Prometheus / Grafana、Kubernetes`
       if (path.startsWith('/config')) {
         return {
           asrProvider: 'auto', ttsProvider: 'auto', ttsRate: 1, ttsVoice: '',
-          recordVideo: true, recordAudio: true, jdFetchTimeoutMs: 15000,
+          recordVideo: true, recordAudio: true, autoMuxRecording: true, asrRealtime: true,
+          jdFetchTimeoutMs: 15000,
+          interviewLevel: 'senior', interviewStyle: 'standard', interviewLanguage: 'zh',
+          prepareModel: '', liveModel: '',
           // 形象：开关 + 生效的那一份 + 可选清单（LiveView 用前两个）。
           interviewerAvatar: 'on',
           interviewerStyle: 'interviewer',

@@ -86,36 +86,36 @@ const ANCHORS = [
 // | 文件 | 行号 | 内容 | 特征串 |
 // |---|---|---|---|
 // | `src/client/60-voice.js` | 134 | 音频解锁 | `function unlockAudio` |
-// | `src/client/60-voice.js` | 283 | 播报停止 | `const stop = useCallback` |
-// | `src/client/60-voice.js` | 327 | 服务端音频 base64 | `typeof result.audioBase64` |
-// | `src/client/60-voice.js` | 342 | 浏览器音色兜底 | `const speakBrowser = useCallback` |
-// | `src/client/60-voice.js` | 748 | 播报入口 | `const speak = useCallback` |
-// | `src/client/60-voice.js` | 197 | 播报音频元素 | `audioRef.current = new Audio()` |
-// | `src/client/60-voice.js` | 1136 | ASR 麦克风（回声消除已补） | `echoCancellation: true, noiseSuppression: true` |
-// | `src/client/60-voice.js` | 203 | 播报音频接分析器（口型） | `const attachAnalyser = useCallback` |
-// | `src/client/60-voice.js` | 243 | 非响应式音量通道 | `const readLevel = useCallback` |
-// | `src/client/60-voice.js` | 1330 | ASR 帧回调 | `processor.onaudioprocess` |
-// | `src/client/60-voice.js` | 1334 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
+// | `src/client/60-voice.js` | 354 | 播报停止 | `const stop = useCallback` |
+// | `src/client/60-voice.js` | 405 | 服务端音频 base64 | `typeof result.audioBase64` |
+// | `src/client/60-voice.js` | 431 | 浏览器音色兜底 | `const speakBrowser = useCallback` |
+// | `src/client/60-voice.js` | 892 | 播报入口 | `const speak = useCallback` |
+// | `src/client/60-voice.js` | 247 | 播报音频元素 | `audioRef.current = new Audio()` |
+// | `src/client/60-voice.js` | 1488 | ASR 麦克风（回声消除已补） | `echoCancellation: true, noiseSuppression: true` |
+// | `src/client/60-voice.js` | 253 | 播报音频接分析器（口型） | `const attachAnalyser = useCallback` |
+// | `src/client/60-voice.js` | 293 | 非响应式音量通道 | `const readLevel = useCallback` |
+// | `src/client/60-voice.js` | 1930 | ASR 帧回调 | `processor.onaudioprocess` |
+// | `src/client/60-voice.js` | 1934 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
 // | `src/client/61-avatar.js` | 41 | 运行时按需加载 | `function loadAvatarRuntime` |
 // | `src/client/61-avatar.js` | 198 | 形象 hook | `function useAvatar({` |
 // | `src/client/61-avatar.js` | 331 | 外部驱动口型 | `avatar.setVoiceLevel(` |
 // | `src/client/61-avatar.js` | 135 | 相态 → 姿态映射 | `function avatarPose` |
 // | `src/client/61-avatar.js` | 110 | 减少动效降级 | `prefers-reduced-motion` |
-// | `src/client/83-live.js` | 92 | 面试中视图 | `function LiveView(props)` |
-// | `src/client/83-live.js` | 116 | 播报 hook | `const tts = useSpeech(` |
-// | `src/client/83-live.js` | 117 | 候选人画面 ref | `const videoRef = useRef(null)` |
-// | `src/client/83-live.js` | 123 | 备设备中间态 | `const [preparing, setPreparing]` |
-// | `src/client/83-live.js` | 137 | 话轮状态机 | `const [turnPhase, setTurnPhase] = useState` |
-// | `src/client/83-live.js` | 166 | useSpeech 结果的 ref 持有（口型通道照此模式） | `const ttsRef = useRef(tts)` |
-// | `src/client/83-live.js` | 250 | 半双工门控 armed | `armed: running && !paused` |
-// | `src/client/83-live.js` | 253 | 半双工门控 judge | `judge: autoDetectActive` |
-// | `src/client/83-live.js` | 296 | 挂摄像头流 | `const element = videoRef.current` |
-// | `src/client/83-live.js` | 899 | 播报结束 → listening | `questioning → listening` |
-// | `src/client/83-live.js` | 1556 | 舞台容器 | `const stage = h('div'` |
-// | `src/client/83-live.js` | 1560 | 舞台定位 | `position: 'relative', minWidth: 0` |
-// | `src/client/83-live.js` | 1566 | 舞台裁切 | `borderRadius: RADIUS.lg, overflow: 'hidden'` |
-// | `src/client/83-live.js` | 1576 | 候选人画面 | `h('video', {` |
-// | `src/client/83-live.js` | 1592 | 宿主画面 | `h('img', {` |
+// | `src/client/83-live.js` | 261 | 面试中视图 | `function LiveView(props)` |
+// | `src/client/83-live.js` | 287 | 播报 hook | `const tts = useSpeech(` |
+// | `src/client/83-live.js` | 288 | 候选人画面 ref | `const videoRef = useRef(null)` |
+// | `src/client/83-live.js` | 294 | 备设备中间态 | `const [preparing, setPreparing]` |
+// | `src/client/83-live.js` | 307 | 话轮状态机 | `const [turnPhase, setTurnPhase] = useState` |
+// | `src/client/83-live.js` | 346 | useSpeech 结果的 ref 持有（口型通道照此模式） | `const ttsRef = useRef(tts)` |
+// | `src/client/83-live.js` | 431 | 半双工门控 armed | `armed: running && !paused` |
+// | `src/client/83-live.js` | 434 | 半双工门控 judge | `judge: autoDetectActive` |
+// | `src/client/83-live.js` | 477 | 挂摄像头流 | `const element = videoRef.current` |
+// | `src/client/83-live.js` | 1221 | 播报结束 → listening | `questioning → listening` |
+// | `src/client/83-live.js` | 1878 | 舞台容器 | `const stage = h('div'` |
+// | `src/client/83-live.js` | 1882 | 舞台定位 | `position: 'relative', minWidth: 0` |
+// | `src/client/83-live.js` | 1888 | 舞台裁切 | `borderRadius: RADIUS.lg, overflow: 'hidden'` |
+// | `src/client/83-live.js` | 1898 | 候选人画面 | `h('video', {` |
+// | `src/client/83-live.js` | 1914 | 宿主画面 | `h('img', {` |
 // | `src/client/50-hooks.js` | 486 | 摄像头音频约束（样板） | `echoCancellation: true` |
 // | `src/host/api.js` | 26 | 非 JSON 路由先例 | `const CAMERA_STREAM_PATH` |
 // | `src/host/api.js` | 185 | 摄像头流分支（资源路由的插入先例） | `if (url.pathname === CAMERA_STREAM_PATH)` |

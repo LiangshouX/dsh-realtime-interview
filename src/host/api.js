@@ -692,6 +692,29 @@ async function runAction(service, segments, body) {
       if (rest[0] === 'transcribe') {
         return service.transcribeAudio(body)
       }
+      if (rest[0] === 'realtime') {
+        if (rest[1] === 'open') {
+          return await service.openRealtimeAsrStream({
+            sessionId: body.sessionId,
+            language: body.language,
+            model: body.model,
+          })
+        }
+        const streamId = rest[1]
+        const subAction = rest[2]
+        if (typeof streamId === 'string' && streamId !== '') {
+          if (subAction === 'audio') {
+            return await service.pushRealtimeAsrAudio(streamId, body)
+          }
+          if (subAction === 'finish') {
+            return await service.finishRealtimeAsrStream(streamId)
+          }
+          if (subAction === 'abort') {
+            return await service.abortRealtimeAsrStream(streamId)
+          }
+        }
+        throw new Error(`未知的准实时识别操作：${rest.join('/')}`)
+      }
       throw new Error(`未知的识别操作：${rest.join('/')}`)
     }
     case 'voice': {

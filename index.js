@@ -58,8 +58,9 @@ export function apply(ctx, config) {
 
   ctx.effect(() => () => {
     service.events?.closeAll?.()
+    service.realtimeAsr?.closeAll?.()
     void service.camera.stopAndWait()
-  }, 'dsh-realtime-interview: camera & sse cleanup')
+  }, 'dsh-realtime-interview: camera, sse & realtime asr cleanup')
 
   // Expose the service for other plugins on the same context. Cordis warns
   // about unknown context members in some builds; the tools and the HTTP route

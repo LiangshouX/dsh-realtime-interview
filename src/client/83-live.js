@@ -422,6 +422,7 @@
         stream: audioOnly,
         sessionId,
         language: voiceStatus.data?.asr?.language ?? 'zh',
+        realtime: config?.asrRealtime !== false,
         // 双层静音（§3.1）：450ms 转写分段照旧不动；这里是第二层话轮判定，
         // 共用同一条 VAD 帧时间线。armed/judge 每帧从 ref 读最新值。
         turnEnd: {

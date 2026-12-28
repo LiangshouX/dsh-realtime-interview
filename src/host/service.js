@@ -41,9 +41,10 @@ import { VoiceService } from './voice/index.js'
 import { synthesize as synthesizeTtsDirect } from './voice/tts.js'
 import { pipeTtsStream } from './voice/stream-tts.js'
 import { createRealtimeAsrSession, transcribeDashScopeSegment } from './voice/stream-asr.js'
+import { createRealtimeAsrRelay } from './voice/realtime-relay.js'
 import { probeVoiceEndpoint, createVoiceTelemetry, manageCustomVoices } from './voice/probe.js'
 import { clearSecret, discoverCredentials, setSecret } from './voice/credentials.js'
-import { voicePresets } from './voice/presets.js'
+import { voicePresets, asrProviderOf, normalizeProviderId } from './voice/presets.js'
 import { voiceTable, voicesFor } from './voice/voices.js'
 import { measureFluency, summarizeFluency } from './fluency.js'
 import { createSessionEventBus, normalizeTranscriptSeq, sliceTranscriptAfterSeq } from './sse.js'
@@ -447,6 +448,10 @@ export class InterviewService {
     this.autoMuxChains = new Map()
     /** Bounded in-memory voice latency & failure telemetry ring (`WP-23`). */
     this.voiceTelemetry = createVoiceTelemetry()
+    /** In-process HTTP-to-WS relay for near-real-time streaming ASR (`WP-36` / `Gate 3`). */
+    this.realtimeAsr = createRealtimeAsrRelay({
+      openSession: options => this._openGatedRealtimeAsr(options),
+    })
     /**
      * 语音能力的门面（识别链路 + 合成链路）。
      *
@@ -3710,6 +3715,69 @@ export class InterviewService {
   /** 打开 DashScope 准实时流式识别会话（Qwen3-ASR-Realtime / Paraformer-Realtime）。 */
   async openRealtimeAsr(options = {}) {
     return createRealtimeAsrSession(this, options)
+  }
+
+  /** 带有效设置与识别渠道闸门的准实时识别建连入口（供 `realtimeAsr` 中继调用）。 */
+  async _openGatedRealtimeAsr(options = {}) {
+    const effective = await this.effectiveConfig()
+    if (effective.asrRealtime === false) {
+      return {
+        ok: false,
+        reason: '准实时语音识别已在设置中关闭。',
+        hint: '可在「设置 → 语音识别」中开启「准实时识别」，当前会自动回落为分段识别。',
+      }
+    }
+    const configured = normalizeProviderId('asr', effective.asrProvider)
+    const preset = configured ? asrProviderOf(configured) : undefined
+    const dashscopeAllowed = !configured
+      || configured === 'auto'
+      || preset?.protocol === 'dashscope-asr'
+    if (!dashscopeAllowed) {
+      return {
+        ok: false,
+        reason: `当前识别服务（${effective.asrProvider}）不支持百炼准实时流式识别。`,
+        hint: '将识别服务切到百炼（DashScope）或「自动」即可启用准实时识别；当前会自动使用分段识别。',
+      }
+    }
+    return this.openRealtimeAsr(options)
+  }
+
+  /** 打开一条浏览器 HTTP 轮推准实时识别流（返回 `{ ok, streamId, provider, model }` 或 `{ ok:false, reason, hint }`）。 */
+  async openRealtimeAsrStream(options = {}) {
+    return this.realtimeAsr.open(options)
+  }
+
+  /** 向准实时识别流推送一块 16 kHz 单声道 PCM16 LE 音频并捎回当前 partial/final 结果。 */
+  async pushRealtimeAsrAudio(streamId, body = {}) {
+    const rawBase64 = typeof body?.pcmBase64 === 'string' ? body.pcmBase64.trim() : ''
+    if (rawBase64 === '') {
+      return {
+        ok: false,
+        results: [],
+        reason: '音频分片 pcmBase64 不能为空。',
+        hint: '请上传非空的 16 kHz 单声道 PCM16 LE base64 音频块。',
+      }
+    }
+    if (!/^[A-Za-z0-9+/]+={0,2}$/.test(rawBase64) || rawBase64.length % 4 !== 0) {
+      return {
+        ok: false,
+        results: [],
+        reason: '音频分片 pcmBase64 不是合法的 Base64 编码。',
+        hint: '请确认客户端按标准 Base64 编码 PCM16 LE 字节。',
+      }
+    }
+    const pcm = Buffer.from(rawBase64, 'base64')
+    return this.realtimeAsr.push(String(streamId ?? ''), pcm)
+  }
+
+  /** 结束准实时识别流并冲刷剩余最终识别结果。 */
+  async finishRealtimeAsrStream(streamId) {
+    return this.realtimeAsr.finish(String(streamId ?? ''))
+  }
+
+  /** 幂等中止一条准实时识别流。 */
+  async abortRealtimeAsrStream(streamId) {
+    return this.realtimeAsr.abort(String(streamId ?? ''))
   }
 
   /** 调用 DashScope 单段识别（qwen3-asr-flash / paraformer-v2 / sensevoice-v1）。 */

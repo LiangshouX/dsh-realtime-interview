@@ -429,9 +429,14 @@
        * interval 是渲染期参数，ref 变了不会触发重新注册。
        */
       const [livePaused, setLivePaused] = useState(false)
+      const [liveRealtime, setLiveRealtime] = useState(false)
+      const handleLiveRealtime = useCallback(connected => {
+        const next = connected === true
+        setLiveRealtime(previous => (previous === next ? previous : next))
+      }, [])
       const sessionPoll = usePoll(
         () => (selected === undefined ? Promise.resolve(undefined) : apiGet(`sessions/${selected}`)),
-        selected === undefined ? null : (tab === 'live' && !livePaused ? POLL_MS : 6000),
+        selected === undefined ? null : (tab === 'live' && !livePaused ? (liveRealtime ? 12000 : POLL_MS) : 6000),
         [selected],
         // **内容没变就不重渲染**——面试中每 1.5 秒轮询一次，
         // 每次都重建整个面板（含几百行转录）就是卡顿的来源。
@@ -447,6 +452,7 @@
 
       useEffect(() => {
         setLiveHasDraft(false)
+        setLiveRealtime(false)
       }, [selected])
 
       useEffect(() => {
@@ -1685,6 +1691,7 @@
                 session: liveSession,
                 config,
                 onChanged: refreshAll,
+                onRealtime: handleLiveRealtime,
                 notify,
               }))
               : null,
@@ -1713,6 +1720,7 @@
                     session,
                     config,
                     onChanged: refreshAll,
+                    onSelectSession: nextId => guardRun('切换场次', () => setSelected(nextId)),
                     notify,
                     onGoLive: () => guardRun('去面试', () => setTab('live')),
                   })
