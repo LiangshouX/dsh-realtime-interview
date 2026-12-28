@@ -61,10 +61,10 @@ function shell(body) {
  */
 export async function assembleClient() {
   const manifest = JSON.parse(await readFile(join(SRC, 'manifest.json'), 'utf8'))
-  const header = await readFile(join(SRC, manifest.header), 'utf8')
+  const header = (await readFile(join(SRC, manifest.header), 'utf8')).replace(/\r\n/g, '\n')
   const parts = []
   for (const name of manifest.parts) {
-    const text = await readFile(join(SRC, name), 'utf8')
+    const text = (await readFile(join(SRC, name), 'utf8')).replace(/\r\n/g, '\n')
     if (text.includes('window.__ModuleLoader__')) {
       throw new Error(`src/client/${name} 里出现了 window.__ModuleLoader__：bundle 契约只属于构建壳。`)
     }
@@ -95,7 +95,7 @@ export async function clientOutOfDate() {
   } catch {
     return true
   }
-  return current !== await assembleClient()
+  return current.replace(/\r\n/g, '\n') !== await assembleClient()
 }
 
 const invokedDirectly = process.argv[1] !== undefined

@@ -57,6 +57,18 @@
 | `resumes` | `{resumes: ResumeSummary[]}` | **简历库**列表，只含元信息（不带正文），最新在前 |
 | `resumes/<id>` | `{resume: ResumeFull}` | 简历库里某一份的正文 |
 | `host-sessions` | `{sessions: HostSession[]}` | 宿主自己的对话列表（`{id, title, updatedAt}`），用来把「让助手去抓」的请求派过去 |
+| `sessions/<id>/events` | `text/event-stream` | **单场 SSE 实时事件流**（`turn.appended` / `checklist.updated` / `session.updated` / `task.updated` / `scratchpad.updated` / `recording.updated` / `sync.required`），支持 `Last-Event-ID` 断线重放 |
+| `sessions/<id>?afterSeq=<N>` | `SessionState` | **增量转录切片**：仅返回 `seq > N` 的新增转录行（`transcriptIncremental: true`） |
+| `sessions/<id>/scratchpad` | `{scratchpad: {text, language, updatedAt, chars, lines}}` | 读取本场现场演算板内容 |
+| `profiles/<id>/compare` | `{profileId, title, sessionCount, sessions, topics, uncoveredCoreTopics}` | 汇总同一岗位档案下历场面试的轮次、有效时长、考点覆盖率与语流观察 |
+| `avatars` | `{avatars: [{id, name, default, source, removable}], selected}` | 可用虚拟面试官形象清单（合并包内预置与工作区自定义导入） |
+| `agent/models` | `{models, presets, roles}` | 宿主可用模型/预设目录与 `prepare` / `live` 双角色模型解析结果 |
+| `camera/diagnose` | `{ok, backend, ffmpeg?, devices?, reason?, hint?}` | 摄像头采集链路按需自检 |
+| `voice/voices` | `{voices, known}` | 按 `model` 与 `provider` 查询可选音色清单 |
+| `voice/custom-voices` | `{voices}` | 读取工作区登记的自定义/克隆音色表 |
+| `voice/probe` | `{ok, provider, latencyMs, reason?, hint?}` | 语音识别/播报端点非计费连通性预探测（60 秒缓存） |
+| `voice/telemetry` | `{summary, entries}` | 最近语音调用成功率与 P50/P95 首包耗时汇总 |
+| `/interviewer/media/<sessionId>/<file>` | 二进制媒体流 | **HTTP `Range` 回放流**（非 JSON，支持 `206 Partial Content` 拖动进度，严格限制在 `<sessionDir>/recordings/` 内） |
 
 ### 1.1 `SessionSummary`
 
@@ -251,7 +263,10 @@ POST 时的上报形状：
 | 动作 | 请求体 | 说明 |
 |---|---|---|
 | `sessions` | `{title?, company?, position?, role?, resumeText?, jdText?, jdUrl?}` | 新建会话；元信息没写就落带日期的占位值 |
-| `sessions/<id>` | `{title?, role?, status?, notes?, position?, company?}` | 改元信息（`position`/`company` 供列表分组；留空写回占位值，详见 §1.1） |
+| `sessions/<id>` | `{title?, role?, status?, notes?, position?, company?, level?, style?, language?, voicePrefs?, agentModels?}` | 改元信息、面试规格（`intern\|junior\|senior\|staff`、`coaching\|standard\|stress`、`zh\|en`）、单场音色覆盖与阶段模型 |
+| `sessions/<id>/scratchpad` | `{text, language}` | 保存现场演算板内容（8 种语言，上限 100,000 字符；后续派活自动附带最新快照） |
+| `sessions/<id>/mux` | `{}` | 手动触发将本场摄像头 `.mp4` 与录音合成为带提问章节的 `muxed-*.mp4`（默认停录后已自动合成，失败保留原片并返回 `reason` + `hint`） |
+| `sessions/<id>/export` | `{format?: 'html'\|'md', redact?: boolean, candidateName?}` | 导出单文件可打印 HTML 或 Markdown 离线复盘包（默认 `redact: true` 自动脱敏个人信息与公司名） |
 | `sessions/<id>/start` | `{}` | 开始面试（记 `startedAt`）并**异步派活开场**——助手自动开场白+第一问（`docs/TURN-TAKING.md` §5.1）。已 running 时为 no-op；paused 时拒绝（该走 `unpause`） |
 | `sessions/<id>/finish` | `{}` | 结束面试（记 `endedAt`）。仅接受 `running`/`paused`；暂停中结束时该段暂停计入 `pausedMs` |
 | `sessions/<id>/pause` | `{}` | **暂停**（仅 running）：状态置 paused、记 `pausedAt`、转录 system 行「面试暂停」。**不 cancel** 进行中的助手 turn；设备释放由客户端执行（指示灯必须灭） |
@@ -443,8 +458,18 @@ GET  /interviewer/api/asr              → 只读识别那半边（兼容旧端�
 GET  /interviewer/api/tts              → 只读播报那半边
 
 POST /interviewer/api/asr/transcribe   { "dataBase64": "…", "mimeType": "audio/webm", "language": "zh" }
+POST /interviewer/api/asr/realtime/open          { "sessionId"?: "iv-…", "language"?: "zh" }
+POST /interviewer/api/asr/realtime/<id>/audio    { "pcmBase64": "…" }   # 16 kHz 单声道 PCM16 LE，结果随响应捎回
+POST /interviewer/api/asr/realtime/<id>/finish   {}                     # 冲刷尾句并关闭实时流
+POST /interviewer/api/asr/realtime/<id>/abort    {}                     # 幂等中止实时流
 POST /interviewer/api/voice/prepare    { "providerId": "sensevoice-local" }
-POST /interviewer/api/tts/speak        { "text": "…", "voice": "冰糖?", "rate": 1 }
+POST /interviewer/api/voice/test       { "kind": "tts" | "asr", ... }
+POST /interviewer/api/voice/probe      { "kind": "tts" | "asr", ... }
+POST /interviewer/api/voice/custom-voices { "action": "register" | "delete", "voiceId": "…", "model"?: "…", "type"?: "clone" | "design" }
+POST /interviewer/api/tts/speak        { "text": "…", "voice": "冰糖?", "rate": 1, "sessionId"?: "iv-…" }
+POST /interviewer/api/tts/stream       { "text": "…", "voice"?: "…", "rate"?: 1, "sessionId"?: "iv-…" } # 二进制流式音频块
+POST /interviewer/api/avatars/import   { "filename": "x.yxavatar", "dataBase64": "…", "id"?: "…", "name"?: "…" }
+POST /interviewer/api/avatars/<id>/delete {}
 ```
 
 `GET /voice` 的状态（**不含密钥**，只有"有没有凭据"）：
@@ -706,6 +731,8 @@ GET /interviewer/avatar/asset/avatar/<id>/built/*.png|layers.json         → �
 | `interview_save_profile` | `id? title company? jdUrl? jdText? checklist?` | 归档一个岗位：`title` 必填，`id` 省略则新建，`checklist` 省略则保留原有清单 |
 | `interview_apply_profile` | `sessionId? profileId` | 继承档案的 JD 与考点基线（继承来的考点**被标记**为 `inherited`） |
 | `interview_sync_profile` | `sessionId? profileId?` | 把会话成果回写档案（`profileId` 省略则回写这场面试自己关联的档案） |
+| `interview_delete_profile` | `profileId` | 删除一个岗位档案（已建好的面试会话不受影响） |
+| `interview_compare_profile` | `profileId` | 汇总同一岗位档案下历场面试的轮次、有效时长、考点覆盖率与语流观察 |
 
 ### 3.2 底稿
 
@@ -718,7 +745,8 @@ GET /interviewer/avatar/asset/avatar/<id>/built/*.png|layers.json         → �
 
 | 工具 | 参数 | 作用 |
 |---|---|---|
-| `interview_get_context` | `sessionId?` | 读全部上下文（简历/JD/清单/转录/统计） |
+| `interview_get_context` | `sessionId?` | 读全部上下文（简历/JD/清单/全量转录/演算板快照/上一轮风险摘要/统计） |
+| `interview_scratchpad` | `sessionId? action?: 'read' \| 'write' text? language?` | 读取或更新本场技术面试现场演算板草稿 |
 | `interview_record_turn` | `sessionId? role text meta?` | 记录一轮对话。**助手记的 candidate 行不触发「请继续」派活**（只有面板提交 `meta.source:"panel"` 的行才联动，避免助手自己给自己派活成环） |
 | `interview_pause` | `sessionId?` | 暂停进行中的面试：计时停走、转录留痕；面板释放设备（指示灯熄灭） |
 | `interview_resume` | `sessionId?` | 继续暂停中的面试：累计暂停时长并自动派活续接（用户在对话里说「继续吧」也能走通） |
@@ -731,6 +759,7 @@ GET /interviewer/avatar/asset/avatar/<id>/built/*.png|layers.json         → �
 | 工具 | 参数 | 作用 |
 |---|---|---|
 | `interview_finish` | `sessionId? report` | 写报告并结束 |
+| `interview_export_session` | `sessionId? format?: 'html' \| 'md' redact?: boolean candidateName?` | 导出单文件 HTML 或 Markdown 离线复盘包（默认开启个人信息与公司名脱敏） |
 | `interview_list_sessions` | — | 列出会话 |
 | `interview_archive_session` | `sessionId? archived` | 归档 / 取消归档一场面试（只是收起来，不删） |
 | `interview_reset_session` | `sessionId? mode?: 'purge' \| 'archive'` | **重置记录**：清转录/报告/计时/暂停账本/「问过」标记/清单调整记录/等助手任务，并解绑两个角色的助手会话；保留简历、JD、考点清单与元信息。`purge`（默认）= 转录 / 报告 / 录音录像直接删；`archive` = 先搬到 `<工作区>/archive/<会话>/<时间>/` 留副本再重置。返回 `cleared` / `kept` /（archive 时）`archivedTo` |

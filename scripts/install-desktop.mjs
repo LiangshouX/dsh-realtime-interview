@@ -18,7 +18,7 @@
  *   DSH_HOME 环境变量可改 DSH 的数据根（默认 ~/.dsh）。
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, statSync, cpSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, cpSync, rmSync } from 'node:fs'
 import { join, resolve, dirname } from 'node:path'
 import { tmpdir, homedir } from 'node:os'
 import { fileURLToPath } from 'node:url'
@@ -31,7 +31,12 @@ const TARGET = join(DSH_HOME, 'profiles', profile, 'node_modules', 'dsh-realtime
 const RELEASE = join(ROOT, 'release')
 
 if (!existsSync(RELEASE)) throw new Error(`没有发布物目录：${RELEASE}`)
-const tarball = readdirSync(RELEASE).find(name => name.endsWith('.tgz'))
+const pkgVersion = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')).version ?? ''
+const expectedName = `dsh-realtime-interview-${pkgVersion}.tgz`
+const candidates = readdirSync(RELEASE)
+  .filter(name => name.endsWith('.tgz'))
+  .sort((a, b) => statSync(join(RELEASE, b)).mtimeMs - statSync(join(RELEASE, a)).mtimeMs)
+const tarball = candidates.includes(expectedName) ? expectedName : candidates[0]
 if (tarball === undefined) throw new Error(`${RELEASE} 里没有 .tgz`)
 const TGZ = join(RELEASE, tarball)
 

@@ -10,7 +10,7 @@
 
 <p align="center"><strong>把一份简历和一份岗位 JD，变成一场有准备的模拟面试。</strong></p>
 
-<p align="center">DeepSeek Harness 插件 · 中文界面 · 简历 / JD / 转录 / 录像全部留在本机</p>
+<p align="center">DeepSeek Harness 插件 · 中英双语 · 简历 / JD / 转录 / 录像全部留在本机</p>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/dsh-realtime-interview"><img src="https://img.shields.io/npm/v/dsh-realtime-interview.svg" alt="npm 版本"></a>
@@ -44,7 +44,7 @@
 
 ### 从 npm 安装
 
-npm 包名 `dsh-realtime-interview`（首次公开发布：**0.9.0**）。由 DSH 自己装进当前 profile：
+npm 包名 `dsh-realtime-interview`（当前版本：**1.0.0**）。由 DSH 自己装进当前 profile：
 
 ```bash
 dsh plugin --profile web add dsh-realtime-interview
@@ -65,23 +65,24 @@ node scripts/pack.mjs      # → release/dsh-realtime-interview-<version>.tgz
 
 ## 它能做什么
 
-- **材料归档。** 简历收 txt / md / docx / pdf，也能粘贴；JD 收 txt / md，或给一个链接让插件直接抓。抓不到就如实说，并给出粘贴兜底。
-- **面试官底稿。** 一份分级考点清单（core / deep / bonus），每条写明「为什么问它」。面试中可以随时增删改，每次调整都记理由。
+- **材料归档与规格定制。** 简历收 txt / md / docx / pdf（含双字节 CID 中文 PDF 与 GB18030 文本），也能粘贴；JD 收 txt / md 或链接直抓（失败如实说明并给粘贴兜底）。支持按场次设定**职级难度**（实习 / 初级 / 社招高级 / 资深专家）、**面试官风格**（引导陪练 / 标准 / 高压深挖）、**中英双语**与准备/面试双角色独立模型。
+- **面试官底稿与一二三面递进。** 分级考点清单（core / deep / bonus），每条写明「为什么问它」，盘中增删改均留痕。面完可一键「开始第 N+1 面」，自动继承简历、JD 与岗位档案，并读取上一面报告风险点与未覆盖考点递进深挖。
 
 ![准备阶段：上传简历、助手一键拉取岗位 JD、根据简历与 JD 产出面试官底稿](https://raw.githubusercontent.com/LiangshouX/dsh-realtime-interview/main/docs/media/prepare.jpg)
 
-- **逐轮面试。** 点「开始面试」，助手自动开场；你答完，它被唤醒出下一题。回答节奏可以手动（自己点发送），也可以自动（说完静音约 2 秒自动提交，带 2 秒反悔窗口）。两种模式都会唤醒面试官。
-- **画面与声音。** 摄像头画面、麦克风转写、问题自动朗读、整场连续录制。录制每 5 秒落一块到本场卷宗，崩了也保留已录的部分。
-- **虚拟面试官。** 舞台右上角一张会说话的脸：口型由 TTS 音频的包络驱动，听你说话时视线跟着指针。
+- **逐轮面试与现场演算板。** 点「开始面试」助手自动开场，SSE 实时推送毫秒级出题；支持手动提交或静音自动提交（带 2 秒反悔窗口）。按 `Ctrl+\`` 滑出**现场演算板**（支持 8 种语言与 Tab 缩进），手写代码、SQL 或架构草稿自动同步进面试官追问上下文。
+- **流式语音与自动合流录像。** AudioWorklet 16 kHz 抗混叠采样 + 自适应底噪双门限 VAD + 250 ms 预卷防吞字；支持百炼流式播报与准实时流式识别（异常自动无损回落分段），支持单场独立音色/语速覆盖。桌面录像按真实帧时间戳转码，停录后后台**自动合成为带提问章节书签的单文件有声 MP4**（失败保留原片）。
+- **全场景虚拟面试官。** 摄像头开启时为右上角画中画，未开摄像头时自动切为主舞台中央形象；支持导入 `.yxavatar` 自定义形象包；服务端音频与浏览器系统音色均驱动自然口型。
 - **暂停与续接。** 暂停时释放设备、计时停走；续接从上一问接着问，转录与底稿沿用，中断的时间不算面试时长。
 
 ![面试间：舞台上是虚拟面试官，下缘是提问字幕，右侧是速记与现场控制台](https://raw.githubusercontent.com/LiangshouX/dsh-realtime-interview/main/docs/media/interview-room.jpg)
 
-- **事后报告。** 结束后由助手基于转录原话写：逐考点评估、亮点与风险点、清单调整回顾、改进建议。面试不足 3 分钟时按钮会说明「太短」，但仍然可以生成。
+- **事后报告、内嵌回放与脱敏导出。** 报告页内嵌 HTTP `Range` 音视频回放器，点击转录 `mm:ss` 或报告正文中的 `[#Q3 · 12:34]` 时刻标签直接跳到对应原片画面并同步高亮跟读，附带演算板终稿快照。支持一键导出**默认脱敏**（自动掩码姓名、手机、邮箱、证件号与目标公司）的单文件可打印 HTML 或 Markdown 复盘包。
 
 ![事后报告：逐考点评估的阅读版式](https://raw.githubusercontent.com/LiangshouX/dsh-realtime-interview/main/docs/media/report.jpg)
 
-- **可复用。** 简历库存一次、多场复用；岗位档案让同一个岗位的第二次面试继承上次的考点基线。
+- **纵向对比与复用。** 简历库存一次、多场复用；岗位档案不仅继承考点基线，还能在准备页和报告页展开**同档案历场对比**（轮次时长、考点覆盖率、语流观察与未覆盖核心考点）。
+- **音色试听与四链路诊断。** 设置页支持音色分组搜索、一键试听、自定义/克隆音色登记，并提供「摄像头 / 语音识别 / 语音播报 / 凭据与助手」四链路按需诊断面板。
 - **收拾干净。** 归档（收起来）、删除、批量清理、重置这一轮（彻底删或留副本）、续接——五种动作语义分明，互不顶替。
 - **隐私开关。** 录像与录音可在设置页关掉；关掉后不会自动开录。
 
@@ -134,14 +135,14 @@ node scripts/pack.mjs      # → release/dsh-realtime-interview-<version>.tgz
 
 ## 给 Agent
 
-插件向 DSH 注册 31 个工具与 2 个技能。
+插件向 DSH 注册 35 个工具与 2 个技能。
 
 | 阶段 | 工具 |
 |---|---|
-| 建场次、归档材料 | `interview_prepare` `interview_save_resume` `interview_save_jd` `interview_apply_resume` `interview_list_resumes` `interview_delete_resume` `interview_save_profile` `interview_apply_profile` `interview_sync_profile` `interview_list_profiles` |
+| 建场次、归档材料 | `interview_prepare` `interview_save_resume` `interview_save_jd` `interview_apply_resume` `interview_list_resumes` `interview_delete_resume` `interview_save_profile` `interview_apply_profile` `interview_sync_profile` `interview_list_profiles` `interview_delete_profile` `interview_compare_profile` |
 | 底稿 | `interview_save_checklist` `interview_mutate_checklist` |
-| 面试中 | `interview_record_turn` `interview_get_context` `interview_pause` `interview_resume` `interview_continue_session` `interview_request_agent` `interview_agent_session` |
-| 收尾 | `interview_finish` |
+| 面试中 | `interview_record_turn` `interview_get_context` `interview_scratchpad` `interview_pause` `interview_resume` `interview_continue_session` `interview_request_agent` `interview_agent_session` |
+| 收尾与导出 | `interview_finish` `interview_export_session` |
 | 整理场次 | `interview_list_sessions` `interview_archive_session` `interview_reset_session` `interview_delete_session` `interview_purge_empty_sessions` |
 | 语音与设备 | `interview_voice_status` `interview_asr_status` `interview_voice_prepare` `interview_camera_diagnose` |
 | 卷宗库 | `interview_workspace_root` `interview_set_workspace_root` |
