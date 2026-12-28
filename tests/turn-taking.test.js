@@ -423,16 +423,49 @@ test('手动 continue：自动取转录最后一条 candidate；没有回答时�
   })
 })
 
-test('长沉默派活：只报告事实，requestId 前缀 silence-', async () => {
+test('长沉默派活：仅在 running 时报告事实，非 running 状态不派活；空 sessionId 拒绝防串场', async () => {
   await withEnv(async ({ root }) => {
+    await writeSettings({ agentSessionId: 'global-breadcrumb-session' })
     const { controller, log } = makeController()
     const service = makeService(root, controller)
     const session = await service.createSession({ title: '沉默场' })
+
+    // draft 状态不派活
+    const inDraft = await service.requestAgentSilence(session.id, 23)
+    assert.equal(inDraft.dispatched, false)
+    assert.equal(log.prompts.length, 0)
+
+    // running 状态正常派活
+    await service.startSession(session.id)
+    await service.lastDispatch
+    const afterStart = log.prompts.length
     const result = await service.requestAgentSilence(session.id, 23)
     assert.equal(result.dispatched, true)
-    assert.match(log.prompts[0].requestId, new RegExp(`^silence-${session.id}-\\d+$`))
-    assert.match(log.prompts[0].content[0].text, /沉默约 23 秒/)
-    assert.match(log.prompts[0].content[0].text, /不是候选人输入/)
+    assert.equal(log.prompts.length, afterStart + 1)
+    const silencePrompt = log.prompts[log.prompts.length - 1]
+    assert.match(silencePrompt.requestId, new RegExp(`^silence-${session.id}-\\d+$`))
+    assert.match(silencePrompt.content[0].text, /沉默约 23 秒/)
+    assert.match(silencePrompt.content[0].text, /不是候选人输入/)
+
+    // paused 与 done 状态均不派活
+    await service.pauseSession(session.id)
+    const inPaused = await service.requestAgentSilence(session.id, 25)
+    assert.equal(inPaused.dispatched, false)
+    await service.finishSession(session.id)
+    const inDone = await service.requestAgentSilence(session.id, 25)
+    assert.equal(inDone.dispatched, false)
+    assert.equal(log.prompts.length, afterStart + 1)
+
+    // 空串或非法 sessionId 必须前置拒绝，绝不能落入全局 settings.agentSessionId 串场
+    for (const badId of ['', '   ', '../escape']) {
+      await assert.rejects(() => service.requestAgentStart(badId), /非法的会话 id/)
+      await assert.rejects(() => service.requestAgentContinue(badId), /非法的会话 id/)
+      await assert.rejects(() => service.requestAgentResume(badId), /非法的会话 id/)
+      await assert.rejects(() => service.requestAgentSilence(badId, 20), /非法的会话 id/)
+      await assert.rejects(() => service.requestAgentJd(badId, 'https://example.com'), /非法的会话 id/)
+      await assert.rejects(() => service.requestAgentChecklist(badId), /非法的会话 id/)
+      await assert.rejects(() => service.requestAgentReport(badId), /非法的会话 id/)
+    }
   })
 })
 

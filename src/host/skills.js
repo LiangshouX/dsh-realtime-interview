@@ -13,8 +13,8 @@
  * 形态
  * ----
  * `ctx.skills.registerProvider()` —— 一个进程内的惰性 provider：
- *   list() 给出摘要（不读正文，避免每次都会话把两份 SKILL.md 全读一遍）
- *   get()  才把正文读出来
+ *   list() 给出摘要（基于 mtime 轻量缓存，避免每轮把两份 SKILL.md 全读一遍）
+ *   get()  校验 `resolveWithin` 后才把正文读出来
  *
  * **只在面试工作区里露头**
  * ----------------------
@@ -34,22 +34,57 @@
  * 把它登记进 DSH 的工作区列表，派活时按 workspaceId 绑定），所以主线
  * 一点没断——只是不再四处乱冒。
  */
-import { readdir, readFile } from 'node:fs/promises'
-import { existsSync } from 'node:fs'
-import { join, resolve as resolvePath, sep } from 'node:path'
-import { SKILL_DIR } from './paths.js'
+import { readdir, readFile, stat } from 'node:fs/promises'
+import { existsSync, realpathSync } from 'node:fs'
+import { basename, dirname, join, resolve as resolvePath, sep } from 'node:path'
+import { SKILL_DIR, settingsPath } from './paths.js'
+import { resolveWithin } from './fsx.js'
 
 /** 本 provider 的名字（出现在技能摘要的 `provider` 字段里）。 */
 export const PROVIDER_NAME = 'dsh-realtime-interview'
+
+const nativeRealpath = typeof realpathSync.native === 'function' ? realpathSync.native : realpathSync
+
+/**
+ * 规范化路径：对已存在的路径（或最深已存在祖先目录）优先做 `realpath`，
+ * 兼容 Windows 目录联接（junction）、符号链接与 8.3 短路径。
+ *
+ * @param {string} raw
+ * @returns {string}
+ */
+export function canonicalizeWorkspacePath(raw) {
+  const resolved = resolvePath(raw)
+  if (existsSync(resolved)) {
+    try {
+      return nativeRealpath(resolved)
+    } catch {
+      return resolved
+    }
+  }
+  const tail = []
+  let current = resolved
+  while (!existsSync(current)) {
+    const parent = dirname(current)
+    if (parent === current) return resolved
+    tail.unshift(basename(current))
+    current = parent
+  }
+  try {
+    return join(nativeRealpath(current), ...tail)
+  } catch {
+    return resolved
+  }
+}
 
 /**
  * 这个目录是不是**面试工作区**（或者它里面的某个子目录）。
  *
  * **为什么要自己判。** 宿主的技能注册表按「层」合并：插件的行落在全局层，
  * 所以这两个技能本来对所有会话可见。注册表没有「按工作目录过滤 provider」
- * 这个开关——过滤得由 provider 自己��（`list()` 收到查询的 cwd）。
+ * 这个开关——过滤得由 provider 自己做（`list()` 收到查询的 cwd）。
  *
- * 判据：路径相同，或路径在它下面。Windows 上路径不分大小写，按平台处理。
+ * 判据：路径相同，或路径在它下面。对存在路径优先做 `realpath` 规范化，
+ * Windows 上路径不分大小写，按平台处理。
  *
  * @param {string} root 面试工作区根
  * @param {string|undefined} cwd 这次查询的工作目录
@@ -64,8 +99,8 @@ export function isInterviewWorkspace(root, cwd) {
   let base
   let target
   try {
-    base = fold(resolvePath(root.trim()))
-    target = fold(resolvePath(cwd.trim()))
+    base = fold(canonicalizeWorkspacePath(root.trim()))
+    target = fold(canonicalizeWorkspacePath(cwd.trim()))
   } catch {
     return false
   }
@@ -74,6 +109,44 @@ export function isInterviewWorkspace(root, cwd) {
   return target.startsWith(prefix)
 }
 
+/**
+ * 为 `service.effectiveRoot()` 建立基于 `settings.json` mtime 的轻量缓存。
+ *
+ * 非面试工作区的每轮对话都会查询技能目录与工具 `when(toolCtx)`；
+ * 用 `stat` 校验 mtime + size 即可避免每轮重读并反序列化磁盘 JSON。
+ *
+ * @param {object} service
+ * @returns {() => Promise<string|undefined>}
+ */
+export function createCachedRootResolver(service) {
+  let cachedRoot
+  let cachedStamp = ''
+  let hasCached = false
+
+  return async function resolveRoot() {
+    if (typeof service?.effectiveRoot !== 'function') return undefined
+    const file = settingsPath()
+    let fileStamp = 'missing'
+    if (service?.config?.workspaceRootExplicit === true) {
+      fileStamp = `explicit:${String(service.config.workspaceRoot ?? '')}`
+    } else {
+      try {
+        const info = await stat(file)
+        fileStamp = `${file}:${info.mtimeMs}:${info.size}`
+      } catch {
+        fileStamp = `${file}:missing`
+      }
+    }
+    const epoch = Number.isInteger(service?._rootEpoch) ? service._rootEpoch : 0
+    const stamp = `${fileStamp}|epoch:${epoch}`
+    if (hasCached && cachedStamp === stamp) return cachedRoot
+    const root = await service.effectiveRoot()
+    cachedRoot = root
+    cachedStamp = stamp
+    hasCached = true
+    return root
+  }
+}
 
 /**
  * 拆出 `--- ... ---` 之间的 frontmatter。
@@ -105,22 +178,40 @@ export function splitFrontmatter(text) {
 }
 
 /**
- * 读一个技能目录，产出候选摘要。
+ * 读一个技能目录，产出候选摘要（带基于 `mtime` 的轻量缓存）。
  *
+ * @param {string} skillRootDir 技能根目录
  * @param {string} name 目录名
+ * @param {Map<string, {mtimeMs: number, size: number, summary: object}>} summaryCache
  * @returns {Promise<object|undefined>}
  */
-async function readSkill(name) {
-  const dir = join(SKILL_DIR, name)
+async function readSkill(skillRootDir, name, summaryCache) {
+  const dir = join(skillRootDir, name)
   const path = join(dir, 'SKILL.md')
+  let info
+  try {
+    info = await stat(path)
+  } catch {
+    summaryCache.delete(path)
+    return undefined
+  }
+  if (!info.isFile()) {
+    summaryCache.delete(path)
+    return undefined
+  }
+  const cached = summaryCache.get(path)
+  if (cached !== undefined && cached.mtimeMs === info.mtimeMs && cached.size === info.size) {
+    return cached.summary
+  }
   let text
   try {
     text = await readFile(path, 'utf8')
   } catch {
+    summaryCache.delete(path)
     return undefined
   }
   const { fields } = splitFrontmatter(text)
-  return {
+  const summary = {
     name: typeof fields.name === 'string' && fields.name !== '' ? fields.name : name,
     description: typeof fields.description === 'string' ? fields.description : '',
     whenToUse: typeof fields.whenToUse === 'string' && fields.whenToUse !== '' ? fields.whenToUse : undefined,
@@ -132,6 +223,8 @@ async function readSkill(name) {
     rank: 0,
     locator: { name, path },
   }
+  summaryCache.set(path, { mtimeMs: info.mtimeMs, size: info.size, summary })
+  return summary
 }
 
 /**
@@ -139,12 +232,17 @@ async function readSkill(name) {
  *
  * @param {object} ctx 插件上下文
  * @param {object} service InterviewService（用来问「面试工作区在哪」）
+ * @param {{skillDir?: string}} [options]
  * @returns {(() => void)|undefined} 注销器；宿主没有 skills 服务时返回 undefined
  */
-export function registerInterviewSkills(ctx, service) {
+export function registerInterviewSkills(ctx, service, options = {}) {
   const skills = ctx?.get?.('skills')
   if (skills === undefined || skills === null || typeof skills.registerProvider !== 'function') return undefined
-  if (!existsSync(SKILL_DIR)) return undefined
+  const skillRootDir = typeof options?.skillDir === 'string' && options.skillDir.trim() !== ''
+    ? resolvePath(options.skillDir.trim())
+    : SKILL_DIR
+  const resolveRoot = createCachedRootResolver(service)
+  const summaryCache = new Map()
 
   /**
    * 这次查询是不是来自面试工作区。
@@ -153,9 +251,9 @@ export function registerInterviewSkills(ctx, service) {
    * 工作区里冒出来。
    */
   const inInterviewWorkspace = async cwd => {
-    if (typeof service?.effectiveRoot !== 'function') return false
     try {
-      return isInterviewWorkspace(await service.effectiveRoot(), cwd)
+      const root = await resolveRoot()
+      return isInterviewWorkspace(root, cwd)
     } catch {
       return false
     }
@@ -163,33 +261,39 @@ export function registerInterviewSkills(ctx, service) {
 
   return skills.registerProvider(() => ({
     name: PROVIDER_NAME,
-    async list(options) {
+    async list(lookupOptions) {
       // **别的工作区里，这个 provider 交出空目录。**
-      if (!await inInterviewWorkspace(options?.cwd)) return { candidates: [], complete: true }
+      if (!await inInterviewWorkspace(lookupOptions?.cwd)) return { candidates: [], complete: true }
       // 一层深度：`build/skills/<name>/SKILL.md`。DSH 的技能发现也是这么浅。
       let entries
       try {
-        entries = await readdir(SKILL_DIR, { withFileTypes: true })
+        entries = await readdir(skillRootDir, { withFileTypes: true })
       } catch {
         return { candidates: [], complete: true }
       }
       const candidates = []
       for (const entry of entries) {
         if (!entry.isDirectory()) continue
-        const skill = await readSkill(entry.name)
+        const skill = await readSkill(skillRootDir, entry.name, summaryCache)
         if (skill !== undefined) candidates.push(skill)
       }
       return { candidates, complete: true }
     },
-    async get(candidate, options) {
+    async get(candidate, lookupOptions) {
       // 目录是空的，正文也拿不到：省得别人拿着旧目录直接来取。
-      if (!await inInterviewWorkspace(options?.cwd)) return undefined
+      if (!await inInterviewWorkspace(lookupOptions?.cwd)) return undefined
       const locator = candidate?.locator ?? {}
-      const path = typeof locator.path === 'string' ? locator.path : undefined
-      if (path === undefined) return undefined
+      const rawPath = typeof locator.path === 'string' ? locator.path.trim() : ''
+      if (rawPath === '') return undefined
+      let safePath
+      try {
+        safePath = resolveWithin(skillRootDir, rawPath)
+      } catch {
+        return undefined
+      }
       let text
       try {
-        text = await readFile(path, 'utf8')
+        text = await readFile(safePath, 'utf8')
       } catch {
         return undefined
       }

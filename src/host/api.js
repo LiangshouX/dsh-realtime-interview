@@ -49,12 +49,48 @@ function isLoopbackHostname(hostname) {
     && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255)
 }
 
+/** Whether a socket remoteAddress is a loopback address (`127.x.y.z`, `::1`, `::ffff:127.x.y.z`). */
+function isLoopbackRemoteAddress(address) {
+  const value = String(address ?? '').trim().toLowerCase()
+  if (value === '') return false
+  if (value === '::1' || value === '0:0:0:0:0:0:0:1') return true
+  const ipv4 = value.startsWith('::ffff:') ? value.slice('::ffff:'.length) : value
+  const parts = ipv4.split('.')
+  return parts.length === 4
+    && parts[0] === '127'
+    && parts.every(part => /^\d{1,3}$/.test(part) && Number(part) <= 255)
+}
+
+/**
+ * Whether an incoming request's `Referer` (when present) matches `req.headers.host`.
+ *
+ * Used on `/interviewer/camera/stream` so another localhost port cannot embed
+ * `<img src="http://127.0.0.1:<hostPort>/interviewer/camera/stream">` to read
+ * the live camera feed (`<img>` is `same-site` across localhost ports and omits `Origin`).
+ *
+ * @param {import('node:http').IncomingMessage} req
+ */
+function hasSameHostReferer(req) {
+  const referer = header(req.headers, 'referer')
+  if (referer === undefined || referer.trim() === '') return true
+  const host = header(req.headers, 'host')
+  const hostUrl = host === undefined ? undefined : parseAuthority(host)
+  if (hostUrl === undefined) return false
+  try {
+    return new URL(referer).host.toLowerCase() === hostUrl.host.toLowerCase()
+  } catch {
+    return false
+  }
+}
+
 /**
  * Whether a request may use the plugin's routes.
  *
  * @param {import('node:http').IncomingMessage} req
  */
 export function isTrustedRequest(req) {
+  const remoteAddress = req?.socket?.remoteAddress
+  if (remoteAddress !== undefined && !isLoopbackRemoteAddress(remoteAddress)) return false
   const host = header(req.headers, 'host')
   if (host === undefined) return false
   const hostUrl = parseAuthority(host)
@@ -101,13 +137,22 @@ async function readJsonBody(req) {
 }
 
 /**
- * Read the resource path after the API prefix.
+ * Read the resource path after the API prefix, safely decoding each segment.
  *
  * @param {string} resourcePath
  * @returns {string[]}
  */
 function resourceSegments(resourcePath) {
-  return resourcePath.split('/').filter(segment => segment !== '')
+  return resourcePath
+    .split('/')
+    .filter(segment => segment !== '')
+    .map(segment => {
+      try {
+        return decodeURIComponent(segment)
+      } catch {
+        throw new Error(`非法的 URL 路径编码：${segment}`)
+      }
+    })
 }
 
 /**
@@ -135,6 +180,11 @@ export function registerApi(ctx, service) {
       // content-length/transfer-encoding，带了长度反而会让浏览器等一个
       // 永远不会到来的结尾。逐帧 write 就是 chunked。
       if (url.pathname === CAMERA_STREAM_PATH) {
+        if (!hasSameHostReferer(req)) {
+          res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' })
+          res.end('forbidden')
+          return
+        }
         if (req.method !== 'GET') {
           res.writeHead(405, { 'content-type': 'text/plain; charset=utf-8' })
           res.end('method not allowed')
@@ -167,9 +217,9 @@ export function registerApi(ctx, service) {
         sendJson(res, 404, { ok: false, error: '未知接口' })
         return
       }
-      const segments = resourceSegments(url.pathname.slice(prefix.length))
       const query = Object.fromEntries(url.searchParams.entries())
       try {
+        const segments = resourceSegments(url.pathname.slice(prefix.length))
         if (req.method === 'GET') {
           sendJson(res, 200, { ok: true, data: await readResource(service, segments, query) })
           return
@@ -213,6 +263,7 @@ async function readResource(service, segments, query) {
       recordVideo: effective.recordVideo,
       recordAudio: effective.recordAudio,
       guardEnabled: effective.guardEnabled,
+      guardQuiet: effective.guardQuiet ?? false,
       cameraBackend: effective.cameraBackend,
       // 话轮（docs/TURN-TAKING.md §4）：自动/手动开关与静音阈值。
       // 面板 Live 页的快捷切换读写同一份 settings。

@@ -493,3 +493,95 @@ test('连续录制：不在 recordings/ 里的名字一律拒绝（不许穿越�
     )
   })
 })
+
+test('同毫秒并发 beginRecording 不撞文件名，并发 appendRecording 严格按到达顺序串行追加', async () => {
+  await withEnv(async ({ root }) => {
+    const { controller } = makeController()
+    const service = makeService(root, controller)
+    const session = await service.createSession({ title: '并发录制场' })
+
+    const [recA, recB] = await Promise.all([
+      service.beginRecording(session.id, { kind: 'video', tag: 'interview' }),
+      service.beginRecording(session.id, { kind: 'video', tag: 'interview' }),
+    ])
+    assert.notEqual(recA.name, recB.name, '同秒/同毫秒连续启动录制必须生成互不碰撞的文件名')
+
+    const chunks = Array.from({ length: 15 }, (_, idx) => `[#${String(idx).padStart(2, '0')}]`)
+    await Promise.all(chunks.map(piece => service.appendRecording(session.id, {
+      name: recA.name,
+      dataBase64: Buffer.from(piece, 'utf8').toString('base64'),
+    })))
+    await service.finishRecording(session.id, { name: recA.name })
+
+    const content = await readFile(join(session.dir, 'recordings', recA.name), 'utf8')
+    assert.equal(content, chunks.join(''), '分块必须严格按 FIFO 调用顺序落盘')
+  })
+})
+
+test('paused 场次与含录音录像的场次受保护：listEmptySessions 不列出，deleteSession 默认拒删', async () => {
+  await withEnv(async ({ root }) => {
+    const { controller } = makeController()
+    const service = makeService(root, controller)
+
+    const trulyEmpty = await service.createSession({ title: '真空场' })
+    const paused = await service.createSession({ title: '暂停场' })
+    await service.startSession(paused.id)
+    await service.lastDispatch
+    await service.pauseSession(paused.id)
+    // 即使手工删掉暂停时写入的 system 转录，只要处于 paused 也绝不能被当成空场次
+    await rm(join(paused.dir, 'transcript.jsonl'), { force: true })
+
+    const withRecording = await service.createSession({ title: '仅录音场' })
+    await service.beginRecording(withRecording.id, { kind: 'audio', tag: 'only' })
+
+    const empty = await service.listEmptySessions()
+    assert.deepEqual(empty.map(item => item.id), [trulyEmpty.id], 'paused 场次和有 recordings 的场次绝不进空场次候选')
+
+    const refused = await service.deleteSession(paused.id)
+    assert.equal(refused.ok, false)
+    assert.match(refused.error, /暂停/)
+
+    const cleanupRows = await service.listSessionsForCleanup()
+    assert.equal(cleanupRows.find(item => item.id === paused.id)?.running, true)
+
+    const forced = await service.deleteSession(paused.id, { force: true })
+    assert.equal(forced.ok, true)
+  })
+})
+
+test('resetSession / deleteSession：当前摄像头正在录制该场次时先停录，resetSession best-effort 取消解绑宿主会话', async () => {
+  await withEnv(async ({ root }) => {
+    const cancelled = []
+    const { controller } = makeController()
+    controller.cancel = async req => {
+      cancelled.push(req.sessionId)
+      if (req.sessionId === 'host-session-2') throw new Error('already-idle')
+    }
+    const service = makeService(root, controller)
+    const s1 = await service.createSession({ title: '录制重置场' })
+    await service.requestAgentChecklist(s1.id)
+    await service.requestAgentStart(s1.id)
+
+    let stopCalls = 0
+    service.camera.recording = { path: join(s1.dir, 'recordings', 'video-live.mjpeg') }
+    service.camera.stopRecording = async () => {
+      stopCalls += 1
+      service.camera.recording = undefined
+      return { ok: true, path: join(s1.dir, 'recordings', 'video-live.mp4'), frames: 10 }
+    }
+
+    const resetResult = await service.resetSession(s1.id)
+    assert.equal(resetResult.ok, true)
+    assert.equal(stopCalls, 1, 'resetSession 必须先停止正在写向该场次的摄像头录制')
+    assert.deepEqual(cancelled.sort(), ['host-session-1', 'host-session-2'], 'resetSession 应 best-effort cancel 解绑的两个宿主会话，单个抛错不阻断')
+
+    // deleteSession：若正在录别的场次则不误停；录本场次则先停再删
+    const s2 = await service.createSession({ title: '录制删除场' })
+    const s3 = await service.createSession({ title: '旁观场' })
+    service.camera.recording = { path: join(s2.dir, 'recordings', 'video-s2.mjpeg') }
+    await service.deleteSession(s3.id)
+    assert.equal(stopCalls, 1, '删除其他场次不该误停 s2 的录制')
+    await service.deleteSession(s2.id)
+    assert.equal(stopCalls, 2, '删除正在录制的场次前必须先停录释放句柄')
+  })
+})

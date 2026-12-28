@@ -339,3 +339,137 @@ test('忽略失败提示：记录被清掉，按钮不再挂着', async () => {
     assert.equal((await service.getState(session.id)).agentTasks.checklist, undefined)
   })
 })
+
+test('ensureAgentSession 并发单飞保护：同一角色并发派活只创建一次宿主会话', async () => {
+  await withEnv(async ({ root }) => {
+    let createCalls = 0
+    const controller = {
+      async create() {
+        createCalls += 1
+        await new Promise(resolve => setTimeout(resolve, 40))
+        return { sessionId: `host-single-${createCalls}` }
+      },
+      async prompt() {
+        return { accepted: true }
+      },
+      async state() {
+        return { running: true, queue: [] }
+      },
+    }
+    const service = new InterviewService({
+      config: { workspaceRoot: root },
+      ctx: { get: name => (name === 'sessionController' ? controller : undefined) },
+    })
+    const session = await service.createSession({ title: '单飞场' })
+
+    const [jdRes, clRes] = await Promise.all([
+      service.requestAgentJd(session.id, 'https://jobs.example.com/single'),
+      service.requestAgentChecklist(session.id),
+    ])
+    assert.equal(createCalls, 1, '并发派发同一角色任务只许建一个宿主会话')
+    assert.equal(jdRes.hostSession.id, 'host-single-1')
+    assert.equal(clRes.hostSession.id, 'host-single-1')
+  })
+})
+
+test('recordAgentTask & agentTaskStatus：记录实际派活 hostSessionId 优先判活，且发 prompt 前先记状态防同步完成被覆盖', async () => {
+  await withEnv(async ({ root }) => {
+    // 1) 显式指定 hostSessionId 时，agentTasks[kind].hostSessionId 必须存下它并优先向它查状态
+    const queriedIds = []
+    let serviceRef
+    let syncSessionId = ''
+    const controller = {
+      async create() {
+        return { sessionId: 'default-prepare' }
+      },
+      async prompt(req) {
+        // 2) 模拟同步/极快完成的 agent：在 prompt 返回前已经调 saveChecklist 落盘
+        if (req.sessionId === 'fast-sync-host' && syncSessionId !== '') {
+          await serviceRef.saveChecklist(syncSessionId, [{ topic: '同步写回的考点' }])
+        }
+        return { accepted: true }
+      },
+      async state(req) {
+        queriedIds.push(req.sessionId)
+        if (req.sessionId === 'explicit-blocked-host') {
+          return { running: true, queue: [], pendingInput: ['approval'] }
+        }
+        return { running: true, queue: [] }
+      },
+    }
+    const service = new InterviewService({
+      config: { workspaceRoot: root },
+      ctx: { get: name => (name === 'sessionController' ? controller : undefined) },
+    })
+    serviceRef = service
+
+    const s1 = await service.createSession({ title: '显式会话判活' })
+    await service.requestAgentJd(s1.id, 'https://jobs.example.com/explicit', 'explicit-blocked-host')
+    const s1State = await service.getState(s1.id)
+    assert.equal(s1State.agentTasks.jd.hostSessionId, 'explicit-blocked-host')
+    assert.equal(s1State.agentTasks.jd.status, 'failed', '必须查 explicit-blocked-host 的状态并识别出审批阻塞')
+    assert.ok(queriedIds.includes('explicit-blocked-host'))
+
+    const s2 = await service.createSession({ title: '同步完成不残留 waiting' })
+    syncSessionId = s2.id
+    await service.requestAgentChecklist(s2.id, 'fast-sync-host')
+    const s2State = await service.getState(s2.id)
+    assert.equal(s2State.agentTasks.checklist, undefined, 'prompt 期间已落盘清除的任务不能被事后覆盖回 waiting')
+    assert.equal(s2State.checklist.items.length, 1)
+  })
+})
+
+test('summarizeAgentSessions：重建宿主会话后取从后往前最新一次 open/migrate 的时间与工作区', async () => {
+  await withEnv(async ({ root }) => {
+    let seq = 0
+    let wsSeq = 0
+    const deadSet = new Set(['host-re-1'])
+    const controller = {
+      async create() {
+        seq += 1
+        await new Promise(resolve => setTimeout(resolve, 15))
+        return { sessionId: `host-re-${seq}` }
+      },
+      async prompt() {
+        return { accepted: true }
+      },
+      async state(req) {
+        if (deadSet.has(req.sessionId)) {
+          throw Object.assign(new Error('session/not-found'), { code: 'session/not-found' })
+        }
+        return { running: true, queue: [] }
+      },
+    }
+    const workspaceController = {
+      async create(req) {
+        wsSeq += 1
+        return { workspace: { workspaceId: `ws-${wsSeq}`, path: req.path }, created: wsSeq === 1 }
+      },
+    }
+    const service = new InterviewService({
+      config: { workspaceRoot: root },
+      ctx: {
+        get(name) {
+          if (name === 'sessionController') return controller
+          if (name === 'workspaceController') return workspaceController
+          return undefined
+        },
+      },
+    })
+
+    const session = await service.createSession({ title: '重建账本场' })
+    // 第一次派活建出 host-re-1（处于 deadSet，下次派活前探活会触发 clear + open host-re-2）
+    deadSet.clear()
+    await service.requestAgentChecklist(session.id)
+    const firstOpenedAt = (await service.getState(session.id)).session.agents.prepare.createdAt
+    assert.ok(firstOpenedAt > 0)
+
+    await new Promise(resolve => setTimeout(resolve, 25))
+    deadSet.add('host-re-1')
+    await service.requestAgentChecklist(session.id)
+    const afterRebuild = (await service.getState(session.id)).session.agents.prepare
+    assert.equal(afterRebuild.sessionId, 'host-re-2')
+    assert.ok(afterRebuild.createdAt > firstOpenedAt, 'createdAt 必须反映最新一次 open 而非第一次旧记录')
+    assert.equal(afterRebuild.rebuilds, 1)
+  })
+})

@@ -19,10 +19,12 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync } from 'node:fs'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import { join, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isInterviewWorkspace, registerInterviewSkills, splitFrontmatter } from '../src/host/skills.js'
-import { SKILL_DIR } from '../src/host/paths.js'
+import { SKILL_DIR, writeSettings } from '../src/host/paths.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
@@ -127,4 +129,94 @@ test('别的工作区里：拿着旧目录也取不到正文', { skip: existsSyn
 
 test('宿主没有 skills 服务时：安静地不注册', () => {
   assert.equal(registerInterviewSkills({ get: () => undefined }, fakeService(ROOT)), undefined)
+})
+
+test('isInterviewWorkspace：对存在路径做 realpath 规范化（兼容 Windows 目录联接 / 符号链接）', async () => {
+  const tempBase = await mkdtemp(join(tmpdir(), 'dsh-skill-realpath-'))
+  const realRoot = join(tempBase, 'real-interview-root')
+  const linkRoot = join(tempBase, 'linked-interview-root')
+  try {
+    await mkdir(join(realRoot, 'workspaces'), { recursive: true })
+    await symlink(realRoot, linkRoot, process.platform === 'win32' ? 'junction' : 'dir')
+
+    assert.equal(isInterviewWorkspace(realRoot, linkRoot), true)
+    assert.equal(isInterviewWorkspace(linkRoot, realRoot), true)
+    assert.equal(isInterviewWorkspace(realRoot, join(linkRoot, 'workspaces', 's1')), true)
+    assert.equal(isInterviewWorkspace(linkRoot, join(realRoot, 'workspaces', 's1')), true)
+  } finally {
+    await rm(tempBase, { recursive: true, force: true })
+  }
+})
+
+test('skills 缓存与路径围栏：effectiveRoot 与 SKILL.md 按 mtime 轻量缓存，get() 校验 resolveWithin 拦截越界读取', async () => {
+  const tempBase = await mkdtemp(join(tmpdir(), 'dsh-skill-cache-'))
+  const profileDir = join(tempBase, 'profile')
+  const rootA = join(tempBase, 'root-a')
+  const rootB = join(tempBase, 'root-b')
+  const skillDir = join(tempBase, 'skills')
+  const outsideFile = join(tempBase, 'secret.md')
+  const previousProfile = process.env.DSH_PROFILE_DIR
+  process.env.DSH_PROFILE_DIR = profileDir
+  try {
+    await mkdir(profileDir, { recursive: true })
+    await mkdir(rootA, { recursive: true })
+    await mkdir(rootB, { recursive: true })
+    await mkdir(join(skillDir, 'demo-skill'), { recursive: true })
+    const skillFile = join(skillDir, 'demo-skill', 'SKILL.md')
+    await writeFile(skillFile, '---\nname: demo-skill\ndescription: 初版描述\n---\n初版正文\n', 'utf8')
+    await writeFile(outsideFile, '---\nname: secret\n---\n敏感数据\n', 'utf8')
+
+    let currentRoot = rootA
+    let rootReads = 0
+    const service = {
+      async effectiveRoot() {
+        rootReads += 1
+        return currentRoot
+      },
+    }
+    const { ctx, state } = fakeCtx()
+    registerInterviewSkills(ctx, service, { skillDir })
+
+    // 1) 非面试工作区连续多轮查询：settings.json mtime 未变时，effectiveRoot 只读一次
+    await state.provider.list({ cwd: join(tempBase, 'other-1') })
+    await state.provider.list({ cwd: join(tempBase, 'other-2') })
+    await state.provider.list({ cwd: join(tempBase, 'other-3') })
+    assert.equal(rootReads, 1, 'settings.json 未变更时不该每轮重复读盘')
+
+    // 2) 更新 settings.json 后（mtime 变化），缓存自动失效重读新工作区根
+    currentRoot = rootB
+    await writeSettings({ workspaceRoot: rootB })
+    const inRootB = await state.provider.list({ cwd: rootB })
+    assert.equal(rootReads, 2, 'settings.json 变更后应重新解析工作区根')
+    assert.equal(inRootB.candidates.length, 1)
+    assert.equal(inRootB.candidates[0].description, '初版描述')
+
+    // 3) SKILL.md 摘要缓存：文件未改直接复用同一摘要引用；文件改写后自动刷新摘要
+    const secondList = await state.provider.list({ cwd: rootB })
+    assert.equal(secondList.candidates[0], inRootB.candidates[0], 'SKILL.md mtime 未变时复用缓存摘要对象')
+    await new Promise(resolve => setTimeout(resolve, 25))
+    await writeFile(skillFile, '---\nname: demo-skill\ndescription: 更新后的描述\n---\n更新正文\n', 'utf8')
+    const thirdList = await state.provider.list({ cwd: rootB })
+    assert.equal(thirdList.candidates[0].description, '更新后的描述')
+
+    // 4) get() 正常读取包内技能，但拒绝任何越出 skillDir 的相对或绝对路径
+    const validDoc = await state.provider.get(thirdList.candidates[0], { cwd: rootB })
+    assert.equal(validDoc?.content.trim(), '更新正文')
+
+    const escapedRelative = await state.provider.get(
+      { name: 'evil', locator: { name: 'evil', path: '../secret.md' } },
+      { cwd: rootB },
+    )
+    assert.equal(escapedRelative, undefined, '相对路径越界必须被 resolveWithin 拦截')
+
+    const escapedAbsolute = await state.provider.get(
+      { name: 'evil', locator: { name: 'evil', path: outsideFile } },
+      { cwd: rootB },
+    )
+    assert.equal(escapedAbsolute, undefined, '绝对路径指向技能目录外必须被 resolveWithin 拦截')
+  } finally {
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE_DIR
+    else process.env.DSH_PROFILE_DIR = previousProfile
+    await rm(tempBase, { recursive: true, force: true })
+  }
 })
