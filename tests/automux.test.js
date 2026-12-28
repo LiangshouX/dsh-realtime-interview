@@ -91,7 +91,14 @@ test('摄像头停录 + 录音收尾 → 自动合成一次，偏移按两段起
     assert.equal(muxCalls.length, 1, '同一段画面只合成一次')
 
     const state = await service.getState(session.id)
-    assert.ok(state.recordings.some(item => item.name.startsWith('muxed-')))
+    const muxedRow = state.recordings.find(item => item.name.startsWith('muxed-'))
+    assert.ok(muxedRow)
+    assert.equal(muxedRow.muxed, true)
+    assert.ok(muxedRow.startedAt > 0, '合成文件继承画面的时间轴起点')
+    assert.match(muxedRow.url, /^\/interviewer\/media\//)
+    const audioRow = state.recordings.find(item => item.name === audioName)
+    assert.equal(audioRow.source, 'browser')
+    assert.ok(audioRow.endedAt >= audioRow.startedAt)
   })
 })
 

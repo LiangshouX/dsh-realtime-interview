@@ -113,6 +113,38 @@
    - 导出：`transcodeConcatMjpeg({ ffmpegPath, mjpegPath, concatListPath, outputPath })`、`muxInterviewMedia({ ffmpegPath, videoPath, audioPath, chapters, outputPath })`。
    - 失败铁律：任何转码/合流步骤失败时，**必须保留原始 `.mjpeg` / `.webm` 文件**，绝不删除唯一证据源。
 
+7. **准实时识别 HTTP 中继（`src/host/voice/realtime-relay.js`，`WP-36`；客户端 `WP-37`；Gate 3 接线）**
+   - 导出：`createRealtimeAsrRelay({ openSession, idleMs = 15000, maxStreams = 4, maxChunkBytes = 65536 })` →
+     `{ open(options), push(streamId, pcm), finish(streamId), abort(streamId), size(), closeAll() }`
+     - `openSession(options)` 由 Gate 注入（= `service.openRealtimeAsr(options)`，即 `createRealtimeAsrSession` 的返回对象）。
+     - `open` → `{ ok: true, streamId, provider, model }` | `{ ok: false, reason, hint }`；`streamId` 为 128 位随机十六进制。
+     - `push` / `finish` → `{ ok, results: Array<{ text, final, beginMs?, endMs? }>, reason?, hint? }`：**结果随请求捎回**（无需第二条长连接）。
+   - 路由（全部 JSON，挂在 `readResource`/`runAction` 内）：
+     - `POST /interviewer/api/asr/realtime/open`  body `{ sessionId?, language? }`
+     - `POST /interviewer/api/asr/realtime/<streamId>/audio`  body `{ pcmBase64 }`（16 kHz 单声道 PCM16 LE，单块 ≤ 64 KB，建议 ~200 ms 一块）
+     - `POST /interviewer/api/asr/realtime/<streamId>/finish` / `.../abort`
+   - 闸门：仅当有效配置 `asrRealtime !== false` 且识别服务为百炼（DashScope 协议）或 `auto` 时 `open` 才会成功；否则 `ok:false` + 原因，客户端无缝回落分段识别。
+
+8. **录制时间轴与自动合成（Gate 2.1 已落地）**
+   - `session.json.recordingSegments[<文件名去扩展名>] = { kind, source: 'camera'|'browser', startedAt, endedAt? }`。
+   - `getState().recordings[]` 每项追加：`url`（`/interviewer/media/<id>/<name>`）、`muxed`（是否 `muxed-*.mp4`）、`startedAt?`、`endedAt?`、`source?`。合成文件的时间轴 = 它所合成的那段画面。
+   - 播放进度换算：`seekSeconds = (turn.ts - recording.startedAt) / 1000`；无 `startedAt` 时回落 `turn.offsetMs / 1000`。
+   - `autoMuxRecording`（默认 `true`）：摄像头停录或录音收尾后后台自动合成 `muxed-<画面文件名>.mp4`；SSE `recording.updated` 的 `action` 取值：`started` / `finished` / `camera-started` / `camera-stopped` / `saved` / `muxed` / `mux-failed`（带 `reason` + `hint`）。手动重试：`POST /interviewer/api/sessions/<id>/mux`。
+
 6. **纵向对比与脱敏导出器（`src/host/exporter.js`，`WP-41`）**
    - 导出：`compareProfileSessions(profile, sessionsData)`、`exportSessionDossier(sessionBundle, { format: 'html' | 'md', redact: boolean })`。
    - 路由：`GET /interviewer/api/profiles/<id>/compare`、`POST /interviewer/api/sessions/<id>/export`。
+
+---
+
+## 5. Wave 3 客户端跨文件契约（单作用域 bundle）
+
+所有 `src/client/*.js` 被拼进**同一个**工厂函数作用域，函数声明会提升。跨文件引用**尚未合入的**组件时一律用 `typeof X === 'function'` 守卫（`typeof` 未声明标识符不会抛错），Gate 合入后自动生效。
+
+| 提供方 | 符号 | 签名 / 语义 | 消费方 |
+|---|---|---|---|
+| `86-scratchpad.js`（WP-32） | `ScratchpadDrawer` | `h(ScratchpadDrawer, { sessionId, active })`：自带浮动入口按钮、开合状态、`Ctrl+\`` 快捷键、读写 `sessions/<id>/scratchpad`；**定位为 `position: absolute`，相对最近的定位祖先** | `83-live.js`（WP-31）在 `position: relative` 的面试间根容器内挂载 |
+| `85-diagnostics.js`（WP-35） | `DiagnosticsPanel` | `h(DiagnosticsPanel, { sessionId?, config? })` | `81-settings.js`（同一 WP） |
+| `60-voice.js`（WP-37） | `useSpeech(status, config)` | 签名不变；**读取 `config.sessionId`** 并随 `tts/speak`、`tts/stream` 请求体发送（单场音色覆盖生效）；浏览器音色朗读时 `readLevel()` 返回合成口型包络 | `83-live.js` 传 `{ ...config, sessionId }` |
+| `60-voice.js`（WP-37） | `useSegmentAsr(onText, options)` | 签名与返回字段不变；可新增 `realtime: { active, provider }`；`interim` 在准实时模式下返回当前部分识别文本 | `83-live.js` 可选读取 `segmentAsr.realtime?.active` |
+| `83-live.js`（WP-31） | `LiveView` props | 新增可选回调 `props.onRealtime?.(connected: boolean)`：SSE 连上/断开时通知面板，Gate 3 在 `90-panel.js` 据此放慢轮询 | `90-panel.js`（Gate 3） |

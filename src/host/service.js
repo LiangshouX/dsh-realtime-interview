@@ -4483,6 +4483,22 @@ export class InterviewService {
       afterSeq: options.afterSeq,
       limit,
     })
+    // 录制文件带上时间轴（起止时刻 / 来源）与回放地址：报告页用它把转录 ts 换算成播放进度。
+    // 合成文件 `muxed-<stem>.mp4` 的时间轴 = 它所合成的那段画面。
+    const segments = recordingSegmentsOf(meta)
+    const timedRecordings = recordings.map(item => {
+      const stem = recordingStem(item.name)
+      const muxed = stem.startsWith('muxed-')
+      const seg = segments[muxed ? stem.slice('muxed-'.length) : stem]
+      return {
+        ...item,
+        muxed,
+        url: `/interviewer/media/${encodeURIComponent(meta.id)}/${encodeURIComponent(item.name)}`,
+        ...(Number.isFinite(seg?.startedAt) ? { startedAt: seg.startedAt } : {}),
+        ...(Number.isFinite(seg?.endedAt) ? { endedAt: seg.endedAt } : {}),
+        ...(typeof seg?.source === 'string' ? { source: seg.source } : {}),
+      }
+    })
     const turns = transcript.filter(row => row.role !== 'system')
     const asked = turns.filter(row => row.role === 'interviewer').length
     const answered = turns.filter(row => row.role === 'candidate').length
@@ -4548,7 +4564,7 @@ export class InterviewService {
         jdSections: documents.jdMeta.sections ?? {},
         jdWarnings: documents.jdMeta.warnings ?? [],
       },
-      recordings,
+      recordings: timedRecordings,
       report,
       // 等助手返回的任务（抓 JD / 出底稿 / 写报告）：面板据此显示 loading，
       // **loading 一定有终点**——成功即消失，失败带 reason + hint（AGENTS §7）。
