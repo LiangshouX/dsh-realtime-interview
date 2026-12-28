@@ -342,6 +342,27 @@ function nextRev(current) {
   return (Number.isInteger(current) && current >= 0 ? current : 0) + 1
 }
 
+/** How many recording segments `session.json.recordingSegments` keeps. */
+const RECORDING_SEGMENTS_MAX = 64
+
+/** File name without its extension (`video-x.mp4` / `video-x.mjpeg` → `video-x`). */
+function recordingStem(name) {
+  const text = String(name ?? '')
+  const dot = text.lastIndexOf('.')
+  return dot > 0 ? text.slice(0, dot) : text
+}
+
+/** A mutable copy of `session.json.recordingSegments`. */
+function recordingSegmentsOf(meta) {
+  const raw = meta?.recordingSegments
+  if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return {}
+  const out = {}
+  for (const [key, value] of Object.entries(raw)) {
+    if (value !== null && typeof value === 'object') out[key] = { ...value }
+  }
+  return out
+}
+
 /** Normalize round index (1-based positive integer). */
 function normalizeRoundIndexValue(value, fallback = 1) {
   const num = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value.trim()) : value
@@ -422,6 +443,8 @@ export class InterviewService {
     this.avatar = createAvatarService({ getWorkspaceRoot: () => this.effectiveRoot() })
     /** Per-session real-time SSE event bus (`CONTRACTS-V1 §4.1`). */
     this.events = createSessionEventBus()
+    /** Per-session serial chains for background auto-mux jobs. */
+    this.autoMuxChains = new Map()
     /** Bounded in-memory voice latency & failure telemetry ring (`WP-23`). */
     this.voiceTelemetry = createVoiceTelemetry()
     /**
@@ -1427,7 +1450,7 @@ export class InterviewService {
         }
       }
       const detached = Object.values(previousAgents).filter(id => id !== '').length
-      for (const key of ['startedAt', 'endedAt', 'pausedAt', 'pausedMs', 'agentTasks', 'recordingStartedAt']) delete meta[key]
+      for (const key of ['startedAt', 'endedAt', 'pausedAt', 'pausedMs', 'agentTasks', 'recordingStartedAt', 'recordingSegments']) delete meta[key]
       meta.status = SESSION_STATUS.DRAFT
       meta.agentSessions = { prepare: '', live: '' }
       meta.agentSessionId = ''
@@ -3872,6 +3895,11 @@ export class InterviewService {
       if (!result.ok) return result
       this.cameraRecordingSessionId = sessionId
       await this._ensureRecordingStartedAtUnlocked(dir)
+      await this._noteRecordingSegmentUnlocked(dir, `video-${stamp}-${nonce}`, {
+        kind: 'video',
+        source: 'camera',
+        startedAt: Number.isFinite(result.startedAt) ? result.startedAt : Date.now(),
+      })
       await this.touch(sessionId)
       this._publishSessionEvent(sessionId, 'recording.updated', {
         sessionId,
@@ -3889,7 +3917,7 @@ export class InterviewService {
    * @returns {Promise<object>}
    */
   async stopCameraRecording(sessionId) {
-    return this.sessionLock(sessionId, async () => {
+    const outcome = await this.sessionLock(sessionId, async () => {
       const dir = await this.sessionDir(sessionId)
       const result = await this.camera.stopRecording()
       if (this.cameraRecordingSessionId === sessionId) {
@@ -3898,6 +3926,12 @@ export class InterviewService {
       if (!result.ok) return result
       const name = result.path.split(/[\\/]/u).pop() ?? ''
       const info = await stat(result.path).catch(() => undefined)
+      await this._noteRecordingSegmentUnlocked(dir, recordingStem(name), {
+        kind: 'video',
+        source: 'camera',
+        ...(Number.isFinite(result.startedAt) ? { startedAt: result.startedAt } : {}),
+        endedAt: Number.isFinite(result.endedAt) ? result.endedAt : Date.now(),
+      })
       await this.touch(sessionId)
       this._publishSessionEvent(sessionId, 'recording.updated', {
         sessionId,
@@ -3915,6 +3949,8 @@ export class InterviewService {
         folder: join(dir, 'recordings'),
       }
     })
+    if (outcome?.ok === true) this._scheduleAutoMux(sessionId)
+    return outcome
   }
 
   /**
@@ -3984,6 +4020,11 @@ export class InterviewService {
       const target = resolveWithin(folder, name)
       await writeFile(target, Buffer.alloc(0))
       const recordingStartedAt = await this._ensureRecordingStartedAtUnlocked(dir)
+      await this._noteRecordingSegmentUnlocked(dir, recordingStem(name), {
+        kind,
+        source: 'browser',
+        startedAt: Date.now(),
+      })
       await this.touch(sessionId)
       this._publishSessionEvent(sessionId, 'recording.updated', {
         sessionId,
@@ -4030,11 +4071,12 @@ export class InterviewService {
   async finishRecording(sessionId, input = {}) {
     const name = String(input.name ?? '').trim()
     if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$/.test(name)) throw new Error(`非法的录像文件名：${name}`)
-    return this.sessionLock(sessionId, async () => {
+    const outcome = await this.sessionLock(sessionId, async () => {
       const { dir } = await this._requireSessionUnlocked(sessionId)
       const target = resolveWithin(join(dir, 'recordings'), name)
       const info = await stat(target).catch(() => undefined)
       if (info === undefined) return { ok: false, name, bytes: 0, reason: '这段录像没有落盘' }
+      await this._noteRecordingSegmentUnlocked(dir, recordingStem(name), { endedAt: Date.now() })
       await this.touch(sessionId)
       const kind = name.startsWith('audio') ? 'audio' : 'video'
       this._publishSessionEvent(sessionId, 'recording.updated', {
@@ -4052,6 +4094,8 @@ export class InterviewService {
         empty: info.size === 0,
       }
     })
+    if (outcome?.ok === true && outcome.kind === 'audio' && outcome.empty !== true) this._scheduleAutoMux(sessionId)
+    return outcome
   }
 
   /**
@@ -4085,11 +4129,13 @@ export class InterviewService {
    * @param {{videoName?: string, audioName?: string, outputName?: string, audioOffsetMs?: number}} [options]
    */
   async muxSessionRecordings(sessionId, options = {}) {
-    return this.sessionLock(sessionId, async () => {
+    // 1. 持锁只做「选输入 + 算偏移」；ffmpeg 合流可能耗时数十秒，必须在锁外跑，
+    //    否则会卡住同场的 appendTurn / 录制分块追加。
+    const plan = await this.sessionLock(sessionId, async () => {
       const { dir, meta } = await this._requireSessionUnlocked(sessionId)
       await this._syncCameraConfig()
-      const located = await locateFfmpeg({ ffmpegPath: this.camera.ffmpegPathOption || this.config.ffmpegPath })
-      if (!located?.path) {
+      const ffmpegPath = await this._locateMuxFfmpeg()
+      if (!ffmpegPath) {
         return {
           ok: false,
           reason: '未检测到 ffmpeg',
@@ -4114,44 +4160,194 @@ export class InterviewService {
       }
       const videoPath = pickVideo()
       const audioPath = pickAudio()
-      if (!videoPath || !audioPath) {
+      if (!videoPath || !audioPath || !await isFile(videoPath) || !await isFile(audioPath)) {
         return {
           ok: false,
           reason: '缺少可合流的摄像头 MP4 录像或录音文件',
           hint: '仅在同时拥有摄像头 MP4 与非空音频录制时可合成单文件回放；现有单轨文件可直接回放。',
         }
       }
+      const segments = recordingSegmentsOf(meta)
+      const videoSeg = segments[recordingStem(basename(videoPath))]
+      const audioSeg = segments[recordingStem(basename(audioPath))]
+      const videoStart = Number.isFinite(videoSeg?.startedAt) ? videoSeg.startedAt : undefined
+      const audioStart = Number.isFinite(audioSeg?.startedAt) ? audioSeg.startedAt : undefined
+      const audioOffsetMs = Number.isFinite(options.audioOffsetMs)
+        ? options.audioOffsetMs
+        : (videoStart !== undefined && audioStart !== undefined ? audioStart - videoStart : 0)
       const rawOut = sanitizeName(options.outputName) || `muxed-${Date.now()}.mp4`
       const outputName = rawOut.toLowerCase().endsWith('.mp4') ? rawOut : `${rawOut}.mp4`
       const outputPath = resolveWithin(folder, outputName)
       const turns = await this.getTranscript(sessionId)
-      const muxed = await muxInterviewMedia({
-        ffmpegPath: located.path,
+      return {
+        ok: true,
+        ffmpegPath,
         videoPath,
         audioPath,
+        outputName,
         outputPath,
-        audioOffsetMs: Number.isFinite(options.audioOffsetMs) ? options.audioOffsetMs : 0,
+        audioOffsetMs,
         turns,
-        recordingStartedAt: Number.isFinite(meta.recordingStartedAt) ? meta.recordingStartedAt : 0,
-      })
-      if (!muxed.ok) return muxed
-      const info = await stat(outputPath).catch(() => undefined)
+        // 章节时间轴以「画面」起点为零点；老场次没有分段记录时回落到本场首次录制时刻。
+        recordingStartedAt: videoStart ?? (Number.isFinite(meta.recordingStartedAt) ? meta.recordingStartedAt : 0),
+      }
+    })
+    if (plan.ok !== true) return plan
+
+    // 2. 锁外合流。
+    const muxed = await this._muxImpl({
+      ffmpegPath: plan.ffmpegPath,
+      videoPath: plan.videoPath,
+      audioPath: plan.audioPath,
+      outputPath: plan.outputPath,
+      audioOffsetMs: plan.audioOffsetMs,
+      turns: plan.turns,
+      recordingStartedAt: plan.recordingStartedAt,
+    })
+    if (!muxed.ok) return muxed
+
+    // 3. 重新持锁确认场次仍在（合流期间可能被重置/删除），再刷新指纹、广播。
+    return this.sessionLock(sessionId, async () => {
+      const meta = await readJsonIfExists(join(await this.sessionDir(sessionId), 'session.json'))
+      const info = await stat(plan.outputPath).catch(() => undefined)
+      if (meta === undefined || info === undefined) {
+        await rm(plan.outputPath, { force: true }).catch(() => {})
+        return { ok: false, reason: '合流期间这场面试被重置或删除了', hint: '原始文件如仍在，可以重新发起合成。' }
+      }
       await this.touch(sessionId)
       this._publishSessionEvent(sessionId, 'recording.updated', {
         sessionId,
         action: 'muxed',
-        name: outputName,
+        name: plan.outputName,
         kind: 'video',
-        bytes: info?.size ?? 0,
+        bytes: info.size,
+        ...(options.auto === true ? { auto: true } : {}),
       })
       return {
         ok: true,
-        name: outputName,
+        name: plan.outputName,
         kind: 'video',
-        bytes: info?.size ?? 0,
-        path: outputPath,
+        bytes: info.size,
+        path: plan.outputPath,
+        audioOffsetMs: plan.audioOffsetMs,
       }
     })
+  }
+
+  /** ffmpeg used for muxing (overridable in tests). */
+  async _locateMuxFfmpeg() {
+    const located = await locateFfmpeg({ ffmpegPath: this.camera.ffmpegPathOption || this.config.ffmpegPath })
+    return located?.path ?? ''
+  }
+
+  /** Mux implementation (overridable in tests). */
+  async _muxImpl(options) {
+    return muxInterviewMedia(options)
+  }
+
+  /**
+   * Record start/end timestamps of one recording file (keyed by file stem).
+   * Used to compute audio/video offsets for muxing and to know when a file is finished.
+   */
+  async _noteRecordingSegmentUnlocked(dir, stem, patch) {
+    if (typeof stem !== 'string' || stem === '') return
+    const metaPath = join(dir, 'session.json')
+    const meta = await readJsonIfExists(metaPath)
+    if (meta === undefined) return
+    const segments = recordingSegmentsOf(meta)
+    segments[stem] = { ...(segments[stem] ?? {}), ...patch }
+    const keys = Object.keys(segments)
+    if (keys.length > RECORDING_SEGMENTS_MAX) {
+      for (const key of keys.slice(0, keys.length - RECORDING_SEGMENTS_MAX)) delete segments[key]
+    }
+    meta.recordingSegments = segments
+    meta.updatedAt = Date.now()
+    meta.rev = nextRev(meta.rev)
+    await writeJsonAtomic(metaPath, meta)
+  }
+
+  /**
+   * 录制收尾后**自动合成**单文件回放（`autoMuxRecording`，默认开）。
+   *
+   * 后台跑、不阻塞响应；同一场串行（摄像头停录与录音收尾先后到达时不会重复合成）。
+   * 失败不抛错，而是通过 SSE `recording.updated(action: mux-failed)` 如实给出原因与出路。
+   *
+   * @param {string} sessionId
+   */
+  _scheduleAutoMux(sessionId) {
+    const previous = this.autoMuxChains.get(sessionId) ?? Promise.resolve()
+    const next = previous
+      .then(async () => {
+        const effective = await this.effectiveConfig()
+        if (effective.autoMuxRecording === false) return []
+        return this._autoMuxSession(sessionId)
+      })
+      .catch(() => [])
+    this.autoMuxChains.set(sessionId, next)
+    next.finally(() => {
+      if (this.autoMuxChains.get(sessionId) === next) this.autoMuxChains.delete(sessionId)
+    })
+    this.lastAutoMux = next
+    return next
+  }
+
+  /** Pair every finished camera MP4 with the most-overlapping finished audio track and mux it once. */
+  async _autoMuxSession(sessionId) {
+    let dir
+    try {
+      dir = await this.sessionDir(sessionId)
+    } catch {
+      return []
+    }
+    const meta = await readJsonIfExists(join(dir, 'session.json'))
+    if (meta === undefined) return []
+    const segments = recordingSegmentsOf(meta)
+    const recordings = await this.listRecordings(sessionId)
+    const names = new Set(recordings.map(item => item.name))
+    const videos = recordings.filter(item => item.name.toLowerCase().endsWith('.mp4')
+      && !item.name.startsWith('muxed-')
+      && segments[recordingStem(item.name)]?.source === 'camera')
+    const audios = recordings.filter(item => {
+      const seg = segments[recordingStem(item.name)]
+      return item.kind === 'audio' && item.bytes > 0
+        && Number.isFinite(seg?.startedAt) && Number.isFinite(seg?.endedAt)
+    })
+    const results = []
+    for (const video of videos) {
+      const stem = recordingStem(video.name)
+      const outputName = `muxed-${stem}.mp4`
+      if (names.has(outputName)) continue
+      const vSeg = segments[stem]
+      if (!Number.isFinite(vSeg?.startedAt) || !Number.isFinite(vSeg?.endedAt)) continue
+      let best
+      let bestOverlap = 0
+      for (const audio of audios) {
+        const aSeg = segments[recordingStem(audio.name)]
+        const overlap = Math.min(vSeg.endedAt, aSeg.endedAt) - Math.max(vSeg.startedAt, aSeg.startedAt)
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap
+          best = audio
+        }
+      }
+      if (best === undefined) continue
+      const result = await this.muxSessionRecordings(sessionId, {
+        videoName: video.name,
+        audioName: best.name,
+        outputName,
+        auto: true,
+      }).catch(error => ({ ok: false, reason: error && error.message ? error.message : String(error) }))
+      if (result.ok !== true) {
+        this._publishSessionEvent(sessionId, 'recording.updated', {
+          sessionId,
+          action: 'mux-failed',
+          name: outputName,
+          reason: String(result.reason ?? '合成失败').slice(0, 300),
+          hint: result.hint ?? '原始录像与录音都已保留，可以分别播放，或在报告页手动重试合成。',
+        })
+      }
+      results.push({ video: video.name, audio: best.name, ...result })
+    }
+    return results
   }
 
   /**

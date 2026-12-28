@@ -177,6 +177,10 @@ export const SETTING_SPECS = {
   // 隐私：允许录像 / 允许录音（关掉 = 面板不出现对应录制入口）
   recordVideo: { kind: 'boolean' },
   recordAudio: { kind: 'boolean' },
+  // 录制收尾后自动把摄像头画面与录音合成带题号章节的单文件 MP4（需要 ffmpeg）
+  autoMuxRecording: { kind: 'boolean' },
+  // 准实时识别：识别服务是百炼（DashScope）时边说边出字；关掉 = 只用分段识别
+  asrRealtime: { kind: 'boolean' },
   // 面试间保护
   guardEnabled: { kind: 'boolean' },
   guardQuiet: { kind: 'boolean' },
@@ -405,6 +409,8 @@ export const BUNDLE_DEFAULTS = {
   cameraBackend: 'auto',
   recordVideo: true,
   recordAudio: true,
+  autoMuxRecording: true,
+  asrRealtime: true,
   guardEnabled: true,
   guardQuiet: false,
   answerMode: 'manual',
@@ -498,6 +504,8 @@ export function resolveConfig(raw) {
     cameraBackend: oneOf(config.cameraBackend, ['auto', 'ffmpeg', 'chromium-mf'], 'auto'),
     recordVideo: flag(config.recordVideo, true),
     recordAudio: flag(config.recordAudio, true),
+    autoMuxRecording: flag(config.autoMuxRecording, true),
+    asrRealtime: flag(config.asrRealtime, true),
     guardEnabled: flag(config.guardEnabled, true),
     guardQuiet: flag(config.guardQuiet, false),
     // 话轮（docs/TURN-TAKING.md §4）：默认 manual——升级不改变任何用户

@@ -66,6 +66,10 @@
 #                   ffmpeg，失败自动回落浏览器采集。
 #   recordVideo     是否默认开启摄像头录像（true/false）。
 #   recordAudio     是否默认开启录音（true/false）。
+#   autoMuxRecording 录制收尾后自动合成单文件回放 MP4（摄像头画面 + 录音 + 题号章节，
+#                   需要 ffmpeg；默认 true）。合成失败时原始文件全部保留。
+#   asrRealtime     准实时识别（百炼 DashScope 识别时边说边出字；默认 true，
+#                   其他识别服务或连不上时自动回落分段识别）。
 #   answerMode      话轮模式：manual | auto（docs/TURN-TAKING.md §4）。
 #                   manual = 回答手动点发送（默认，与旧行为一致）；
 #                   auto = 答完静音约 turnEndSilenceMs 后自动提交。
@@ -122,6 +126,8 @@
         cameraBackend: 'auto'
         recordVideo: true
         recordAudio: true
+        autoMuxRecording: true
+        asrRealtime: true
         guardEnabled: true
         guardQuiet: false
         answerMode: 'manual'

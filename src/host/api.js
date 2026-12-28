@@ -333,6 +333,8 @@ async function readResource(service, segments, query) {
       ttsVoice: effective.ttsVoice,
       recordVideo: effective.recordVideo,
       recordAudio: effective.recordAudio,
+      autoMuxRecording: effective.autoMuxRecording !== false,
+      asrRealtime: effective.asrRealtime !== false,
       guardEnabled: effective.guardEnabled,
       guardQuiet: effective.guardQuiet ?? false,
       cameraBackend: effective.cameraBackend,

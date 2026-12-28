@@ -127,9 +127,9 @@ const ANCHORS = [
 // | `src/host/paths.js` | 51 | 包内只读素材目录 | `export const ASSET_DIR` |
 // | `src/host/paths.js` | 54 | 路由前缀 | `export const API_PREFIX` |
 // | `src/host/paths.js` | 152 | 设置白名单 | `export const SETTING_SPECS` |
-// | `src/host/paths.js` | 380 | 发版默认值 | `export const BUNDLE_DEFAULTS` |
-// | `src/host/paths.js` | 377 | BUNDLE_DEFAULTS 一致性注释 | `必须与 cordis.patch.yml` |
-// | `src/host/paths.js` | 443 | 配置归一 | `export function resolveConfig` |
+// | `src/host/paths.js` | 384 | 发版默认值 | `export const BUNDLE_DEFAULTS` |
+// | `src/host/paths.js` | 381 | BUNDLE_DEFAULTS 一致性注释 | `必须与 cordis.patch.yml` |
+// | `src/host/paths.js` | 449 | 配置归一 | `export function resolveConfig` |
 // | `src/host/avatar.js` | 304 | 形象资源服务 | `export function createAvatarService` |
 // ANCHORS:END
 
