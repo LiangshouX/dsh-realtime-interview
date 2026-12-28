@@ -381,3 +381,71 @@ test('语音路由：presets / credentials / set / clear 都通，响应里 grep
     assert.match(badKind.body.data.reason, /tts 或 asr/)
   })
 })
+
+test('updateSettings：所有 explicitKeys 锁定项统一归入 ignored 并说明理由', async () => {
+  await withEnv(async ({ root }) => {
+    const service = new InterviewService({
+      config: {
+        workspaceRoot: root,
+        ttsProvider: 'mimo',
+        cameraBackend: 'ffmpeg',
+        ffmpegPath: 'D:/pinned/ffmpeg.exe',
+      },
+      ctx: { get: () => undefined },
+    })
+    const result = await service.updateSettings({
+      workspaceRoot: 'D:/other-root',
+      ttsProvider: 'browser',
+      cameraBackend: 'chromium-mf',
+      ffmpegPath: 'D:/panel/ffmpeg.exe',
+      guardQuiet: true,
+    })
+    assert.deepEqual(result.applied, { guardQuiet: true })
+    const ignoredKeys = result.ignored.map(item => item.key).sort()
+    assert.deepEqual(ignoredKeys, ['cameraBackend', 'ffmpegPath', 'ttsProvider', 'workspaceRoot'])
+    for (const item of result.ignored) {
+      assert.match(item.reason, /配置文件/)
+      assert.ok(item.reason.includes(item.key))
+    }
+  })
+})
+
+test('cameraDevices 与 cameraDiagnose：调用前同步面板保存的 ffmpegPath / chromiumPath / cameraBackend', async () => {
+  await withEnv(async ({ root }) => {
+    const service = new InterviewService({ config: { workspaceRoot: root }, ctx: { get: () => undefined } })
+    await service.updateSettings({
+      ffmpegPath: 'D:/custom-bin/ffmpeg.exe',
+      chromiumPath: 'D:/custom-bin/chrome.exe',
+      cameraBackend: 'chromium-mf',
+    })
+
+    const snapshots = []
+    service.camera.devices = async function stubDevices() {
+      snapshots.push({
+        op: 'devices',
+        ffmpegPathOption: this.ffmpegPathOption,
+        chromiumPathOption: this.chromiumPathOption,
+        backendPreference: this.backendPreference,
+      })
+      return { ok: true, video: [], audio: [] }
+    }
+    service.camera.diagnose = async function stubDiagnose() {
+      snapshots.push({
+        op: 'diagnose',
+        ffmpegPathOption: this.ffmpegPathOption,
+        chromiumPathOption: this.chromiumPathOption,
+        backendPreference: this.backendPreference,
+      })
+      return { ok: true }
+    }
+
+    await service.cameraDevices()
+    await service.cameraDiagnose()
+    assert.equal(snapshots.length, 2)
+    for (const snap of snapshots) {
+      assert.equal(snap.ffmpegPathOption, 'D:/custom-bin/ffmpeg.exe')
+      assert.equal(snap.chromiumPathOption, 'D:/custom-bin/chrome.exe')
+      assert.equal(snap.backendPreference, 'chromium-mf')
+    }
+  })
+})

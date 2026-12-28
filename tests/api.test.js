@@ -5,7 +5,7 @@ import { rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { InterviewService } from '../src/host/service.js'
-import { registerApi } from '../src/host/api.js'
+import { isTrustedRequest, registerApi } from '../src/host/api.js'
 import { writeSettings } from '../src/host/paths.js'
 
 // **不要用 `new URL(...).pathname`。** Windows 上它会给出 `/D:/Code/...`，
@@ -49,11 +49,12 @@ async function makeApi(service) {
   }
   registerApi(ctx, service)
 
-  return async (method, path, body, headers) => {
+  return async (method, path, body, headers, socket) => {
     const req = {
       method,
       url: path,
       headers: { host: '127.0.0.1:45678', ...(headers ?? {}) },
+      ...(socket === undefined ? {} : { socket }),
       // **必须 yield。** 宿主读请求体就是 `for await (const chunk of req)`——
       // 只往数组里塞而不 yield，它收到的是空体。
       async *[Symbol.asyncIterator]() {
@@ -65,12 +66,19 @@ async function makeApi(service) {
     let status = 0
     let payload = ''
     const res = {
+      on() {
+        return res
+      },
       writeHead(code) {
         status = code
         return res
       },
+      write(chunk) {
+        if (chunk !== undefined) payload += String(chunk)
+        return true
+      },
       end(chunk) {
-        if (chunk !== undefined) payload = String(chunk)
+        if (chunk !== undefined) payload += String(chunk)
         return res
       },
     }
@@ -108,9 +116,11 @@ test('GET /config：面板的第一个请求必须成功', async () => {
     assert.equal(root.source, 'config')
     assert.ok(root.reason.length > 0, '必须说清为什么是这个目录')
 
-    // 面板还要靠这几个字段决定要不要显示录像/录音按钮。
+    // 面板还要靠这几个字段决定要不要显示录像/录音按钮与静音守卫。
     assert.equal(typeof body.data.recordVideo, 'boolean')
     assert.equal(typeof body.data.recordAudio, 'boolean')
+    assert.equal(typeof body.data.guardEnabled, 'boolean')
+    assert.equal(typeof body.data.guardQuiet, 'boolean')
     assert.ok(body.data.asrProvider.length > 0)
   } finally {
     await rm(workspaceRoot, { recursive: true, force: true })
@@ -375,6 +385,88 @@ test('话轮路由：config 带 answerMode；start 派开场；pause/unpause/sil
 
     const finished = await call('POST', `/interviewer/api/sessions/${id}/finish`, {})
     assert.equal(finished.body.data.session.status, 'done')
+  } finally {
+    await rm(workspaceRoot, { recursive: true, force: true })
+  }
+})
+
+test('信任围栏加固：校验 socket.remoteAddress 环回地址，且拦截跨端口 Referer 偷嵌摄像头流', async () => {
+  const { service, workspaceRoot } = await makeService()
+  try {
+    const call = await makeApi(service)
+
+    // 1) 环回 socket 地址全部放行（含 IPv4 / IPv6 / IPv4-mapped IPv6 / 无 socket 测试桩）
+    for (const remoteAddress of ['127.0.0.1', '::1', '::ffff:127.0.0.1']) {
+      assert.equal(isTrustedRequest({ headers: { host: '127.0.0.1:45678' }, socket: { remoteAddress } }), true)
+      const okRes = await call('GET', '/interviewer/api/sessions', undefined, undefined, { remoteAddress })
+      assert.equal(okRes.status, 200)
+    }
+
+    // 2) 非环回远端地址即使伪造 Host: 127.0.0.1 也一律 403
+    for (const remoteAddress of ['192.168.1.88', '10.0.0.5', '::ffff:192.168.1.88']) {
+      assert.equal(isTrustedRequest({ headers: { host: '127.0.0.1:45678' }, socket: { remoteAddress } }), false)
+      const blocked = await call('GET', '/interviewer/api/sessions', undefined, undefined, { remoteAddress })
+      assert.equal(blocked.status, 403)
+    }
+
+    // 3) /interviewer/camera/stream 校验非跨端口 Referer
+    const crossPortStream = await call('GET', '/interviewer/camera/stream', undefined, {
+      host: '127.0.0.1:45678',
+      referer: 'http://127.0.0.1:3000/malicious.html',
+    })
+    assert.equal(crossPortStream.status, 403, '同机其他端口网页嵌 <img> 必须 403 拦截')
+
+    const badRefererStream = await call('GET', '/interviewer/camera/stream', undefined, {
+      host: '127.0.0.1:45678',
+      referer: ':::not-a-valid-url',
+    })
+    assert.equal(badRefererStream.status, 403)
+
+    const sameHostStream = await call('GET', '/interviewer/camera/stream', undefined, {
+      host: '127.0.0.1:45678',
+      referer: 'http://127.0.0.1:45678/interviewer',
+    })
+    assert.equal(sameHostStream.status, 200)
+
+    const noRefererStream = await call('GET', '/interviewer/camera/stream', undefined, {
+      host: '127.0.0.1:45678',
+    })
+    assert.equal(noRefererStream.status, 200)
+  } finally {
+    service.camera.stop()
+    await rm(workspaceRoot, { recursive: true, force: true })
+  }
+})
+
+test('resourceSegments 安全解码：中文岗位档案路由收发删除畅通，畸形编码与越界编码回 400', async () => {
+  const { service, workspaceRoot } = await makeService()
+  try {
+    const call = await makeApi(service)
+    const chineseProfileId = '阿里云-高级后端工程师'
+    const encoded = encodeURIComponent(chineseProfileId)
+
+    const saved = await call('POST', `/interviewer/api/profiles/${encoded}`, {
+      title: '阿里云 · 高级后端',
+      jdText: '负责分布式存储',
+    })
+    assert.equal(saved.status, 200)
+    assert.equal(saved.body.data.profile.id, chineseProfileId)
+
+    const fetched = await call('GET', `/interviewer/api/profiles/${encoded}`)
+    assert.equal(fetched.status, 200)
+    assert.equal(fetched.body.data.profile.title, '阿里云 · 高级后端')
+
+    const deleted = await call('POST', `/interviewer/api/profiles/${encoded}/delete`, {})
+    assert.equal(deleted.status, 200)
+    assert.equal(deleted.body.data.deleted, true)
+
+    // 畸形百分号编码应优雅返回 400，而不是抛未捕获 URIError
+    const malformed = await call('GET', '/interviewer/api/profiles/%E0%A4%A')
+    assert.equal(malformed.status, 400)
+
+    // 编码后的 ../ 仍作为单段交给 id 校验拒绝
+    const traversal = await call('GET', '/interviewer/api/profiles/..%2Fescape')
+    assert.equal(traversal.status, 400)
   } finally {
     await rm(workspaceRoot, { recursive: true, force: true })
   }

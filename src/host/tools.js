@@ -15,6 +15,10 @@
  *   - 模型负责**内容与判断**。
  */
 import { SESSION_STATUS } from './service.js'
+import { createCachedRootResolver, isInterviewWorkspace } from './skills.js'
+
+/** 非面试工作区仅暴露的轻量入口工具。 */
+const ENTRY_TOOL_NAMES = new Set(['interview_prepare', 'interview_list_sessions'])
 
 /** Remove `undefined` members so the value is lossless JSON. */
 function clean(value) {
@@ -77,8 +81,22 @@ function tool(name, description, parameters, execute) {
  * @param {import('./service.js').InterviewService} service
  */
 export function registerTools(ctx, service) {
-  /** The tools are always available: an interview can start from nothing. */
-  const when = async () => true
+  const resolveRoot = createCachedRootResolver(service)
+  const alwaysAvailable = async () => true
+  const workspaceScoped = async toolCtx => {
+    const rawCwd = typeof toolCtx?.cwd === 'string'
+      ? toolCtx.cwd.trim()
+      : (typeof toolCtx?.session?.cwd === 'string' ? toolCtx.session.cwd.trim() : '')
+    // 拿不到 cwd 时保持向后兼容，绝不误伤面试会话。
+    if (rawCwd === '') return true
+    try {
+      const root = await resolveRoot()
+      if (typeof root !== 'string' || root.trim() === '') return true
+      return isInterviewWorkspace(root, rawCwd)
+    } catch {
+      return true
+    }
+  }
 
   const sessionProperty = {
     type: 'string',
@@ -123,7 +141,10 @@ export function registerTools(ctx, service) {
       },
       async args => {
         const task = String(args.task ?? '')
-        const sessionId = String(args.sessionId ?? '')
+        if (!['fetch-jd', 'checklist', 'report', 'start', 'continue', 'resume'].includes(task)) {
+          throw new Error('task 只能是 fetch-jd / checklist / report / start / continue / resume')
+        }
+        const sessionId = await resolveSession(service, args.sessionId)
         if (task === 'fetch-jd') {
           return service.requestAgentJd(sessionId, String(args.url ?? ''), args.hostSessionId)
         }
@@ -134,16 +155,13 @@ export function registerTools(ctx, service) {
           return service.requestAgentReport(sessionId, args.hostSessionId)
         }
         if (task === 'start') {
-          return service.requestAgentStart(await resolveSession(service, args.sessionId))
+          return service.requestAgentStart(sessionId)
         }
         if (task === 'continue') {
           // 不带回答原文时自动取转录里最后一条 candidate 回答。
-          return service.requestAgentContinue(await resolveSession(service, args.sessionId))
+          return service.requestAgentContinue(sessionId)
         }
-        if (task === 'resume') {
-          return service.requestAgentResume(await resolveSession(service, args.sessionId))
-        }
-        throw new Error('task 只能是 fetch-jd / checklist / report / start / continue / resume')
+        return service.requestAgentResume(sessionId)
       },
     ),
     tool(
@@ -390,10 +408,7 @@ export function registerTools(ctx, service) {
         url: { type: 'string', description: '这个 JD 的来源链接（可选）。' },
       },
       async args => {
-        const sessionId = args.sessionId ?? service.selectedSessionId
-        if (typeof sessionId !== 'string' || sessionId === '') {
-          throw new Error('没指定是哪一场面试——先调用 interview_list_sessions 看看有哪些场次')
-        }
+        const sessionId = await resolveSession(service, args.sessionId)
         const saved = await service.setJd(sessionId, { text: args.text, url: args.url })
         const state = await service.getState(sessionId)
         return {
@@ -413,10 +428,7 @@ export function registerTools(ctx, service) {
         archived: { type: 'boolean', description: 'true 归档，false 取消归档。', required: true },
       },
       async args => {
-        const sessionId = args.sessionId ?? service.selectedSessionId
-        if (typeof sessionId !== 'string' || sessionId === '') {
-          throw new Error('没指定是哪一场面试——先调用 interview_list_sessions 看看有哪些场次')
-        }
+        const sessionId = await resolveSession(service, args.sessionId)
         const session = await service.setArchived(sessionId, args.archived === true)
         return { sessionId, archived: session.archived === true, title: session.title }
       },
@@ -439,10 +451,7 @@ export function registerTools(ctx, service) {
         if (typeof args.text === 'string' && args.text.trim() !== '') {
           return { resume: await service.saveResume({ text: args.text, title: args.title }) }
         }
-        const sessionId = args.sessionId ?? service.selectedSessionId
-        if (typeof sessionId !== 'string' || sessionId === '') {
-          throw new Error('既没给简历正文，也没指定从哪场面试取——两边都得有一个')
-        }
+        const sessionId = await resolveSession(service, args.sessionId)
         return { resume: await service.saveResumeFromSession(sessionId, args.title) }
       },
     ),
@@ -454,10 +463,7 @@ export function registerTools(ctx, service) {
         sessionId: { type: 'string', description: '面试会话 id；省略则用最近一场。' },
       },
       async args => {
-        const sessionId = args.sessionId ?? service.selectedSessionId
-        if (typeof sessionId !== 'string' || sessionId === '') {
-          throw new Error('没指定是哪一场面试——先调用 interview_list_sessions 看看有哪些场次')
-        }
+        const sessionId = await resolveSession(service, args.sessionId)
         const applied = await service.applyResume(sessionId, args.resumeId)
         return { sessionId, resumeId: args.resumeId, chars: applied.chars }
       },
@@ -540,6 +546,20 @@ export function registerTools(ctx, service) {
       },
     ),
     tool(
+      'interview_delete_profile',
+      '删掉一份岗位档案。已经继承过这份档案的面试会话不受影响——它们各自存着快照。',
+      {
+        profileId: { type: 'string', description: '岗位档案 id。', required: true },
+      },
+      async args => {
+        const id = typeof args.profileId === 'string' && args.profileId.trim() !== ''
+          ? args.profileId.trim()
+          : (typeof args.id === 'string' ? args.id.trim() : '')
+        if (id === '') throw new Error('必须指定 profileId')
+        return await service.deleteProfile(id)
+      },
+    ),
+    tool(
       'interview_asr_status',
       '读当前语音识别链路的状态：宿主的语音服务还是插件自己的服务端识别（以及为什么这么选），拿不到时回落浏览器。',
       {},
@@ -569,7 +589,10 @@ export function registerTools(ctx, service) {
     ),
   ]
 
-  const disposers = definitions.map(definition => ctx.tools.register(definition, { when }))
+  const disposers = definitions.map(definition => {
+    const when = ENTRY_TOOL_NAMES.has(definition.name) ? alwaysAvailable : workspaceScoped
+    return ctx.tools.register(definition, { when })
+  })
   return () => {
     for (const dispose of disposers.reverse()) dispose()
   }

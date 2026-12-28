@@ -260,3 +260,77 @@ test('助手派单：宿主没有会话接口时给出能走的下一步', async
     await rm(workspaceRoot, { recursive: true, force: true })
   }
 })
+
+test('简历缺失防御：saveResumeFromSession / getResume / applyResume 遇缺失 resume.txt 不抛 undefined TypeError', async () => {
+  const { service, workspaceRoot } = await makeService()
+  try {
+    const emptySession = await service.createSession({ title: '无简历场' })
+    await assert.rejects(
+      () => service.saveResumeFromSession(emptySession.id, '空'),
+      /还没有简历/,
+    )
+
+    // 构造 meta.json 存在但 resume.txt 缺失的残损库条目（且 meta.chars 缺失以覆盖 text.length 分支）
+    const saved = await service.saveResume({ title: '残损简历', text: '临时内容' })
+    const resumeDir = await service.resumeDir(saved.id)
+    await rm(join(resumeDir, 'resume.txt'), { force: true })
+    const { writeJsonAtomic } = await import('../src/host/fsx.js')
+    await writeJsonAtomic(join(resumeDir, 'meta.json'), { id: saved.id, title: '残损简历' })
+
+    const loaded = await service.getResume(saved.id)
+    assert.equal(loaded.text, '')
+    assert.equal(loaded.chars, 0)
+
+    const targetSession = await service.createSession({ title: '原简历保留场', resumeText: '原有简历' })
+    await assert.rejects(
+      () => service.applyResume(targetSession.id, saved.id),
+      /简历正文不存在或为空/,
+    )
+    assert.equal((await service.getDocuments(targetSession.id)).resume, '原有简历')
+  } finally {
+    await rm(workspaceRoot, { recursive: true, force: true })
+  }
+})
+
+test('migrateWorkspaceData：支持四目录迁移、缺失子目录不报错、禁止迁入原目录子目录、统计实际新增条目数', async () => {
+  const { service, workspaceRoot } = await makeService()
+  const targetRoot = join(ROOT, '.tmp-test', `migrate-dst-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`)
+  try {
+    // 1) 原目录只有 workspaces（无 resumes / archive，且删掉 profiles 验证 await isDirectory）
+    const s1 = await service.createSession({ title: '迁出场1', resumeText: '简历1' })
+    await rm(join(workspaceRoot, 'profiles'), { recursive: true, force: true })
+    const first = await service.migrateWorkspaceData(workspaceRoot, targetRoot)
+    assert.equal(first.copied, true)
+    assert.equal(first.error, undefined)
+    assert.equal(first.sessions, 1)
+    assert.equal(first.profiles, 0)
+    assert.equal(first.resumes, 0)
+    assert.equal(first.archives, 0)
+
+    // 2) 禁止向原目录的子目录递归复制
+    const nested = await service.migrateWorkspaceData(workspaceRoot, join(workspaceRoot, 'nested-sub'))
+    assert.equal(nested.copied, false)
+    assert.match(nested.error, /子目录/)
+    await assert.rejects(
+      () => service.setWorkspaceRoot(join(workspaceRoot, 'nested-sub-2'), workspaceRoot),
+      /子目录/,
+    )
+
+    // 3) 原目录新增 1 场会话、1 份档案、1 份简历、1 份重置归档后再次迁入已有 s1 的 targetRoot：只统计实际新增条目数
+    const s2 = await service.createSession({ title: '迁出场2' })
+    await service.appendTurn(s2.id, { role: 'candidate', text: '留痕' })
+    await service.resetSession(s2.id, { mode: 'archive' })
+    await service.saveProfile({ title: '迁出档案', jdText: 'JD' })
+    await service.saveResume({ title: '迁出简历', text: '简历正文' })
+
+    const second = await service.migrateWorkspaceData(workspaceRoot, targetRoot)
+    assert.equal(second.copied, true)
+    assert.equal(second.sessions, 1, 'targetRoot 已有 s1，本次只新增 s2，应统计为 1 而非总数 2')
+    assert.equal(second.profiles, 1)
+    assert.equal(second.resumes, 1)
+    assert.equal(second.archives, 1)
+  } finally {
+    await rm(workspaceRoot, { recursive: true, force: true })
+    await rm(targetRoot, { recursive: true, force: true })
+  }
+})
