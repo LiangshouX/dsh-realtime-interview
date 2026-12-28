@@ -1,9 +1,7 @@
 /**
  * 凭据 seam：**只进不出**的读写层。
  *
- * **为什么要有这一层。** ASR 与 TTS 都需要 API key，但两条链的
- * "宿主兜底"不一样：ASR 还能退一步用宿主 LLM provider 自己的凭据字段，
- * TTS 没有这个兜底。把顺序抽出来，两边就只描述差异。
+ * ASR 与 TTS 按预设或显式配置的凭据名读取宿主存储及环境变量。
  *
  * **纪律（不可破）：密钥永远不进配置文件、不进日志、不进响应。**
  * 面板能看到的只是 `configured` 与 `source`，不是值本身。写也只能写进
@@ -57,7 +55,7 @@ const MAX_SECRET_CHARS = 8192
  * Resolve one secret.
  *
  * @param {any} ctx the plugin context
- * @param {{literal?: string, envName: string, hostValue?: string}} input
+ * @param {{literal?: string, envName: string}} input
  * @returns {Promise<{value: string, source: 'config'|'host'|'env'|'none', detail: string}>}
  */
 export async function resolveSecret(ctx, input) {
@@ -72,8 +70,9 @@ export async function resolveSecret(ctx, input) {
   if (credentials !== undefined && typeof credentials.resolve === 'function') {
     try {
       const resolved = await credentials.resolve(credentialRef(envName))
-      if (resolved !== null && resolved !== undefined && typeof resolved.value === 'string' && resolved.value !== '') {
-        return { value: resolved.value, source: 'host', detail: `宿主的 credentials（${envName}）` }
+      const value = typeof resolved?.value === 'string' ? resolved.value.trim() : ''
+      if (value !== '') {
+        return { value, source: 'host', detail: `宿主的 credentials（${envName}）` }
       }
     } catch {
       // seam 不可用（宿主版本不同或未启用）：走环境变量。
@@ -82,9 +81,6 @@ export async function resolveSecret(ctx, input) {
 
   const fromEnv = typeof process.env?.[envName] === 'string' ? process.env[envName].trim() : ''
   if (fromEnv !== '') return { value: fromEnv, source: 'env', detail: `环境变量 ${envName}` }
-
-  const hostValue = typeof input.hostValue === 'string' ? input.hostValue.trim() : ''
-  if (hostValue !== '') return { value: hostValue, source: 'host', detail: '宿主 provider 的凭据字段' }
 
   return { value: '', source: 'none', detail: envName }
 }
@@ -182,21 +178,30 @@ export async function setSecret(ctx, ref, value) {
     }
   }
 
-  const secret = typeof value === 'string' ? value.trim() : ''
+  const raw = typeof value === 'string' ? value : ''
+  if (/[\r\n]/.test(raw)) {
+    return {
+      ok: false,
+      ref: name,
+      reason: '密钥不能包含换行。',
+      hint: '粘贴时如果带进了换行，删掉换行再试一次。',
+    }
+  }
+  const secret = raw.trim()
+  if (/[^\x20-\x7e\t]/.test(raw) || /\t/.test(secret)) {
+    return {
+      ok: false,
+      ref: name,
+      reason: '密钥包含不可见字符或非法字符，请重新复制。',
+      hint: '只复制密钥本身，再粘贴保存。',
+    }
+  }
   if (secret === '') {
     return {
       ok: false,
       ref: name,
       reason: '密钥是空的。',
       hint: '要删除已保存的密钥请用「清除」；宿主不接受空字符串写入。',
-    }
-  }
-  if (/[\r\n]/.test(secret)) {
-    return {
-      ok: false,
-      ref: name,
-      reason: '密钥不能包含换行。',
-      hint: '粘贴时如果带进了换行，删掉换行再试一次。',
     }
   }
   if (secret.length > MAX_SECRET_CHARS) {

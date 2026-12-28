@@ -1,29 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { resolveAsrConfig, joinEndpoint, endpointFor, pickProtocol, stripVersionSegment } from '../src/host/asr.js'
+import { resolveAsrConfig, joinEndpoint, endpointFor, pickProtocol, stripVersionSegment, describeAsr, transcribeAudio } from '../src/host/asr.js'
 
 /** A fake service carrying just what the ASR resolver reads. */
 function fakeService(config = {}, host = undefined) {
   return { config, ctx: host }
-}
-
-/** A fake host that exposes one configured provider. */
-function fakeHost(provider, extra = {}) {
-  return {
-    get(key) {
-      if (key === 'agentDefaultModel') {
-        return { currentSelection: () => ({ provider, model: extra.model ?? 'host-model' }) }
-      }
-      if (key === 'llm') {
-        return {
-          async listProviders() {
-            return [{ id: provider, name: provider, ...extra.providerFields }]
-          },
-        }
-      }
-      return undefined
-    },
-  }
 }
 
 test('什么都没配时回落到浏览器识别，并说明原因', async () => {
@@ -46,30 +27,102 @@ test('显式配了 key 与 baseUrl 就走服务端', async () => {
   assert.equal(settings.model, 'whisper-1')
 })
 
-test('宿主给了端点与凭据时继承宿主', async () => {
-  const settings = await resolveAsrConfig(fakeService({ asrApiKeyEnv: 'DSH_TEST_NO_SUCH_KEY' },
-    fakeHost('minimax', {
-      model: 'minimax-speech',
-      providerFields: { baseUrl: 'https://api.minimaxi.com', apiKey: 'sk-host' },
-    })))
-  assert.equal(settings.mode, 'server')
-  assert.equal(settings.source, 'host')
-  assert.equal(settings.provider, 'minimax')
-  assert.equal(settings.protocol, 'minimax')
-  assert.equal(settings.endpoint, 'https://api.minimaxi.com/v1/speech_to_text')
-  assert.match(settings.reason, /继承 DSH 宿主/)
-})
-
-test('宿主有模型但读不到凭据时明说，不假装能用', async () => {
-  const settings = await resolveAsrConfig(fakeService({ asrApiKeyEnv: 'DSH_TEST_NO_SUCH_KEY' },
-    fakeHost('minimax', { model: 'm' })))
+test('宿主聊天模型的端点和凭据不会被查询或用于识别', async () => {
+  const requested = []
+  const ctx = {
+    get(key) {
+      requested.push(key)
+      if (key === 'llm') {
+        return { listProviders: async () => [{ id: 'chat', baseUrl: 'https://chat.example/v1', apiKey: 'fake-chat-key' }] }
+      }
+      return undefined
+    },
+  }
+  const settings = await resolveAsrConfig(fakeService({}, ctx))
   assert.equal(settings.mode, 'browser')
   assert.match(settings.reason, /没有拿到|未配置/)
+  assert.equal(requested.includes('llm'), false)
+  assert.equal(requested.includes('agentDefaultModel'), false)
 })
 
 test('显式关闭服务端识别时不回落浏览器', async () => {
   const settings = await resolveAsrConfig(fakeService({ asrProvider: 'none' }))
   assert.equal(settings.mode, 'none')
+})
+
+test('none 与 browser 不执行宿主转写或 HTTP 请求', async t => {
+  let hostCalls = 0
+  const speech = {
+    listProviders: () => [{ id: 'test' }],
+    resolve: () => ({}),
+    transcribe: async () => { hostCalls++; return 'host transcript' },
+  }
+  const ctx = { get: name => name === 'speechToText' ? speech : undefined }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('{"text":"server transcript"}'))
+  for (const mode of ['none', 'browser']) {
+    const service = fakeService({ asrProvider: mode, asrApiKey: 'test-only-key', asrBaseUrl: 'https://asr.example' }, ctx)
+    const result = await transcribeAudio(service, { dataBase64: 'AQID' })
+    assert.equal(result.ok, false)
+    assert.equal(result.mode, mode)
+    assert.deepEqual(result.attempts, [])
+  }
+  assert.equal(hostCalls, 0)
+  assert.equal(fetch.mock.callCount(), 0)
+})
+
+test('显式 ASR 只跑选中的宿主或云服务，401 不会被宿主成功掩盖', async t => {
+  let hostCalls = 0
+  let hostResult = 'host transcript'
+  const speech = {
+    listProviders: () => [{ id: 'test' }],
+    resolve: () => ({}),
+    transcribe: async () => { hostCalls++; return hostResult },
+  }
+  const ctx = { get: name => name === 'speechToText' ? speech : undefined }
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('denied', { status: 401 }))
+  const config = { asrProvider: 'mimo', asrApiKey: 'test-only-key' }
+  const cloud = await transcribeAudio(fakeService(config, ctx), { dataBase64: 'AQID' })
+  assert.equal(cloud.ok, false)
+  assert.match(cloud.reason, /401.*denied/)
+  assert.deepEqual(cloud.attempts.map(item => item.provider), ['mimo'])
+  assert.equal(hostCalls, 0)
+  hostResult = ''
+  const host = await transcribeAudio(fakeService({ ...config, asrProvider: 'host' }, ctx), { dataBase64: 'AQID' })
+  assert.equal(host.ok, false)
+  assert.deepEqual(host.attempts.map(item => item.mode), ['host'])
+  assert.equal(hostCalls, 1)
+  assert.equal(fetch.mock.callCount(), 1)
+})
+
+test('auto 跳过未就绪的宿主，宿主就绪后优先尝试并保留回落记录', async t => {
+  let phase = 'unprepared'
+  let hostCalls = 0
+  const speech = {
+    listProviders: () => [{ id: 'test', preparation: { phase } }],
+    resolve: () => ({}),
+    transcribe: async () => { hostCalls++; return '' },
+  }
+  const ctx = { get: name => name === 'speechToText' ? speech : undefined }
+  const service = fakeService({ asrApiKey: 'test-only-key', asrBaseUrl: 'https://asr.example/v1' }, ctx)
+  const fetch = t.mock.method(globalThis, 'fetch', async () => new Response('{"text":"server transcript"}'))
+  for (const unavailablePhase of ['unprepared', 'failed']) {
+    phase = unavailablePhase
+    const status = await describeAsr(service)
+    assert.equal(status.mode, 'server')
+    assert.equal(status.host.ready, false)
+    assert.equal(status.host.needsPreparation, true)
+    const result = await transcribeAudio(service, { dataBase64: 'AQID' })
+    assert.equal(result.ok, true)
+    assert.deepEqual(result.attempts.map(item => item.mode), ['server'])
+  }
+  assert.equal(hostCalls, 0)
+  phase = 'ready'
+  assert.equal((await describeAsr(service)).mode, 'host')
+  const result = await transcribeAudio(service, { dataBase64: 'AQID' })
+  assert.equal(result.ok, true)
+  assert.deepEqual(result.attempts.map(item => [item.mode, item.ok]), [['host', false], ['server', true]])
+  assert.equal(hostCalls, 1)
+  assert.equal(fetch.mock.callCount(), 3)
 })
 
 test('端点拼接处理斜杠与绝对地址', () => {

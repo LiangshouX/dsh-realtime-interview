@@ -19,7 +19,9 @@
  * 协议参考：阿里云百炼 CosyVoice 客户端事件 / WebSocket 接入指南。
  */
 import { randomUUID } from 'node:crypto'
-import { defaultVoiceForModel } from '../voices.js'
+import { resolveModelVoice } from '../voices.js'
+import { redactSecret } from '../redact.js'
+import { VoiceWebSocket } from '../ws-client.js'
 
 /** 千问 Token Plan 中转的推理端点（QIANWEN_TOKEN_PLAN_API_KEY 在这台主机上有效）。 */
 const DEFAULT_URL = 'wss://token-plan.maas.qianwenaiapi.com/api-ws/v1/inference'
@@ -48,10 +50,7 @@ export async function synthesizeWithDashScope(options) {
   const text = String(options.text ?? '').trim()
   if (text === '') return { ok: false, reason: '没有要合成的文本。' }
 
-  const WebSocketCtor = globalThis.WebSocket
-  if (typeof WebSocketCtor !== 'function') {
-    return { ok: false, reason: '这个宿主没有 WebSocket，DashScope 语音这条链路不可用。', hint: '升级 DSH 宿主（Node ≥ 22）；或改用百度朗读（免密钥）。' }
-  }
+  if (options.signal?.aborted) return { ok: false, reason: '语音合成已取消。' }
 
   const url = typeof options.baseUrl === 'string' && options.baseUrl.trim() !== '' ? options.baseUrl.trim() : DEFAULT_URL
   if (!/^wss?:\/\//i.test(url)) {
@@ -59,12 +58,12 @@ export async function synthesizeWithDashScope(options) {
   }
 
   const model = String(options.model ?? '').trim()
-  // 音色留空 → 按模型取默认（保证换模型后默认音色仍合法，不撞 411）。
-  const voice = String(options.voice ?? '').trim() !== '' ? options.voice.trim() : defaultVoiceForModel(model)
+  const voice = resolveModelVoice(model, options.voice)
   if (voice === '') {
     return { ok: false, reason: `模型 ${model || '(未填)'} 没有可用音色。`, hint: '在音色下拉里选一个该模型支持的音色；未知模型可手填官方音色 id。' }
   }
   const format = options.format === 'wav' ? 'wav' : 'mp3'
+  const wireFormat = format === 'wav' ? 'pcm' : format
   const rate = typeof options.rate === 'number' && Number.isFinite(options.rate) ? Math.min(2, Math.max(0.5, options.rate)) : 1
   const taskId = randomUUID()
   const header = action => ({ action, task_id: taskId, streaming: 'duplex' })
@@ -74,7 +73,7 @@ export async function synthesizeWithDashScope(options) {
     payload: {
       task_group: 'audio', task: 'tts', function: 'SpeechSynthesizer',
       model, input: {},
-      parameters: { text_type: 'PlainText', voice, format, sample_rate: SAMPLE_RATE, rate, volume: 50 },
+      parameters: { text_type: 'PlainText', voice, format: wireFormat, sample_rate: SAMPLE_RATE, rate, volume: 50 },
     },
   })
   const continueTask = JSON.stringify({ header: header('continue-task'), payload: { input: { text } } })
@@ -83,31 +82,31 @@ export async function synthesizeWithDashScope(options) {
   const chunks = []
   return await new Promise(resolve => {
     let settled = false
+    let opened = false
     let socket
+    let probe
+    const onAbort = () => finish({ ok: false, reason: '语音合成已取消。' })
     const finish = value => {
       if (settled) return
       settled = true
       clearTimeout(timer)
-      try { socket?.close() } catch { /* 已经关了 */ }
+      options.signal?.removeEventListener('abort', onAbort)
+      probe?.abort()
+      socket?.close()
       resolve(value)
     }
     const timer = setTimeout(() => finish({ ok: false, reason: `DashScope 语音合成超时（${TIMEOUT_MS}ms）。`, hint: '网络慢或端点不可达：检查网络/代理与 wss 端点；也可改用百度朗读（免密钥）。' }), TIMEOUT_MS)
 
     try {
-      // undici 的 WebSocket 接受 { headers } 在握手阶段带鉴权。
-      socket = new WebSocketCtor(url, { headers: { Authorization: `Bearer ${options.apiKey}`, 'user-agent': 'dsh-realtime-interview' } })
+      socket = new VoiceWebSocket(url, { headers: { Authorization: `Bearer ${options.apiKey}`, 'User-Agent': 'dsh-realtime-interview' } })
     } catch (error) {
       finish({ ok: false, reason: `连不上 DashScope 语音服务：${messageOf(error)}`, hint: '确认端点是 wss://…/api-ws/v1/inference，凭据属于这个平台。' })
       return
     }
-    socket.binaryType = 'arraybuffer'
-
-    if (options.signal !== undefined) {
-      if (options.signal.aborted) { finish({ ok: false, reason: '语音合成已取消。' }); return }
-      options.signal.addEventListener('abort', () => finish({ ok: false, reason: '语音合成已取消。' }), { once: true })
-    }
+    options.signal?.addEventListener('abort', onAbort, { once: true })
 
     socket.addEventListener('open', () => {
+      opened = true
       try { socket.send(runTask) } catch (error) { finish({ ok: false, reason: `发送 run-task 失败：${messageOf(error)}` }) }
     })
 
@@ -129,7 +128,12 @@ export async function synthesizeWithDashScope(options) {
       if (event_ === 'task-finished') {
         const buffer = Buffer.concat(chunks)
         if (buffer.length === 0) { finish({ ok: false, reason: 'DashScope 任务结束了，但没给音频。', hint: '换一个音色或模型再试；也可改用百度朗读（免密钥）。' }); return }
-        finish({ ok: true, audioBase64: buffer.toString('base64'), mimeType: format === 'wav' ? 'audio/wav' : 'audio/mpeg' })
+        if (format === 'wav' && buffer.length % 2 !== 0) {
+          finish({ ok: false, reason: 'DashScope 返回的 PCM 音频缺少完整的 16 位采样。', hint: '重试合成，或将音频格式改为 MP3。' })
+          return
+        }
+        const audio = format === 'wav' ? encodeWav(buffer) : buffer
+        finish({ ok: true, audioBase64: audio.toString('base64'), mimeType: format === 'wav' ? 'audio/wav' : 'audio/mpeg' })
         return
       }
       if (event_ === 'task-failed') {
@@ -141,13 +145,10 @@ export async function synthesizeWithDashScope(options) {
       // result-generated / sentence-begin / sentence-end 等元数据：忽略。
     })
 
-    let probing = false
     const failHandshake = baseReason => {
-      if (settled || probing) return
-      probing = true
-      // 握手失败时 undici 只给「non-101」这类笼统消息；探一次 HTTPS 把厂商真实错误码
-      // （InvalidApiKey / InvalidParameter 等）带回来，失败原因才具体（§7 失败必须给出路）。
-      probeHandshakeError(url, options.apiKey).then(detail => {
+      if (settled || probe) return
+      probe = new AbortController()
+      probeHandshakeError(url, options.apiKey, probe.signal).then(detail => {
         finish({
           ok: false,
           reason: detail !== '' ? `${baseReason}：${detail}` : baseReason,
@@ -155,20 +156,29 @@ export async function synthesizeWithDashScope(options) {
         })
       })
     }
-    socket.addEventListener('error', () => failHandshake('DashScope 语音服务拒绝连接（握手失败）'))
+    socket.addEventListener('error', ({ error }) => {
+      const detail = messageOf(error)
+      if (opened) finish({ ok: false, reason: `DashScope 语音连接失败：${detail}` })
+      else failHandshake(`DashScope 语音服务握手失败：${detail}`)
+    })
     socket.addEventListener('close', event => {
-      if (settled || event.code === 1000) return
-      failHandshake(`DashScope 语音服务断开（code=${event.code}${event.reason ? `：${event.reason}` : ''}）`)
+      if (settled) return
+      const reason = `DashScope 在 task-finished 之前断开（code=${event.code}${event.reason ? `：${event.reason}` : ''}）。`
+      if (opened || event.code === 1000) finish({ ok: false, reason })
+      else failHandshake(reason)
     })
   })
 }
 
 /** 握手失败时 best-effort 探出厂商真实错误码（wss→https GET）。密钥由编排层出口统一擦。 */
-async function probeHandshakeError(url, apiKey) {
+async function probeHandshakeError(url, apiKey, signal) {
   try {
     const httpUrl = url.replace(/^wss:/i, 'https:').replace(/^ws:/i, 'http:')
-    const response = await fetch(httpUrl, { method: 'GET', headers: { Authorization: `Bearer ${apiKey}` }, signal: AbortSignal.timeout(8000) })
-    const text = (await response.text()).slice(0, 300)
+    const response = await fetch(httpUrl, {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8000)]),
+    })
+    const text = await response.text()
     let code = ''
     let message = ''
     try {
@@ -179,10 +189,28 @@ async function probeHandshakeError(url, apiKey) {
       message = text
     }
     const detail = [code, message].filter(part => typeof part === 'string' && part !== '').join('：')
-    return detail !== '' ? detail : `HTTP ${response.status}`
+    return detail !== '' ? redactSecret(detail, apiKey).slice(0, 300) : `HTTP ${response.status}`
   } catch {
     return ''
   }
+}
+
+/** DashScope PCM is 16-bit little-endian mono at the requested sample rate. */
+function encodeWav(pcm) {
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(36 + pcm.length, 4)
+  header.write('WAVEfmt ', 8)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(SAMPLE_RATE, 24)
+  header.writeUInt32LE(SAMPLE_RATE * 2, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(pcm.length, 40)
+  return Buffer.concat([header, pcm])
 }
 
 /** 把厂商错误码翻译成人能做的下一步。 */

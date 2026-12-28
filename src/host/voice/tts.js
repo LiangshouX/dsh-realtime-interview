@@ -22,12 +22,12 @@ import { extname } from 'node:path'
 import { resolveSecret } from './credentials.js'
 import { hostService } from './host.js'
 import { TTS_AUTO_ORDER, TTS_PROVIDERS, normalizeProviderId, protocolLabel } from './presets.js'
-import { defaultVoiceForModel } from './voices.js'
+import { resolveModelVoice } from './voices.js'
 import { redactSecret } from './redact.js'
 import { synthesizeWithBaidu } from './tts/baidu.js'
 import { edgeFailure, synthesizeWithEdge } from './tts/edge.js'
 import { synthesizeWithMimo } from './tts/mimo.js'
-import { synthesizeWithMinimax } from './tts/minimax.js'
+import { resolveGroupId, synthesizeWithMinimax } from './tts/minimax.js'
 import { synthesizeWithOpenAi } from './tts/openai.js'
 import { synthesizeWithDashScope } from './tts/dashscope.js'
 
@@ -67,24 +67,32 @@ const AUTO_ORDER = TTS_AUTO_ORDER
  * @returns {Promise<object>}
  */
 export async function resolveTts(service) {
+  for await (const resolved of ttsChain(service)) return resolved
+}
+
+/** Resolve the chain in order as the caller advances it. */
+async function* ttsChain(service) {
   const config = await voiceConfigOf(service)
   const explicitRaw = typeof config.ttsProvider === 'string' ? config.ttsProvider.trim().toLowerCase() : 'auto'
   // 旧 id（`minimax`）在解析层归一，面板与配置文件都能连上同一条链路。
   const explicit = normalizeProviderId('tts', explicitRaw)
+  const auto = explicit === 'auto' || (explicit !== 'host' && !Object.hasOwn(PRESETS, explicit))
   const format = config.ttsFormat === 'wav' ? 'wav' : 'mp3'
   const rate = typeof config.ttsRate === 'number' ? config.ttsRate : 1
 
   if (explicit === 'none') {
-    return { mode: TTS_MODE.NONE, source: 'config', reason: '配置里明确关闭了语音播报（ttsProvider: none）。' }
+    yield { mode: TTS_MODE.NONE, source: 'config', reason: '配置里明确关闭了语音播报（ttsProvider: none）。' }
+    return
   }
   if (explicit === 'browser') {
-    return { mode: TTS_MODE.BROWSER, source: 'config', reason: '配置里指定只用浏览器音色（ttsProvider: browser）。' }
+    yield { mode: TTS_MODE.BROWSER, source: 'config', reason: '配置里指定只用浏览器音色（ttsProvider: browser）。' }
+    return
   }
 
   // 宿主未来若提供合成服务，优先用它——插件不越俎代庖。
   const hostTts = hostService(service?.ctx, 'textToSpeech')
-  if ((explicit === 'auto' || explicit === 'host') && hostTts !== undefined && typeof hostTts.synthesize === 'function') {
-    return {
+  if ((auto || explicit === 'host') && typeof hostTts?.synthesize === 'function') {
+    yield {
       mode: TTS_MODE.SERVER,
       source: 'host',
       provider: 'host',
@@ -96,34 +104,30 @@ export async function resolveTts(service) {
       service: hostTts,
       reason: '使用宿主提供的语音合成服务。',
     }
+    if (!auto) return
   }
 
-  const candidates = explicit === 'auto' || PRESETS[explicit] === undefined
+  const candidates = auto
     ? pickAutoOrder(config)
     : (explicit === 'host' ? [] : [explicit])
 
   const failures = []
+  const hinted = auto ? providerHint(config) : ''
   for (const name of candidates) {
-    const descriptor = await describeCandidate(service, name, config, { format, rate })
-    if (descriptor.ok) return descriptor.value
-    if (descriptor.reason !== '') failures.push(`${name}：${descriptor.reason}`)
-  }
-
-  if (explicit !== 'auto') {
-    return {
-      mode: TTS_MODE.BROWSER,
-      source: 'none',
-      reason: failures.length > 0
-        ? `配置的语音合成不可用（${failures.join('；')}），回落到浏览器音色。`
-        : '配置的语音合成不可用，回落到浏览器音色。',
+    const descriptor = await describeCandidate(service, name, config, { format, rate, auto, hinted })
+    if (descriptor.ok) {
+      yield descriptor.value
+      if (!auto) return
+    } else {
+      failures.push(`${name}：${descriptor.reason}`)
     }
   }
-  return {
+
+  const unavailable = auto ? '没有可用的语音合成模型' : '配置的语音合成不可用'
+  yield {
     mode: TTS_MODE.BROWSER,
     source: 'none',
-    reason: failures.length > 0
-      ? `没有可用的语音合成模型（${failures.join('；')}），回落到浏览器音色。`
-      : '没有配语音合成模型，使用浏览器音色。',
+    reason: `${unavailable}${failures.length ? '（' + failures.join('；') + '）' : ''}，回落到浏览器音色。`,
   }
 }
 
@@ -150,23 +154,45 @@ export async function describeTts(service) {
  */
 export async function synthesize(service, input = {}) {
   const text = String(input.text ?? '').trim()
-  if (text === '') return { ok: false, mode: TTS_MODE.NONE, reason: '没有要合成的文本。' }
+  const attempts = []
+  if (text === '') return { ok: false, mode: TTS_MODE.NONE, reason: '没有要合成的文本。', attempts }
+  const cancelled = () => ({
+    ok: false, mode: TTS_MODE.NONE, reason: '语音合成已取消。', attempts,
+  })
+  if (input.signal?.aborted) return cancelled()
 
-  const resolved = await resolveTts(service)
-  if (resolved.mode !== TTS_MODE.SERVER) {
-    return {
-      ok: false,
-      mode: resolved.mode,
-      reason: resolved.reason,
-      hint: resolved.mode === TTS_MODE.NONE
-        ? '语音播报被关掉了；面试照常进行，问题会以文字显示。'
-        : '浏览器会用系统音色播报；想更自然就在 ttsProvider / ttsModel 里配一个模型。',
+  let lastFailure
+  for await (const resolved of ttsChain(service)) {
+    if (input.signal?.aborted) return cancelled()
+    if (resolved.mode !== TTS_MODE.SERVER) {
+      const reason = attempts.length === 0 ? resolved.reason
+        : `语音合成失败（${attempts.map(item => `${item.provider}：${item.reason}`).join('；')}），回落到浏览器音色。`
+      return {
+        ...lastFailure,
+        ok: false,
+        mode: resolved.mode,
+        reason,
+        hint: lastFailure?.hint ?? (resolved.mode === TTS_MODE.NONE
+          ? '语音播报被关掉了；面试照常进行，问题会以文字显示。'
+          : '浏览器会用系统音色播报；想更自然就在 ttsProvider / ttsModel 里配一个模型。'),
+        attempts,
+      }
     }
+    const result = await synthesizeCandidate(resolved, input, text)
+    const { mode, provider, ok, reason, hint } = result
+    attempts.push({ mode, provider, ok, ...(ok ? {} : { reason, hint }) })
+    if (input.signal?.aborted) return cancelled()
+    if (ok) return { ...result, attempts }
+    lastFailure = result
   }
+  return { ...lastFailure, attempts }
+}
 
-  const voice = typeof input.voice === 'string' && input.voice.trim() !== ''
+async function synthesizeCandidate(resolved, input, text) {
+  const requestedVoice = typeof input.voice === 'string' && input.voice.trim() !== ''
     ? input.voice.trim()
     : (resolved.voice ?? '')
+  const voice = resolved.protocol === 'dashscope' ? resolveModelVoice(resolved.model, requestedVoice) : requestedVoice
   const rate = typeof input.rate === 'number' ? input.rate : resolved.rate
   const common = {
     baseUrl: resolved.baseUrl,
@@ -265,6 +291,7 @@ export function providerHint(config) {
   if (base.includes('token-plan-cn.xiaomimimo') || env === 'XIAOMI_TOKEN_PLAN_CN_API_KEY') return 'mimo-token-plan'
   if (base.includes('xiaomimimo') || model.startsWith('mimo-') || env === 'MIMO_API_KEY') return 'mimo'
   if (env === 'M_PLAN_API_KEY' || env === 'MINIMAX_M_PLAN_API_KEY') return 'minimax-token-plan'
+  if (/^https?:\/\/api\.minimax\.io(?:[/:]|$)/.test(base)) return 'minimax-io'
   if (base.includes('minimax') || base.includes('minimaxi') || env === 'MINIMAX_API_KEY') return 'minimax-cn'
   if (base.includes('token-plan.maas.qianwenaiapi')
     || env === 'QIANWEN_TOKEN_PLAN_API_KEY' || env === 'QWEN_TOKEN_PLAN_API_KEY') return 'dashscope-token-plan'
@@ -285,25 +312,23 @@ export function providerHint(config) {
  * @param {import('../service.js').InterviewService} service
  * @param {string} name
  * @param {object} config
- * @param {{format: string, rate: number}} options
+ * @param {{format: string, rate: number, auto: boolean, hinted: string}} options
  */
 async function describeCandidate(service, name, config, options) {
   const preset = PRESETS[name]
-  if (preset === undefined) return { ok: false, reason: `未知的语音合成 provider：${name}` }
+  const locked = preset.locked === true
+  // 自定义端点属于配置所指的服务，回落时不能拿它来连另一家。
+  const useCustomEndpoint = !locked && (!options.auto || options.hinted === '' || options.hinted === name)
+  const configuredBase = typeof config.ttsBaseUrl === 'string' ? config.ttsBaseUrl.trim() : ''
+  const baseUrl = (useCustomEndpoint && configuredBase) || preset.baseUrl || ''
 
-  if (preset.keyless && preset.protocol === 'edge') {
-    const remembered = edgeFailure(config.ttsBaseUrl ?? '')
+  if (options.auto && preset.protocol === 'edge') {
+    const remembered = edgeFailure(baseUrl)
     if (remembered !== '') return { ok: false, reason: `最近失败过（${remembered}），十分钟内不再尝试` }
   }
 
   // **预设供应商 = 配好的一对。** 端点锁死（Token Plan 与官方主机认不同的 key），
   // 模型只能从这一家声明的清单里选；要自由填端点/模型就选「OpenAI 兼容」。
-  const locked = preset.locked === true
-  const baseUrl = locked
-    ? (preset.baseUrl ?? '')
-    : (typeof config.ttsBaseUrl === 'string' && config.ttsBaseUrl.trim() !== ''
-      ? config.ttsBaseUrl.trim()
-      : (preset.baseUrl ?? ''))
   const configuredModel = typeof config.ttsModel === 'string' && config.ttsModel.trim() !== ''
     ? config.ttsModel.trim()
     : ''
@@ -314,28 +339,27 @@ async function describeCandidate(service, name, config, options) {
     ? (allowedModels.length > 0
       ? (allowedModels.includes(configuredModel) ? configuredModel : (preset.model ?? allowedModels[0]))
       : (preset.model ?? ''))
-    : (configuredModel !== '' ? configuredModel : (preset.model ?? ''))
-  const configuredVoice = typeof config.ttsVoice === 'string' && config.ttsVoice.trim() !== '' ? config.ttsVoice.trim() : ''
-  let voice = configuredVoice !== '' ? configuredVoice : (preset.voice ?? '')
-  // DashScope 音色按模型走：用户没填时取**当前模型**的默认音色，而不是预设音色——
-  // 预设音色只对默认模型合法，换个模型再拿它去撞会报 InvalidParameter/411。
-  if (preset.protocol === 'dashscope' && configuredVoice === '') {
-    voice = defaultVoiceForModel(model) || (preset.voice ?? '')
-  }
+    : ((useCustomEndpoint && configuredModel) || preset.model || '')
+  const configuredVoice = typeof config.ttsVoice === 'string' ? config.ttsVoice.trim() : ''
+  const useConfiguredVoice = !options.auto || options.hinted === '' || options.hinted === name
+  const voice = preset.protocol === 'dashscope'
+    ? resolveModelVoice(model, configuredVoice)
+    : ((useConfiguredVoice && configuredVoice) || preset.voice || '')
   const style = typeof config.ttsStyle === 'string' ? config.ttsStyle.trim() : ''
   // MiniMax 的 t2a_v2 在部分账户上要求 GroupId（查询参数），空 = 不带。
-  const groupId = typeof config.ttsGroupId === 'string' ? config.ttsGroupId.trim() : ''
+  const groupId = preset.protocol === 'minimax' ? resolveGroupId(config.ttsGroupId) : ''
 
   let apiKey = ''
   let source = 'preset'
   if (!preset.keyless) {
+    const useConfiguredKey = !options.auto || useCustomEndpoint
+    const configuredEnv = typeof config.ttsApiKeyEnv === 'string' ? config.ttsApiKeyEnv.trim() : ''
+    const envName = (useConfiguredKey && configuredEnv) || preset.apiKeyEnv
     const credential = await resolveSecret(service?.ctx, {
-      literal: config.ttsApiKey,
-      envName: config.ttsApiKeyEnv !== undefined && config.ttsApiKeyEnv.trim() !== ''
-        ? config.ttsApiKeyEnv.trim()
-        : preset.apiKeyEnv,
+      literal: useConfiguredKey ? config.ttsApiKey : undefined,
+      envName,
     })
-    if (credential.value === '') return { ok: false, reason: `没拿到凭据（${preset.apiKeyEnv}）` }
+    if (credential.value === '') return { ok: false, reason: `没拿到凭据（${envName}）` }
     apiKey = credential.value
     source = credential.source
   }
@@ -354,7 +378,7 @@ async function describeCandidate(service, name, config, options) {
       source,
       provider: name,
       protocol: preset.protocol,
-      protocolLabel: protocolLabel(preset.protocol),
+      protocolLabel: protocolLabel(preset.protocol, 'tts'),
       label: preset.label,
       baseUrl,
       model,

@@ -6,8 +6,7 @@
  * 会顺着 `reason` / `warnings` 进 HTTP 响应、进面板、进 agent 的工具结果。
  * 「密钥只进不出」不能靠"provider 应该不会回显"来保证，必须在这里兜底。
  *
- * 规则很简单：把已知的密钥值替换成 `***`。太短的值（< 4 字符）不替换——
- * 那会把正常文字里的单个字母也擦掉，反而制造 bug。
+ * 把已知的非空密钥及其 JSON 转义形式替换成 `***`。
  */
 
 /** The replacement shown instead of a secret. */
@@ -23,8 +22,10 @@ const MASK = '***'
 export function redactSecret(text, secret) {
   const value = typeof text === 'string' ? text : String(text ?? '')
   const needle = typeof secret === 'string' ? secret : ''
-  if (needle.length < 4) return value
-  return value.split(needle).join(MASK)
+  if (needle === '') return value
+  const escaped = JSON.stringify(needle).slice(1, -1)
+  const raw = escaped === needle ? value : value.replaceAll(escaped, MASK)
+  return raw.replaceAll(needle, MASK)
 }
 
 /**
@@ -54,5 +55,5 @@ export function redactSecrets(text, secrets) {
 export function containsSecret(text, secrets) {
   const value = typeof text === 'string' ? text : String(text ?? '')
   if (!Array.isArray(secrets)) return false
-  return secrets.some(secret => typeof secret === 'string' && secret.length >= 4 && value.includes(secret))
+  return secrets.some(secret => typeof secret === 'string' && secret !== '' && value.includes(secret))
 }
