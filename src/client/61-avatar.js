@@ -1,4 +1,4 @@
-    // ── 虚拟面试官（预置形象，舞台右上角）─────────────────────────────────
+    // ── 虚拟面试官（预置形象：有摄像头右上角 PiP，无摄像头主舞台中央）───────
     //
     // **它是什么。** 一个 WebGL2 canvas，跑 mesh-avatar 运行时（MIT，随包分发），
     // 由话轮相态驱动姿态，由**面试官自己的 TTS 音频包络**驱动口型。
@@ -487,6 +487,77 @@
             }, '面试官'),
             h('div', { key: 'what', style: { ...TYPE.sub, color: C.boneDim } }, '形象不可用'),
             // 失败必须给出路（AGENTS §7）：出路就是——面试照常。
+            h('div', { key: 'way', style: { ...TYPE.meta, color: C.boneFaint } }, '面试照常进行'),
+          ])
+          : null,
+      ])
+    }
+
+    /**
+     * 无摄像头时的主舞台虚拟面试官：居中自适应尺寸，替代冰冷的「未接通」占位。
+     *
+     * 复用同一个 `useAvatar`：保留 `prefers-reduced-motion`、`webglcontextlost` 降级
+     * 与 `tts.readLevel()` 非响应式口型驱动；`pointerEvents: 'none'` 确保不遮挡任何按钮。
+     *
+     * @param {object} props
+     * @param {string} props.phase
+     * @param {string} [props.avatarId]
+     * @param {boolean} props.speaking
+     * @param {() => number} props.readLevel
+     * @param {boolean} [props.compact] 舞台同时承载设备错误卡片时收紧尺寸，保证窄屏按钮可点
+     */
+    function AvatarStage(props) {
+      const { canvasRef, state } = useAvatar({
+        phase: props.phase,
+        avatarId: props.avatarId,
+        speaking: props.speaking,
+        readLevel: props.readLevel,
+      })
+      const failed = state.status === 'failed'
+      const compact = props.compact === true
+      return h('div', {
+        'data-iv-avatar': '1',
+        'data-iv-avatar-stage': '1',
+        role: 'img',
+        'aria-label': '虚拟面试官',
+        title: failed ? `形象不可用：${state.error ?? '未知原因'}（面试照常）` : '虚拟面试官',
+        style: {
+          position: 'relative',
+          flex: '0 0 auto',
+          width: compact ? 'clamp(136px, 30%, 204px)' : 'clamp(184px, 44%, 304px)',
+          maxWidth: '100%',
+          aspectRatio: '1 / 1',
+          borderRadius: RADIUS.xl,
+          overflow: 'hidden',
+          background: `radial-gradient(circle at 50% 30%, ${C.plateTop} 0%, ${C.plateMid} 64%, ${C.plateLow} 100%)`,
+          border: `1px solid ${C.ruleSoft}`,
+          boxShadow: C.elev2,
+          pointerEvents: 'none',
+        },
+      }, [
+        h('canvas', {
+          key: 'c',
+          ref: canvasRef,
+          width: 512,
+          height: 512,
+          style: { display: 'block', width: '100%', height: '100%' },
+        }),
+        failed
+          ? h('div', {
+            key: 'fail',
+            style: {
+              position: 'absolute', inset: 0,
+              display: 'flex', flexDirection: 'column',
+              alignItems: 'center', justifyContent: 'center', gap: 4,
+              background: `radial-gradient(circle at 50% 40%, ${C.plateTop} 0%, ${C.plateMid} 70%, ${C.plateLow} 100%)`,
+              textAlign: 'center', padding: 12,
+            },
+          }, [
+            h('div', {
+              key: 'who',
+              style: { ...TYPE.nano, fontFamily: F.mono, letterSpacing: '0.16em', color: C.boneFaint },
+            }, '面试官'),
+            h('div', { key: 'what', style: { ...TYPE.sub, color: C.boneDim } }, '形象不可用'),
             h('div', { key: 'way', style: { ...TYPE.meta, color: C.boneFaint } }, '面试照常进行'),
           ])
           : null,

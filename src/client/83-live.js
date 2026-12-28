@@ -88,15 +88,185 @@
         ]))
     }
 
+    const SESSION_SSE_EVENTS = [
+      'turn.appended',
+      'checklist.updated',
+      'session.updated',
+      'task.updated',
+      'scratchpad.updated',
+      'recording.updated',
+      'sync.required',
+    ]
+
+    /**
+     * 订阅单场面试的 SSE 实时事件流（`/interviewer/api/sessions/<id>/events`）。
+     *
+     * - 内部不持有 React state，空闲期（含服务端心跳注释帧）0 次重渲染；
+     * - 断线按 1s → 2s → 4s → 8s → 15s 指数退避重连，重连携带 `lastEventId` 游标；
+     * - 环境无 `EventSource`（SSR / 渲染探针）或静态假数据预览无后端时静默退化为原轮询；
+     * - 连接状态变化时通过 `handlers.onRealtime(connected)` 通知外层面板。
+     *
+     * @param {string|undefined} sessionId
+     * @param {{
+     *   onEvent?: (eventType: string, payload: any) => void,
+     *   onTurnAppended?: (turn: object, payload: any) => void,
+     *   onRecordingUpdated?: (payload: any) => void,
+     *   onRealtime?: (connected: boolean) => void,
+     * }} handlers
+     */
+    function useSessionEvents(sessionId, handlers) {
+      const handlersRef = useRef(handlers)
+      handlersRef.current = handlers
+
+      useEffect(() => {
+        if (typeof sessionId !== 'string' || sessionId === '') return undefined
+        const EventSourceCtor = typeof EventSource === 'function'
+          ? EventSource
+          : (typeof window !== 'undefined' && typeof window.EventSource === 'function' ? window.EventSource : undefined)
+        if (typeof EventSourceCtor !== 'function') return undefined
+        // 静态预览环境（dev/preview.html 用 __FIXTURES__ 劫持 fetch，无真实 SSE 路由）且未注入测试桩时静默退化。
+        if (typeof window !== 'undefined'
+          && window.__FIXTURES__ !== undefined
+          && /\[native code\]/.test(Function.prototype.toString.call(EventSourceCtor))) {
+          return undefined
+        }
+
+        let disposed = false
+        let source
+        let retryTimer
+        let retryAttempt = 0
+        let connected = false
+        let lastEventId
+
+        const reportRealtime = next => {
+          if (connected === next) return
+          connected = next
+          handlersRef.current?.onRealtime?.(next)
+        }
+
+        const clearRetry = () => {
+          if (retryTimer !== undefined) {
+            clearTimeout(retryTimer)
+            retryTimer = undefined
+          }
+        }
+
+        const closeSource = () => {
+          if (source !== undefined) {
+            const current = source
+            source = undefined
+            current.onopen = null
+            current.onerror = null
+            try { current.close() } catch { /* 已关闭 */ }
+          }
+        }
+
+        const parsePayload = raw => {
+          if (typeof raw !== 'string' || raw === '') return undefined
+          try {
+            return JSON.parse(raw)
+          } catch {
+            return undefined
+          }
+        }
+
+        const rememberCursor = (event, payload) => {
+          if (typeof event?.lastEventId === 'string' && event.lastEventId !== '') {
+            lastEventId = event.lastEventId
+          } else if (payload !== null && typeof payload === 'object'
+            && Number.isSafeInteger(payload.lastEventId) && payload.lastEventId >= 0) {
+            lastEventId = String(payload.lastEventId)
+          }
+        }
+
+        const scheduleReconnect = () => {
+          if (disposed || retryTimer !== undefined) return
+          const delay = Math.min(15000, 1000 * (2 ** retryAttempt))
+          retryAttempt = Math.min(retryAttempt + 1, 10)
+          retryTimer = setTimeout(() => {
+            retryTimer = undefined
+            connect()
+          }, delay)
+        }
+
+        const connect = () => {
+          if (disposed) return
+          clearRetry()
+          closeSource()
+          const baseUrl = `/interviewer/api/sessions/${encodeURIComponent(sessionId)}/events`
+          const url = lastEventId !== undefined
+            ? `${baseUrl}?lastEventId=${encodeURIComponent(lastEventId)}`
+            : baseUrl
+          let instance
+          try {
+            instance = new EventSourceCtor(url)
+          } catch {
+            reportRealtime(false)
+            scheduleReconnect()
+            return
+          }
+          source = instance
+
+          instance.onopen = () => {
+            if (disposed || source !== instance) return
+            retryAttempt = 0
+            reportRealtime(true)
+          }
+
+          if (typeof instance.addEventListener === 'function') {
+            instance.addEventListener('connected', event => {
+              if (disposed || source !== instance) return
+              const payload = parsePayload(event?.data)
+              rememberCursor(event, payload)
+              retryAttempt = 0
+              reportRealtime(true)
+            })
+
+            for (const eventType of SESSION_SSE_EVENTS) {
+              instance.addEventListener(eventType, event => {
+                if (disposed || source !== instance) return
+                const payload = parsePayload(event?.data)
+                rememberCursor(event, payload)
+                if (eventType === 'turn.appended' && payload?.turn !== undefined) {
+                  handlersRef.current?.onTurnAppended?.(payload.turn, payload)
+                }
+                if (eventType === 'recording.updated') {
+                  handlersRef.current?.onRecordingUpdated?.(payload)
+                }
+                handlersRef.current?.onEvent?.(eventType, payload)
+              })
+            }
+          }
+
+          instance.onerror = () => {
+            if (disposed || source !== instance) return
+            closeSource()
+            reportRealtime(false)
+            scheduleReconnect()
+          }
+        }
+
+        connect()
+
+        return () => {
+          disposed = true
+          clearRetry()
+          closeSource()
+          reportRealtime(false)
+        }
+      }, [sessionId])
+    }
+
     /** The live interview view: the stage is the main event. */
     function LiveView(props) {
-      const { session, config, onChanged, notify } = props
+      const { session, config, onChanged, onRealtime, notify } = props
+      const sessionId = session?.session?.id
       const media = useMedia()
       // **面试全程的连续录制**（不是「录一段」）：每 5 秒把一块推到 Host 的
       // 同一个文件里，人在面试中不用管它（AGENTS §6.15）。
       const autoRecorder = useChunkRecorder({
         stream: media.stream,
-        sessionId: session?.session?.id ?? '',
+        sessionId: sessionId ?? '',
       })
       // 服务端识别要**纯音频**：从音视频合流里单独取音轨。
       const audioOnly = useMemo(() => {
@@ -113,7 +283,8 @@
         [],
         data => (data === undefined ? undefined : JSON.stringify(data)),
       )
-      const tts = useSpeech(voiceStatus.data?.tts, config)
+      const speechConfig = useMemo(() => ({ ...config, sessionId }), [config, sessionId])
+      const tts = useSpeech(voiceStatus.data?.tts, speechConfig)
       const videoRef = useRef(null)
       const [answer, setAnswer] = useState('')
       const [speaking, setSpeaking] = useState(false)
@@ -127,7 +298,6 @@
       //
       // 唯一真源在客户端（它拥有麦克风/VAD/TTS 的实时状态）；Host 只持久化
       // 粗粒度会话状态（running/paused），不镜像细粒度话轮相态。
-      const sessionId = session?.session?.id
       const status = session?.session?.status
       const running = status === 'running'
       const paused = status === 'paused'
@@ -155,6 +325,16 @@
       const wakeAttemptRef = useRef(0)
       // 截断转录按需加载的全量历史缓存。
       const [fullTranscript, setFullTranscript] = useState({ sessionId: undefined, rows: undefined, loading: false })
+      // SSE turn.appended 本地即时合并缓冲（按 seq 去重，轮询赶上后自动消解无闪烁）。
+      const [sseTurns, setSseTurns] = useState({ sessionId: undefined, rows: [] })
+      const sseTurnsRef = useRef(sseTurns)
+      sseTurnsRef.current = sseTurns
+      // 单场音色与语速覆盖（初值派生自 session.voicePrefs，本地改动立即响应并写回 POST sessions/<id>）。
+      const [localVoicePrefs, setLocalVoicePrefs] = useState({ sessionId: undefined, ttsVoice: undefined, ttsRate: undefined })
+      const [voiceOptions, setVoiceOptions] = useState([])
+      const voiceOptionsRef = useRef(voiceOptions)
+      voiceOptionsRef.current = voiceOptions
+      const voiceSaveFlightRef = useRef({ busy: false, queued: undefined })
       const answerRef = useRef(answer)
       answerRef.current = answer
       /** 倒计时到点要调「当前这一版」submitAnswer：用 ref，避免定时器拿旧闭包。 */
@@ -298,7 +478,145 @@
         element.srcObject = media.stream ?? null
       }, [media.stream])
 
-      const transcript = session?.transcript ?? []
+      const rawTranscript = session?.transcript ?? []
+      const rawTranscriptRef = useRef(rawTranscript)
+      rawTranscriptRef.current = rawTranscript
+
+      const sameTurnRow = (a, b) => (
+        a?.seq !== undefined && b?.seq !== undefined
+          ? a.seq === b.seq
+          : a?.ts === b?.ts && a?.role === b?.role && a?.text === b?.text
+      )
+
+      useSessionEvents(sessionId, {
+        onRealtime,
+        onEvent: () => { onChanged?.() },
+        onTurnAppended: turn => {
+          if (turn === null || typeof turn !== 'object' || typeof turn.text !== 'string') return
+          if (rawTranscriptRef.current.some(row => sameTurnRow(row, turn))) return
+          const buffered = sseTurnsRef.current.sessionId === sessionId ? sseTurnsRef.current.rows : []
+          if (buffered.some(row => sameTurnRow(row, turn))) return
+          setSseTurns(previous => {
+            const base = previous.sessionId === sessionId ? previous.rows : []
+            if (base.some(row => sameTurnRow(row, turn))) return previous
+            const pruned = base.filter(row => !rawTranscriptRef.current.some(existing => sameTurnRow(existing, row)))
+            return { sessionId, rows: [...pruned, turn] }
+          })
+        },
+        onRecordingUpdated: payload => {
+          const action = payload?.action
+          if (action === 'muxed') {
+            notify('已合成回放录像', undefined, 'ok')
+          } else if (action === 'mux-failed') {
+            const detail = [payload?.reason, payload?.hint]
+              .filter(part => typeof part === 'string' && part.trim() !== '')
+              .join(' ')
+            notify('回放录像合成失败', detail !== '' ? detail : '原始录像与录音已保留。', 'error')
+          }
+        },
+      })
+
+      const transcript = useMemo(() => {
+        if (sseTurns.sessionId !== sessionId || sseTurns.rows.length === 0) return rawTranscript
+        const seenSeq = new Set()
+        for (const row of rawTranscript) {
+          if (row?.seq !== undefined) seenSeq.add(row.seq)
+        }
+        const extras = sseTurns.rows.filter(row => {
+          if (row?.seq !== undefined) {
+            if (seenSeq.has(row.seq)) return false
+            seenSeq.add(row.seq)
+            return true
+          }
+          return !rawTranscript.some(existing => sameTurnRow(existing, row))
+        })
+        return extras.length === 0 ? rawTranscript : [...rawTranscript, ...extras]
+      }, [rawTranscript, sseTurns, sessionId])
+
+      // ── 单场音色覆盖（CONTRACTS-V1 §3 / WP-31 #3）────────────────────────
+      const savedVoicePrefs = session?.session?.voicePrefs ?? session?.voicePrefs
+      const savedTtsVoice = typeof savedVoicePrefs?.ttsVoice === 'string' ? savedVoicePrefs.ttsVoice : ''
+      const savedTtsRate = Number.isFinite(savedVoicePrefs?.ttsRate)
+        ? Math.min(2, Math.max(0.5, Number(savedVoicePrefs.ttsRate)))
+        : (Number.isFinite(config?.ttsRate) ? Math.min(2, Math.max(0.5, Number(config.ttsRate))) : 1)
+      const activeVoiceOverride = localVoicePrefs.sessionId === sessionId ? localVoicePrefs : undefined
+      const currentSessionVoice = activeVoiceOverride?.ttsVoice !== undefined ? activeVoiceOverride.ttsVoice : savedTtsVoice
+      const currentSessionRate = activeVoiceOverride?.ttsRate !== undefined ? activeVoiceOverride.ttsRate : savedTtsRate
+
+      const activeTtsModel = String(
+        savedVoicePrefs?.ttsModel || voiceStatus.data?.tts?.model || config?.ttsModel || '',
+      ).trim()
+      const rawTtsProvider = String(
+        savedVoicePrefs?.ttsProvider || voiceStatus.data?.tts?.vendor || voiceStatus.data?.tts?.provider || config?.ttsProvider || '',
+      ).trim().toLowerCase()
+      const activeTtsProvider = rawTtsProvider.startsWith('mimo')
+        ? 'mimo'
+        : rawTtsProvider.startsWith('minimax')
+          ? 'minimax'
+          : rawTtsProvider.startsWith('openai')
+            ? 'openai'
+            : (rawTtsProvider === 'auto' || rawTtsProvider === 'none' || rawTtsProvider === 'browser' ? '' : rawTtsProvider)
+
+      useEffect(() => {
+        const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+        let cancelled = false
+        void apiGet(
+          'voice/voices',
+          { model: activeTtsModel, provider: activeTtsProvider },
+          controller !== undefined ? { signal: controller.signal } : undefined,
+        ).then(result => {
+          if (cancelled || controller?.signal?.aborted) return
+          const next = Array.isArray(result?.voices) ? result.voices : []
+          const cur = voiceOptionsRef.current
+          if (cur.length === next.length
+            && cur.every((item, idx) => item.id === next[idx]?.id && item.label === next[idx]?.label)) {
+            return
+          }
+          setVoiceOptions(next)
+        }).catch(() => {
+          // 音色表读取失败不阻塞面试，保留「跟随默认」与已保存音色选项。
+        })
+        return () => {
+          cancelled = true
+          try { controller?.abort() } catch { /* 已中止 */ }
+        }
+      }, [activeTtsModel, activeTtsProvider])
+
+      const flushSessionVoicePrefs = useCallback(async (targetId, patch) => {
+        const state = voiceSaveFlightRef.current
+        if (state.busy) {
+          state.queued = { targetId, patch }
+          return
+        }
+        state.busy = true
+        let currentTarget = targetId
+        let currentPatch = patch
+        try {
+          while (currentPatch !== undefined) {
+            state.queued = undefined
+            await apiPost(`sessions/${currentTarget}`, { voicePrefs: currentPatch })
+            onChanged?.()
+            if (state.queued !== undefined) {
+              currentTarget = state.queued.targetId
+              currentPatch = state.queued.patch
+            } else {
+              currentPatch = undefined
+            }
+          }
+        } catch (failure) {
+          notify('音色没存上', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          state.busy = false
+        }
+      }, [onChanged, notify])
+
+      const updateSessionVoicePrefs = useCallback((nextVoice, nextRate) => {
+        if (typeof sessionId !== 'string' || sessionId === '') return
+        const cleanVoice = typeof nextVoice === 'string' ? nextVoice.trim() : ''
+        const cleanRate = Math.round(Math.min(2, Math.max(0.5, Number.isFinite(nextRate) ? nextRate : 1)) * 20) / 20
+        setLocalVoicePrefs({ sessionId, ttsVoice: cleanVoice, ttsRate: cleanRate })
+        void flushSessionVoicePrefs(sessionId, { ttsVoice: cleanVoice, ttsRate: cleanRate })
+      }, [sessionId, flushSessionVoicePrefs])
       const lastQuestion = useMemo(() => {
         for (let index = transcript.length - 1; index >= 0; index -= 1) {
           if (transcript[index].role === 'interviewer') return transcript[index]
@@ -395,7 +713,7 @@
         lastQuestionRef.current = lastQuestionKey
         if (config?.ttsProvider === 'none') return
         // 播不出来要说一次（自动播放被拦、宿主模型没准备好…），不能静默。
-        Promise.resolve(speakLine(lastQuestion.text, { rate: config?.ttsRate ?? 1 }))
+        Promise.resolve(speakLine(lastQuestion.text, { rate: currentSessionRate }))
           .then(played => {
             if (played === true || readFailedRef.current === true) return
             readFailedRef.current = true
@@ -406,7 +724,7 @@
             )
           })
           .catch(() => { /* 播报失败不该影响面试 */ })
-      }, [lastQuestion, lastQuestionKey, speaking, speakLine, config?.ttsProvider, config?.ttsRate, notify, tts.notice])
+      }, [lastQuestion, lastQuestionKey, speaking, speakLine, config?.ttsProvider, currentSessionRate, notify, tts.notice])
 
       /**
        * 提交回答 —— **手动点按钮与自动倒计时走的是这同一个函数**。
@@ -850,6 +1168,9 @@
         setThinkingStalled(undefined)
         wakeAttemptRef.current = 0
         setFullTranscript({ sessionId: undefined, rows: undefined, loading: false })
+        setSseTurns({ sessionId: undefined, rows: [] })
+        setLocalVoicePrefs({ sessionId: undefined, ttsVoice: undefined, ttsRate: undefined })
+        voiceSaveFlightRef.current.queued = undefined
         setAutoDegraded(false)
         setModeOverride(undefined)
         setTurnPhase('idle')
@@ -1217,13 +1538,13 @@
        */
       const trySpeak = useCallback(async text => {
         unlockAudio()
-        const played = await tts.speak(text, { rate: config?.ttsRate ?? 1 })
+        const played = await tts.speak(text, { rate: currentSessionRate })
         if (played !== true) {
           notify('这轮没播出来', tts.notice ?? '模型与浏览器音色都不可用；问题仍以文字显示。', 'error')
           setSpeaking(false)
         }
         return played
-      }, [tts, config?.ttsRate, notify])
+      }, [tts, currentSessionRate, notify])
 
       /** 「朗读问题」的真实入口：没有问题就播测试音频，并说明是测试。 */
       const speakButton = useCallback(() => {
@@ -1634,50 +1955,58 @@
           }, paused || isResumeState || isDone
             ? [paused ? pauseBoard : isDone ? continueBoard : resumeBoard]
             : [
-            // 板子随舞台长高，内容整体居中；错误说明和按钮在同一列里——
-            // 它们就是「权限被拒」唯一的出口，任何高度下都得点得到。
+            // 板子随舞台长高，内容整体居中；无摄像头且开启面试官形象时中央显示大尺寸面试官，
+            // 同时保留设备错误说明与动作按钮在同一列里（权限被拒时的唯一出口）。
             h('div', {
               key: 'inner',
               style: {
                 flex: '1 1 auto', margin: 'auto', width: '100%', maxWidth: 540,
                 display: 'flex', flexDirection: 'column', alignItems: 'center',
-                // 板子比内容高时整体居中——「待机」的主角在画面中间，不是在顶上。
                 justifyContent: 'center',
-                gap: 16, padding: '28px 30px 24px', textAlign: 'center',
+                gap: config?.interviewerAvatar !== 'off' ? 12 : 16,
+                padding: config?.interviewerAvatar !== 'off' ? '20px 24px 18px' : '28px 30px 24px',
+                textAlign: 'center',
               },
             }, [
-              // **有错误时错误本身就是主角，姓名章让位。**
-              // 窄面板下板子里同时塞着姓名章、错误框和按钮，高度不够——
-              // 结果是姓名章被裁成半个圆，看着像坏了。
-              media.error === undefined
-                ? h('div', {
-                  key: 'mono',
-                  style: {
-                    position: 'relative', width: 92, height: 92, flex: '0 0 auto',
-                    display: 'flex', alignItems: 'center', justifyContent: 'center',
-                  },
-                }, [
-                  h('span', {
-                    key: 'r1',
-                    className: 'iv-breathe',
+              config?.interviewerAvatar !== 'off'
+                ? h(AvatarStage, {
+                  key: 'stage-avatar',
+                  phase: turnPhase,
+                  avatarId: config?.interviewerStyle,
+                  speaking: tts.speaking === true,
+                  readLevel: tts.readLevel,
+                  compact: media.error !== undefined || hostCamera.error !== undefined,
+                })
+                // 关掉面试官形象时退回姓名章待机位；有错误时错误本身是主角，姓名章让位。
+                : media.error === undefined
+                  ? h('div', {
+                    key: 'mono',
                     style: {
-                      position: 'absolute', inset: 0,
-                      borderRadius: RADIUS.pill, border: `1px solid ${C.rule}`,
+                      position: 'relative', width: 92, height: 92, flex: '0 0 auto',
+                      display: 'flex', alignItems: 'center', justifyContent: 'center',
                     },
-                  }),
-                  h('span', {
-                    key: 'r2',
-                    style: {
-                      position: 'absolute', inset: 9, borderRadius: RADIUS.pill,
-                      border: `1px solid ${C.ruleSoft}`, background: C.ink850,
-                    },
-                  }),
-                  h('span', {
-                    key: 'm',
-                    style: { position: 'relative', fontFamily: F.display, ...TYPE.display, color: C.boneDim },
-                  }, initialsOf(title)),
-                ])
-                : null,
+                  }, [
+                    h('span', {
+                      key: 'r1',
+                      className: 'iv-breathe',
+                      style: {
+                        position: 'absolute', inset: 0,
+                        borderRadius: RADIUS.pill, border: `1px solid ${C.rule}`,
+                      },
+                    }),
+                    h('span', {
+                      key: 'r2',
+                      style: {
+                        position: 'absolute', inset: 9, borderRadius: RADIUS.pill,
+                        border: `1px solid ${C.ruleSoft}`, background: C.ink850,
+                      },
+                    }),
+                    h('span', {
+                      key: 'm',
+                      style: { position: 'relative', fontFamily: F.display, ...TYPE.display, color: C.boneDim },
+                    }, initialsOf(title)),
+                  ])
+                  : null,
               h('div', {
                 key: 'hdr',
                 style: {
@@ -1704,7 +2033,7 @@
                   h(LiveSegmentedMeter, { key: 'm', readLevel: media.readLevel, active: micOn }),
                 ])
                 : null,
-              media.error === undefined
+              media.error === undefined && (hostVideoFailed || config?.interviewerAvatar === 'off')
                 ? h(Quiet, { key: 'q' }, hostVideoFailed
                   ? '宿主画面没接上——再点一次「关宿主摄像头」重开，或改用浏览器摄像头。'
                   : '摄像头未接通——面试照常进行，键盘输入随时可用')
@@ -1997,6 +2326,70 @@
           h(Meta, { key: 'l', style: { display: 'block', marginBottom: 6 } }, '声音'),
           voiceButtons,
         ]),
+        h('div', { key: 'g-session-voice', 'data-iv-session-voice': '1' }, [
+          h('div', {
+            key: 'hd',
+            style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 },
+          }, [
+            h(Meta, { key: 'l' }, '本场声音'),
+            h(Meta, { key: 'rv', tone: 'bone' }, `${currentSessionRate.toFixed(2).replace(/\.?0+$/, '')}×`),
+          ]),
+          h('div', {
+            key: 'row',
+            style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0 },
+          }, [
+            h('select', {
+              key: 'voice',
+              'aria-label': '本场音色',
+              disabled: sessionId === undefined || sessionId === '',
+              value: currentSessionVoice,
+              style: {
+                ...S.input,
+                flex: '1 1 116px',
+                minWidth: 0,
+                padding: '6px 8px',
+                fontSize: TYPE.sub.fontSize,
+              },
+              onChange: event => { updateSessionVoicePrefs(event.target.value, currentSessionRate) },
+            }, [
+              h('option', { key: '__default', value: '' },
+                (ttsInfo?.voice || config?.ttsVoice)
+                  ? `默认 · ${ttsInfo?.voice || config?.ttsVoice}`
+                  : '默认音色'),
+              ...voiceOptions.map(item => h('option', {
+                key: item.id,
+                value: item.id,
+              }, item.label || item.id)),
+              currentSessionVoice !== '' && !voiceOptions.some(item => item.id === currentSessionVoice)
+                ? h('option', { key: '__custom', value: currentSessionVoice }, currentSessionVoice)
+                : null,
+            ]),
+            h('input', {
+              key: 'rate',
+              type: 'range',
+              'aria-label': '本场语速',
+              title: `本场语速 ${currentSessionRate.toFixed(2)}×（0.5–2.0）`,
+              disabled: sessionId === undefined || sessionId === '',
+              min: 0.5,
+              max: 2,
+              step: 0.05,
+              value: currentSessionRate,
+              style: {
+                flex: '1 1 84px',
+                minWidth: 64,
+                maxWidth: '100%',
+                margin: 0,
+                accentColor: C.accent,
+                cursor: sessionId === undefined || sessionId === '' ? 'not-allowed' : 'pointer',
+              },
+              onChange: event => {
+                const parsed = Number(event.target.value)
+                if (!Number.isFinite(parsed)) return
+                updateSessionVoicePrefs(currentSessionVoice, parsed)
+              },
+            }),
+          ]),
+        ]),
         // 自动/手动总开关（§4.3）：「我现在就想切」是面试进行中的即时需求，
         // 不该去设置页翻三层。开关只管自动判定，不管派活——手动发送同样
         // 唤醒面试官。切换即时生效并写入 settings（下次面试保持）。
@@ -2036,6 +2429,13 @@
           h(Meta, { key: 'l' }, '输入电平'),
           h('div', { key: 'm', style: { flex: '1 1 auto', minWidth: 0 } },
             h(LiveSegmentedMeter, { readLevel: media.readLevel, active: micOn })),
+          segmentAsr.realtime?.active
+            ? h(Pill, {
+              key: 'rt',
+              tone: 'jade',
+              style: { alignSelf: 'center', padding: '1px 7px' },
+            }, '实时')
+            : null,
           h(Meta, { key: 's', tone: asr.active ? 'jade' : undefined }, asr.active ? '识别中' : '待命'),
         ]),
         acquireText === undefined
@@ -2077,7 +2477,7 @@
           style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 8 },
         }, [
           h(Meta, { key: 't' }, '速记'),
-          h(Meta, { key: 'n' }, `${session?.transcriptTotal ?? shownTranscript.length} 轮`),
+          h(Meta, { key: 'n' }, `${Math.max(session?.transcriptTotal ?? 0, shownTranscript.length)} 轮`),
         ]),
         session?.transcriptTruncated === true && !fullTranscriptLoaded
           ? h('div', {
@@ -2324,37 +2724,57 @@
       return h('div', {
         ref: liveRef,
         'data-iv-live': '1',
-        style: stacked
-          // 窄：一列，舞台在上、控件在下，整页内部滚。
-          ? { display: 'flex', flexDirection: 'column', gap: 14, flex: '1 1 auto', minHeight: 0, overflowY: 'auto' }
-          // 宽：左右两栏。**内容放不下时整块可滚**（高度不够时总有路走），
-          // 但舞台有 minHeight，不会被压成一条。
-          : { display: 'flex', gap: 16, flex: '1 1 auto', minHeight: 0, overflowY: 'auto' },
+        style: {
+          position: 'relative',
+          display: 'flex',
+          flexDirection: 'column',
+          flex: '1 1 auto',
+          minWidth: 0,
+          minHeight: 0,
+          overflow: 'hidden',
+        },
       }, [
-        // ── 左：舞台 + 回答 ────────────────────────────────────────────
         h('div', {
-          key: 'left',
-          style: {
-            flex: stacked ? '0 0 auto' : '1 1 auto',
-            minWidth: 0,
-            display: 'flex', flexDirection: 'column', gap: 14,
-          },
-        }, [stage, answerCard]),
-
-        // ── 右：状态条 + 控件 + 速记 ──────────────────────────────────
-        h('div', {
-          key: 'rail',
-          'data-iv-rail': '1',
+          key: 'layout',
           style: stacked
-            ? { flex: '0 0 auto', width: '100%', display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }
-            // 宽：右栏**按比例让位**。舞台才是这一页的主角——以前这里写死 396px，
-            // 宿主侧边栏一展开，被压扁的永远是视频区，而控件区一寸不让。
-            // 现在：最窄 268（按钮还排得下），最宽 396（宽屏不浪费），中间取 32%。
-            : {
-              flex: '0 0 auto',
-              width: 'clamp(268px, 32%, 396px)',
-              display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0,
+            // 窄：一列，舞台在上、控件在下，整页内部滚。
+            ? { display: 'flex', flexDirection: 'column', gap: 14, flex: '1 1 auto', minWidth: 0, minHeight: 0, overflowY: 'auto' }
+            // 宽：左右两栏。**内容放不下时整块可滚**（高度不够时总有路走），
+            // 但舞台有 minHeight，不会被压成一条。
+            : { display: 'flex', gap: 16, flex: '1 1 auto', minWidth: 0, minHeight: 0, overflowY: 'auto' },
+        }, [
+          // ── 左：舞台 + 回答 ────────────────────────────────────────────
+          h('div', {
+            key: 'left',
+            style: {
+              flex: stacked ? '0 0 auto' : '1 1 auto',
+              minWidth: 0,
+              display: 'flex', flexDirection: 'column', gap: 14,
             },
-        }, [controlPanel, transcriptPanel]),
+          }, [stage, answerCard]),
+
+          // ── 右：状态条 + 控件 + 速记 ──────────────────────────────────
+          h('div', {
+            key: 'rail',
+            'data-iv-rail': '1',
+            style: stacked
+              ? { flex: '0 0 auto', width: '100%', display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0 }
+              // 宽：右栏**按比例让位**。舞台才是这一页的主角——以前这里写死 396px，
+              // 宿主侧边栏一展开，被压扁的永远是视频区，而控件区一寸不让。
+              // 现在：最窄 268（按钮还排得下），最宽 396（宽屏不浪费），中间取 32%。
+              : {
+                flex: '0 0 auto',
+                width: 'clamp(268px, 32%, 396px)',
+                display: 'flex', flexDirection: 'column', gap: 14, minWidth: 0,
+              },
+          }, [controlPanel, transcriptPanel]),
+        ]),
+        typeof ScratchpadDrawer === 'function'
+          ? h(ScratchpadDrawer, {
+            key: 'scratchpad',
+            sessionId,
+            active: Boolean(running && !paused),
+          })
+          : null,
       ])
     }
