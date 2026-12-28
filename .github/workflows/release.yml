@@ -1,0 +1,61 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Upgrade npm CLI for OIDC Trusted Publishing
+        run: npm install -g npm@latest
+
+      - name: Verify Git tag matches package.json version
+        run: |
+          node --input-type=module -e "
+            import { readFileSync } from 'node:fs'
+            const pkg = JSON.parse(readFileSync('./package.json', 'utf8'))
+            const expected = 'v' + pkg.version
+            const actual = process.env.GITHUB_REF_NAME
+            if (actual !== expected) {
+              console.error('Tag mismatch: expected ' + expected + ', got ' + actual)
+              process.exit(1)
+            }
+            console.log('Verified tag ' + actual)
+          "
+
+      - name: Install devDependencies
+        run: npm install
+
+      - name: Run unit and integration test suite
+        run: node --test "tests/*.test.js"
+
+      - name: Build, verify gates, and pack release tarball
+        run: node scripts/pack.mjs
+
+      - name: Publish to npm via OIDC Trusted Publisher
+        run: npm publish --provenance
+
+      - name: Create GitHub Release with tarball asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" release/*.tgz \
+            --title "${GITHUB_REF_NAME}" \
+            --generate-notes \
+            --verify-tag

@@ -105,6 +105,9 @@ export function launchOptions() {
     '--use-fake-ui-for-media-stream',
     '--use-fake-device-for-media-stream',
   ]
+  if (process.platform === 'linux') {
+    args.push('--no-sandbox', '--disable-setuid-sandbox')
+  }
   const fakeVideo = (process.env.DSH_IV_FAKE_VIDEO ?? '').trim()
   if (fakeVideo !== '') args.push(`--use-file-for-fake-video-capture=${fakeVideo}`)
   const candidates = [
@@ -125,7 +128,7 @@ export function launchOptions() {
     if (existsSync(candidate)) return { executablePath: candidate, args }
   }
   // 都没有：交给 playwright 自己找（可能它下载过浏览器）。
-  return process.platform === 'linux' ? { args: [...args, '--no-sandbox'] } : { args }
+  return { args }
 }
 
 /**
