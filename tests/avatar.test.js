@@ -5,21 +5,25 @@
  * 加载失败时面试照常——于是路由 404 了也没人喊，只是舞台上永远没有那张脸。
  * 所以这里把字节、头部、白名单、目录穿越、以及「素材真的在包里」都钉住。
  */
-import { test } from 'node:test'
+import { after, test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, request as httpRequest } from 'node:http'
-import { readFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { deflateRawSync } from 'node:zlib'
 import { InterviewService } from '../src/host/service.js'
 import { registerApi } from '../src/host/api.js'
 import { ASSET_DIR, BUNDLE_DEFAULTS, normalizeSetting, resolveConfig } from '../src/host/paths.js'
-import { AVATAR_DIR, DEFAULT_AVATAR_ID, listAvatars, resolveAvatar } from '../src/host/avatar.js'
+import { AVATAR_DIR, DEFAULT_AVATAR_ID, createAvatarService, listAvatars, resolveAvatar } from '../src/host/avatar.js'
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url))
 
 /** 一个临时 profile，别把测试写进用户真实的设置文件。 */
-process.env.DSH_PROFILE_DIR = join(ROOT, '.tmp-test', `profile-isolated-${process.pid}-${Date.now()}`)
+const profileDir = join(ROOT, '.tmp-test', `profile-isolated-${process.pid}-${Date.now()}`)
+
+process.env.DSH_PROFILE_DIR = profileDir
+after(() => rm(profileDir, { recursive: true, force: true }))
 
 /**
  * 把 API 挂到一个真的 HTTP 服务上。
@@ -27,8 +31,9 @@ process.env.DSH_PROFILE_DIR = join(ROOT, '.tmp-test', `profile-isolated-${proces
  * **为什么不用假 req/res。** 这条路由是**二进制 + 流**（`createReadStream().pipe`），
  * 假 res 要么收不到 body，要么把「没有 content-length」这类 bug 掩盖掉。
  */
-async function withApi(run) {
-  const service = new InterviewService({ config: {} })
+async function withApi(run, avatars) {
+  const service = new InterviewService({ config: { workspaceRoot: join(profileDir, 'workspace') } })
+  if (avatars !== undefined) service.avatar = avatars
   let handler
   const ctx = {
     effect(fn) { return fn() },
@@ -321,3 +326,220 @@ test('口型链路的三条硬约束在 bundle 里（错了不报错，只是「
   assert.match(client, /avatarId: config\?\.interviewerStyle/, '视图没有把选中的形象传下去')
 })
 
+async function avatarWorkspace(t) {
+  const root = await mkdtemp(join(ROOT, '.wp25-avatar-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  return { root, avatars: createAvatarService({ getWorkspaceRoot: async () => root }) }
+}
+
+function crc32(bytes) {
+  let crc = 0xffffffff
+  for (const byte of bytes) {
+    crc ^= byte
+    for (let bit = 0; bit < 8; bit += 1) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0)
+  }
+  return (crc ^ 0xffffffff) >>> 0
+}
+
+/** Build real ZIP entries with independently controllable local and central metadata. */
+function zip(entries) {
+  const locals = []
+  const central = []
+  let offset = 0
+  for (const entry of entries) {
+    const name = Buffer.from(entry.path)
+    const localName = Buffer.from(entry.localPath ?? entry.path)
+    const bytes = Buffer.from(entry.text ?? '')
+    const size = entry.declaredSize ?? bytes.length
+    const checksum = entry.checksum ?? crc32(bytes)
+    const method = entry.deflate ? 8 : 0
+    const flags = entry.descriptor ? 0x0808 : 0x0800
+    const compressed = entry.deflate ? deflateRawSync(bytes) : bytes
+
+    const local = Buffer.alloc(30)
+    local.writeUInt32LE(0x04034b50)
+    local.writeUInt16LE(20, 4)
+    local.writeUInt16LE(flags, 6)
+    local.writeUInt16LE(method, 8)
+    local.writeUInt16LE(localName.length, 26)
+    const descriptor = entry.descriptor ? Buffer.alloc(16) : Buffer.alloc(0)
+    if (entry.descriptor) {
+      descriptor.writeUInt32LE(0x08074b50)
+      descriptor.writeUInt32LE(checksum, 4)
+      descriptor.writeUInt32LE(compressed.length, 8)
+      descriptor.writeUInt32LE(size, 12)
+    } else {
+      local.writeUInt32LE(checksum, 14)
+      local.writeUInt32LE(compressed.length, 18)
+      local.writeUInt32LE(size, 22)
+    }
+    locals.push(local, localName, compressed, descriptor)
+
+    const record = Buffer.alloc(46)
+    record.writeUInt32LE(0x02014b50)
+    record.writeUInt16LE(0x0314, 4)
+    record.writeUInt16LE(20, 6)
+    record.writeUInt16LE(flags, 8)
+    record.writeUInt16LE(method, 10)
+    record.writeUInt32LE(checksum, 16)
+    record.writeUInt32LE(compressed.length, 20)
+    record.writeUInt32LE(size, 24)
+    record.writeUInt16LE(name.length, 28)
+    record.writeUInt16LE(entry.mode ?? 0, 40)
+    record.writeUInt32LE(offset, 42)
+    central.push(record, name)
+    offset += local.length + localName.length + compressed.length + descriptor.length
+  }
+  const directory = Buffer.concat(central)
+  const footer = Buffer.alloc(22)
+  footer.writeUInt32LE(0x06054b50)
+  footer.writeUInt16LE(entries.length, 8)
+  footer.writeUInt16LE(entries.length, 10)
+  footer.writeUInt32LE(directory.length, 12)
+  footer.writeUInt32LE(offset, 16)
+  return Buffer.concat([...locals, directory, footer])
+}
+
+const starterAvatar = [
+  { path: 'avatar.json', text: '{"id":"custom-mesh","name":"测试形象"}' },
+  { path: 'rig.json', text: '{"rig":1}', deflate: true, descriptor: true },
+  { path: 'built/layers.json', text: '{}' },
+  { path: 'built/base.png', text: Buffer.from([0x89, 0x50, 0x4e, 0x47]) },
+]
+
+test('自定义形象导入后可发现、选用、缓存校验和删除', async t => {
+  const { root, avatars } = await avatarWorkspace(t)
+  const entries = [...starterAvatar, { path: 'readme.txt', text: 'notice' }, { path: 'skip.js', text: 'ignored' }]
+  const buffer = zip([
+    { path: '模型/', mode: 0x41ed },
+    ...entries.map(entry => ({ ...entry, path: '模型/' + entry.path })),
+  ])
+  const result = await avatars.importAvatarPackage({ filename: 'shape.yxavatar', buffer, name: ' 自定义形象 ' })
+  const expected = { id: 'custom-mesh', name: '自定义形象', default: false, source: 'custom', removable: true }
+  assert.deepEqual(result, expected)
+  const available = await avatars.list()
+  assert.deepEqual(available.find(avatar => avatar.id === expected.id), expected)
+  assert.deepEqual(available.filter(avatar => avatar.source === 'bundled'), await createAvatarService().list())
+  for (const item of await createAvatarService().list()) assert.equal(item.removable, false)
+  assert.equal((await avatars.resolve(expected.id)).selected, expected.id)
+  assert.equal((await avatars.resolve('missing')).selected, available[0].id)
+  assert.deepEqual((await readdir(join(root, 'avatars', expected.id))).sort(),
+    ['avatar.json', 'built', 'readme.txt', 'rig.json'])
+
+  await withApi(async ({ request, get }) => {
+    const path = '/interviewer/avatar/asset/avatar/custom-mesh/built/base.png'
+    const image = await get(path)
+    assert.equal(image.status, 200)
+    assert.equal(image.type, 'image/png')
+    assert.equal(image.cache, 'no-cache')
+    assert.deepEqual(image.body, entries[3].text)
+    assert.match(image.etag, /^".+"$/)
+    const cached = await request('GET', path, { 'if-none-match': image.etag })
+    assert.equal(cached.status, 304)
+    assert.equal(cached.body.length, 0)
+    assert.equal((await get('/interviewer/avatar/asset/avatar/custom-mesh/skip.js')).status, 404)
+    assert.equal((await get('/interviewer/avatar/asset/avatar/custom-mesh/rig.json')).body.toString(), entries[1].text)
+    assert.deepEqual(await avatars.deleteCustomAvatar(expected.id), { id: expected.id, deleted: true })
+    assert.equal((await get(path)).status, 404)
+  }, avatars)
+  assert.equal((await avatars.list()).some(item => item.id === expected.id), false)
+})
+
+test('手动放入完整形象即自动发现，并限制自定义资源在各自目录内', async t => {
+  const { root, avatars } = await avatarWorkspace(t)
+  const manual = join(root, 'avatars', 'manual')
+  await mkdir(join(manual, 'built'), { recursive: true })
+  for (const entry of starterAvatar) await writeFile(join(manual, entry.path), entry.text)
+  await mkdir(join(root, 'avatars', 'partial'))
+  await writeFile(join(root, 'avatars', 'partial', 'avatar.json'), '{}')
+  assert.deepEqual((await avatars.list()).filter(item => item.source === 'custom').map(item => item.id), ['manual'])
+
+  const outside = join(root, 'outside')
+  await mkdir(outside)
+  await writeFile(join(outside, 'secret.png'), 'private')
+  await symlink(outside, join(manual, 'escape'), 'junction')
+  await symlink(outside, join(root, 'avatars', 'outside'), 'junction')
+  await withApi(async ({ get }) => {
+    assert.equal((await get('/interviewer/avatar/asset/avatar/manual/escape/secret.png')).status, 404)
+    assert.equal((await get('/interviewer/avatar/asset/avatar/outside/secret.png')).status, 404)
+  }, avatars)
+  await assert.rejects(avatars.deleteCustomAvatar('../outside'), /ID 无效/)
+  await assert.rejects(avatars.deleteCustomAvatar('outside'), /路径越界/)
+  assert.equal(await readFile(join(outside, 'secret.png'), 'utf8'), 'private')
+})
+
+test('拒绝 Zip-Slip、链接、重复路径、错误 ZIP 元信息及缺少四件套的形象', async t => {
+  const { root, avatars } = await avatarWorkspace(t)
+  for (const path of ['../escape.txt', '/absolute.png', 'C:/absolute.txt', 'built\\..\\escape.txt', '../skip.exe']) {
+    const buffer = zip([...starterAvatar, { path }])
+    await assert.rejects(avatars.importAvatarPackage({ filename: 'unsafe.zip', buffer }), /不安全.*ZIP 路径/)
+  }
+  const invalid = [
+    [Buffer.from('not a zip'), /有效的 ZIP/],
+    [zip(starterAvatar.slice(0, 3)), /完整的形象/],
+    [zip([...starterAvatar, { path: 'RIG.JSON' }]), /同名路径/],
+    [zip([...starterAvatar, { path: 'link.png', mode: 0xa1ff }]), /符号链接/],
+    [zip([...starterAvatar, { path: 'good.txt', localPath: '../bad.x' }]), /有效的 ZIP/],
+    [zip([...starterAvatar, { path: 'bad.txt', text: 'damaged', checksum: 0 }]), /有效的 ZIP/],
+  ]
+  for (const [buffer, reason] of invalid) {
+    await assert.rejects(avatars.importAvatarPackage({ filename: 'invalid.yxavatar', buffer }), reason)
+  }
+  await assert.rejects(avatars.importAvatarPackage({ filename: 'invalid.rar', buffer: zip(starterAvatar) }), /\.yxavatar/)
+  assert.deepEqual(await readdir(root), [])
+})
+
+test('拒绝 ZIP 单文件超限、总解压超限与低报解压大小', async t => {
+  const { root, avatars } = await avatarWorkspace(t)
+  const max = 15 * 1024 * 1024
+  const cases = [
+    [{ path: 'large.png', deflate: true, declaredSize: max + 1 }],
+    [{ path: 'a.png', deflate: true, declaredSize: max / 2 }, { path: 'b.png', deflate: true, declaredSize: max / 2 }],
+  ]
+  for (const entries of cases) {
+    await assert.rejects(
+      avatars.importAvatarPackage({ filename: 'large.zip', buffer: zip([...starterAvatar, ...entries]) }),
+      /15 MB/,
+    )
+  }
+  const lie = { path: 'lie.txt', deflate: true, declaredSize: 2, text: 'oversized'.repeat(300) }
+  await assert.rejects(
+    avatars.importAvatarPackage({ filename: 'large.zip', buffer: zip([...starterAvatar, lie]) }),
+    /超过声明值/,
+  )
+  assert.deepEqual(await readdir(root), [])
+})
+
+test('没有可用文件名或清单 ID 时生成可发现、可删除的形象 ID', async t => {
+  const { avatars } = await avatarWorkspace(t)
+  const buffer = zip([{ path: 'avatar.json', text: '{}' }, ...starterAvatar.slice(1)])
+  const avatar = await avatars.importAvatarPackage({ filename: '形象.zip', buffer })
+  assert.match(avatar.id, /^[A-Za-z0-9_-]{1,40}$/)
+  assert.equal((await avatars.resolve(avatar.id)).selected, avatar.id)
+  assert.deepEqual(await avatars.deleteCustomAvatar(avatar.id), { id: avatar.id, deleted: true })
+})
+
+test('保护预置 ID，同 ID 并发导入只发布一份，失败清理暂存目录', async t => {
+  const { root, avatars } = await avatarWorkspace(t)
+  const buffer = zip(starterAvatar)
+  const filename = 'shape.zip'
+  const bundled = (await listAvatars())[0]
+  if (bundled) {
+    await assert.rejects(avatars.importAvatarPackage({ filename, buffer, id: bundled.id.toUpperCase() }), /预置形象/)
+    await assert.rejects(avatars.deleteCustomAvatar(bundled.id), /预置形象/)
+  }
+  await assert.rejects(avatars.importAvatarPackage({ filename, buffer, id: '../escape' }), /形象 ID/)
+  await assert.rejects(avatars.importAvatarPackage({
+    filename,
+    buffer: zip([...starterAvatar, { path: 'note.txt' }, { path: 'note.txt/child.txt' }]),
+  }))
+  assert.deepEqual(await readdir(join(root, 'avatars')), [])
+
+  const responses = await Promise.allSettled([
+    avatars.importAvatarPackage({ filename, buffer, id: 'duplicate' }),
+    avatars.importAvatarPackage({ filename, buffer, id: 'DUPLICATE' }),
+  ])
+  assert.equal(responses.filter(item => item.status === 'fulfilled').length, 1)
+  assert.match(responses.find(item => item.status === 'rejected').reason.message, /已存在/)
+  assert.equal((await readdir(join(root, 'avatars'))).length, 1)
+})
