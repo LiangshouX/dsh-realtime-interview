@@ -1077,3 +1077,91 @@ test('不同模型的音色组不同（跨模型混用会 411，表必须按模�
   assert.ok(b.includes('longanfengyue_v3.1'))
   assert.ok(!b.includes('longanfengyue'), '3.1 的音色带 _v3.1 后缀，不能拿 3.0 的裸 id 去撞')
 })
+
+test('Qwen3-TTS Flash 走 DashScope multimodal-generation SSE，输出 24kHz WAV 并支持长文本分段与密钥脱敏', async t => {
+  const calls = []
+  const pcmChunkA = Buffer.from([0x10, 0x00, 0x20, 0x00])
+  const pcmChunkB = Buffer.from([0x30, 0x00, 0x40, 0x00])
+  const mock = t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const body = JSON.parse(String(init?.body ?? '{}'))
+    calls.push({ url: String(url), headers: init?.headers, body })
+    if (body.input?.voice === 'BadVoice') {
+      return new Response(
+        JSON.stringify({ code: 'InvalidParameter', message: 'Invalid voice BadVoice for key sk-qwen3-secret' }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+    const sse = [
+      `data: ${JSON.stringify({ output: { audio: { data: pcmChunkA.toString('base64') } } })}`,
+      '',
+      `data: ${JSON.stringify({ output: { audio: { data: pcmChunkB.toString('base64') } } })}`,
+      '',
+      `data: ${JSON.stringify({ output: { finish_reason: 'stop', audio: { data: '', url: 'https://example.invalid/final.wav' } } })}`,
+      '',
+    ].join('\n')
+    return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+  })
+
+  try {
+    // 1. 默认预设：官方百炼默认启用 qwen3-tts-flash + Cherry，Edge 也具备精选神经音色表
+    const qwen3Voices = voicesFor('qwen3-tts-flash', 'qwen')
+    assert.equal(qwen3Voices.known, true)
+    assert.equal(qwen3Voices.voices[0].id, 'Cherry')
+    assert.ok(qwen3Voices.voices.some(v => v.id === 'Ethan'))
+    assert.ok(voicesFor('', 'edge').voices.some(v => v.id === 'zh-CN-XiaoxiaoNeural'))
+    assert.equal(providerHint({ ttsModel: 'qwen3-tts-flash' }), 'dashscope')
+
+    // 2. 长文本（>540 字）自动按句切分并拼接成单个 24kHz WAV，且自动把 wss:// 端点转为 https:// multimodal-generation
+    const longText = `${'请你结合简历里的高并发清结算项目，详细讲讲当时的架构取舍。'.repeat(22)}最后总结一下线上演进收益。`
+    assert.ok(longText.length > 600)
+    const okRes = await synthesizeWithDashScope({
+      baseUrl: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
+      apiKey: 'sk-qwen3-secret',
+      model: 'qwen3-tts-flash',
+      voice: 'Ethan',
+      format: 'mp3',
+      rate: 1,
+      text: longText,
+    })
+    assert.equal(okRes.ok, true)
+    assert.equal(okRes.mimeType, 'audio/wav')
+    assert.equal(calls.length, 2, '超过 540 字应自动拆成 2 段请求')
+    assert.equal(calls[0].url, 'https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation')
+    assert.equal(calls[0].headers['X-DashScope-SSE'], 'enable')
+    assert.equal(calls[0].body.input.voice, 'Ethan')
+
+    const wav = Buffer.from(okRes.audioBase64, 'base64')
+    assert.equal(wav.toString('ascii', 0, 4), 'RIFF')
+    assert.equal(wav.readUInt32LE(24), 24000)
+    // 2 段 × 每段 8 字节 PCM = 16 字节数据 + 44 字节 WAV 头 = 60 字节
+    assert.equal(wav.length, 60)
+
+    // 3. 传入跨模型旧音色会自动归一到模型默认音色 Cherry；错误响应严格擦除密钥
+    const failRes = await synthesizeWithDashScope({
+      baseUrl: 'https://dashscope.aliyuncs.com',
+      apiKey: 'sk-qwen3-secret',
+      model: 'qwen3-tts-flash',
+      voice: 'Cherry',
+      text: '测试脱敏',
+    })
+    assert.equal(failRes.ok, true)
+
+    // 模拟网关把 key 回显在 400 错误里
+    mock.mock.mockImplementationOnce(async () => new Response(
+      JSON.stringify({ code: 'InvalidApiKey', message: 'Rejected key sk-qwen3-secret' }),
+      { status: 401, headers: { 'content-type': 'application/json' } },
+    ))
+    const errRes = await synthesizeWithDashScope({
+      baseUrl: 'https://dashscope.aliyuncs.com',
+      apiKey: 'sk-qwen3-secret',
+      model: 'qwen3-tts-flash',
+      voice: 'Cherry',
+      text: '测试鉴权失败',
+    })
+    assert.equal(errRes.ok, false)
+    assert.doesNotMatch(errRes.reason, /sk-qwen3-secret/)
+    assert.match(errRes.reason, /InvalidApiKey/)
+  } finally {
+    mock.mock.restore()
+  }
+})

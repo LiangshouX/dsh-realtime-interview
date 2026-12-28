@@ -89,17 +89,18 @@ export function protocolLabel(protocol, kind = 'asr') {
   return Object.hasOwn(labels, key) ? labels[key] : key
 }
 
-/** Qwen TTS 的模型（Token Plan 只有 plus；官方百炼全系）。 */
+/** Qwen TTS 的模型（Token Plan 只有 plus；官方百炼首选新一代 Qwen3-TTS Flash 与 CosyVoice v3）。 */
 const QWEN_TTS_PLUS = [
   { id: 'qwen-audio-3.0-tts-plus', label: 'Qwen-Audio 3.0 TTS Plus · 旗舰（2 音色）' },
 ]
 const QWEN_TTS_MODELS = [
-  ...QWEN_TTS_PLUS,
-  { id: 'qwen-audio-3.0-tts-flash', label: 'Qwen-Audio 3.0 TTS Flash · 快（12 音色）' },
-  { id: 'qwen-audio-3.1-tts-plus', label: 'Qwen-Audio 3.1 TTS Plus · 新旗舰（4 音色）' },
+  { id: 'qwen3-tts-flash', label: 'Qwen3-TTS Flash · 千问 3 拟人旗舰（48 音色 · 推荐）' },
+  { id: 'cosyvoice-v3-plus', label: 'CosyVoice v3 Plus · 超自然精品音色' },
+  { id: 'cosyvoice-v3-flash', label: 'CosyVoice v3 Flash · 快速多音色' },
+  { id: 'qwen-audio-3.1-tts-plus', label: 'Qwen-Audio 3.1 TTS Plus（4 音色）' },
   { id: 'qwen-audio-3.1-tts-flash', label: 'Qwen-Audio 3.1 TTS Flash · 多语种（139 音色）' },
-  { id: 'cosyvoice-v3-flash', label: 'CosyVoice v3 Flash' },
-  { id: 'cosyvoice-v3-plus', label: 'CosyVoice v3 Plus' },
+  ...QWEN_TTS_PLUS,
+  { id: 'qwen-audio-3.0-tts-flash', label: 'Qwen-Audio 3.0 TTS Flash（12 音色）' },
 ]
 
 /** MiMo TTS 的三种模型（同一个 chat/completions 适配器）。 */
@@ -109,14 +110,14 @@ const MIMO_TTS_MODELS = [
   { id: 'mimo-v2.5-tts-voiceclone', label: 'MiMo TTS · 参考音频复刻' },
 ]
 
-/** MiniMax T2A v2 的模型。 */
+/** MiniMax T2A v2 的模型（默认升级为新一代高拟人旗舰 speech-2.8-hd）。 */
 const MINIMAX_TTS_MODELS = [
-  { id: 'speech-02-hd', label: 'speech-02-hd · 稳定（默认）' },
-  { id: 'speech-02-turbo', label: 'speech-02-turbo · 快' },
-  { id: 'speech-2.6-hd', label: 'speech-2.6-hd' },
-  { id: 'speech-2.6-turbo', label: 'speech-2.6-turbo' },
-  { id: 'speech-2.8-hd', label: 'speech-2.8-hd · 新一代旗舰' },
-  { id: 'speech-2.8-turbo', label: 'speech-2.8-turbo · 极速' },
+  { id: 'speech-2.8-hd', label: 'Speech 2.8 HD · 新一代高拟人旗舰（推荐）' },
+  { id: 'speech-2.8-turbo', label: 'Speech 2.8 Turbo · 新一代极速' },
+  { id: 'speech-2.6-hd', label: 'Speech 2.6 HD · 高音质低延时' },
+  { id: 'speech-2.6-turbo', label: 'Speech 2.6 Turbo · 对话极速' },
+  { id: 'speech-02-hd', label: 'Speech 02 HD · 经典稳定' },
+  { id: 'speech-02-turbo', label: 'Speech 02 Turbo · 经典快速' },
 ]
 
 /**
@@ -181,14 +182,14 @@ export const ASR_PRESETS = [
     server: true,
     auto: true,
     locked: true,
-    label: 'Qwen · API 直连（百炼 DashScope）',
+    label: '阿里云百炼 · 官方直连（推荐）',
     protocol: 'dashscope-asr',
     baseUrl: 'https://dashscope.aliyuncs.com',
     model: 'qwen-audio-3.0-asr-flash',
     voice: '',
     apiKeyEnv: 'DASHSCOPE_API_KEY',
     keyless: false,
-    notes: '官方百炼。同一个模型另有 OpenAI 兼容 chat/completions 路径（qwen3-asr-flash），但本插件统一走 DashScope 原生端点，少一套协议少一处出错。',
+    notes: '官方百炼，同时支持准实时流式识别（边说边出字）与单段高精度转写，与百炼播报共用一把 DASHSCOPE_API_KEY。',
   },
   {
     id: 'mimo-token-plan',
@@ -387,15 +388,15 @@ export const TTS_PRESETS = [
     vendor: 'qwen',
     auto: true,
     locked: true,
-    label: 'Qwen TTS · API 直连（百炼 DashScope）',
+    label: '阿里云百炼 · 官方直连（推荐）',
     protocol: 'dashscope',
     baseUrl: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference',
-    model: 'qwen-audio-3.0-tts-plus',
+    model: 'qwen3-tts-flash',
     models: QWEN_TTS_MODELS,
-    voice: 'longanlingxin',
+    voice: 'Cherry',
     apiKeyEnv: 'DASHSCOPE_API_KEY',
     keyless: false,
-    notes: '官方百炼，支持 Qwen-Audio-TTS 与 CosyVoice v3。音色按模型选。',
+    notes: '官方百炼，支持新一代 Qwen3-TTS Flash（48 拟人音色）、CosyVoice v3 与 Qwen-Audio-TTS 全系。音色按模型自动匹配。',
   },
   {
     id: 'mimo-token-plan',
@@ -438,12 +439,12 @@ export const TTS_PRESETS = [
     vendor: 'minimax',
     auto: true,
     locked: true,
-    label: 'MiniMax TTS · Token Plan（M Plan）',
+    label: 'MiniMax · Token Plan（M Plan）',
     protocol: 'minimax',
     baseUrl: 'https://api.minimax.cn',
-    model: 'speech-02-hd',
+    model: 'speech-2.8-hd',
     models: MINIMAX_TTS_MODELS,
-    voice: 'female-shaonv',
+    voice: 'male-qn-jingying',
     apiKeyEnv: 'M_PLAN_API_KEY',
     keyless: false,
     notes: 't2a_v2；音频以十六进制返回；业务码 2056 = Token Plan 用量上限。',
@@ -455,15 +456,15 @@ export const TTS_PRESETS = [
     vendor: 'minimax',
     auto: true,
     locked: true,
-    label: 'MiniMax TTS · API 直连（api.minimax.cn）',
+    label: 'MiniMax · 官方直连（国内）',
     protocol: 'minimax',
     baseUrl: 'https://api.minimax.cn',
-    model: 'speech-02-hd',
+    model: 'speech-2.8-hd',
     models: MINIMAX_TTS_MODELS,
-    voice: 'female-shaonv',
+    voice: 'male-qn-jingying',
     apiKeyEnv: 'MINIMAX_API_KEY',
     keyless: false,
-    notes: '与 M Plan 同一端点、不同 key；部分旧账户需要 Group ID。',
+    notes: 'MiniMax 开放平台官方直连，默认启用新一代 Speech 2.8 HD 高拟人旗舰与职场面试官音色。',
   },
   {
     id: 'minimax-io',
@@ -471,12 +472,12 @@ export const TTS_PRESETS = [
     group: 'vendor',
     vendor: 'minimax',
     locked: true,
-    label: 'MiniMax TTS · 海外 API 直连（api.minimax.io）',
+    label: 'MiniMax · 海外直连（api.minimax.io）',
     protocol: 'minimax',
     baseUrl: 'https://api.minimax.io',
-    model: 'speech-02-hd',
+    model: 'speech-2.8-hd',
     models: MINIMAX_TTS_MODELS,
-    voice: 'female-shaonv',
+    voice: 'male-qn-jingying',
     apiKeyEnv: 'MINIMAX_API_KEY',
     keyless: false,
     notes: '海外 t2a_v2 端点，使用对应海外账户的凭据；部分旧账户需要 Group ID。',
@@ -519,6 +520,7 @@ export const TTS_PRESETS = [
     id: 'edge',
     kind: 'tts',
     group: 'free',
+    vendor: 'edge',
     auto: true,
     label: 'Edge 神经音色（免密钥）',
     protocol: 'edge',

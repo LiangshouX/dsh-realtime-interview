@@ -296,6 +296,7 @@ export function providerHint(config) {
   if (base.includes('token-plan.maas.qianwenaiapi')
     || env === 'QIANWEN_TOKEN_PLAN_API_KEY' || env === 'QWEN_TOKEN_PLAN_API_KEY') return 'dashscope-token-plan'
   if (base.includes('dashscope') || base.includes('maas.qianwenaiapi') || base.startsWith('wss://')
+    || model.startsWith('qwen3-tts') || model.startsWith('qwen-tts')
     || model.startsWith('qwen-audio') || model.startsWith('cosyvoice')
     || env === 'DASHSCOPE_API_KEY') return 'dashscope'
   if (env === 'OPENAI_API_KEY') return 'openai'

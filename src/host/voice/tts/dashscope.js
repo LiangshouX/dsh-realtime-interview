@@ -29,8 +29,191 @@ const DEFAULT_URL = 'wss://token-plan.maas.qianwenaiapi.com/api-ws/v1/inference'
 /** 一次合成最多等多久。 */
 const TIMEOUT_MS = 60000
 
-/** 默认采样率（官方默认 22050）。 */
+/** 默认采样率（tts_v2 官方默认 22050；Qwen3-TTS HTTP SSE 固定 24000）。 */
 const SAMPLE_RATE = 22050
+const QWEN3_SAMPLE_RATE = 24000
+const QWEN3_MAX_CHARS = 540
+
+/** 判断是否为走 DashScope 原生 multimodal-generation HTTP/SSE 协议的 Qwen3-TTS 模型。 */
+export function isQwen3TtsModel(model) {
+  const value = String(model ?? '').trim()
+  return /^qwen3-tts-flash(?:$|[-_])/i.test(value) && !/realtime/i.test(value)
+}
+
+/** 从 DashScope 的 wss:// 或 https:// 基址推导 multimodal-generation HTTP 端点。 */
+export function qwen3HttpEndpoint(baseUrl) {
+  const raw = typeof baseUrl === 'string' && baseUrl.trim() !== ''
+    ? baseUrl.trim()
+    : 'https://dashscope.aliyuncs.com'
+  const parsed = new URL(raw)
+  if (parsed.protocol === 'wss:') parsed.protocol = 'https:'
+  else if (parsed.protocol === 'ws:') parsed.protocol = 'http:'
+  if (!/\/multimodal-generation\/generation\/?$/.test(parsed.pathname)) {
+    parsed.pathname = '/api/v1/services/aigc/multimodal-generation/generation'
+  }
+  parsed.search = ''
+  parsed.hash = ''
+  return parsed.href
+}
+
+/** 按标点边界把长文本切成 ≤540 字的分段（Qwen3-TTS 单次请求上限 600 字符）。 */
+export function splitQwen3Text(text, maxChars = QWEN3_MAX_CHARS) {
+  const clean = String(text ?? '').trim()
+  if (clean === '') return []
+  if (clean.length <= maxChars) return [clean]
+  const parts = []
+  let rest = clean
+  while (rest.length > maxChars) {
+    const slice = rest.slice(0, maxChars)
+    let cut = -1
+    for (let i = slice.length - 1; i >= Math.floor(maxChars * 0.4); i -= 1) {
+      if (/[。！？!?；;\n]/.test(slice[i])) { cut = i + 1; break }
+    }
+    if (cut === -1) {
+      for (let i = slice.length - 1; i >= Math.floor(maxChars * 0.4); i -= 1) {
+        if (/[,，、\s]/.test(slice[i])) { cut = i + 1; break }
+      }
+    }
+    if (cut <= 0) cut = maxChars
+    const head = rest.slice(0, cut).trim()
+    if (head !== '') parts.push(head)
+    rest = rest.slice(cut).trim()
+  }
+  if (rest !== '') parts.push(rest)
+  return parts
+}
+
+/** Strip a 44-byte RIFF/WAVE header when concatenating fallback WAV URLs into raw PCM. */
+function stripWavHeaderIfPresent(buf) {
+  if (buf.length > 44 && buf.toString('ascii', 0, 4) === 'RIFF' && buf.toString('ascii', 8, 12) === 'WAVE') {
+    return buf.subarray(44)
+  }
+  return buf
+}
+
+/**
+ * 通过 DashScope multimodal-generation SSE 流式获取 Qwen3-TTS 的 24 kHz 16-bit 单声道 PCM 帧。
+ */
+export async function* streamQwen3TtsPcmChunks(options) {
+  const endpoint = qwen3HttpEndpoint(options.baseUrl)
+  const segments = splitQwen3Text(options.text)
+  const timeout = AbortSignal.timeout(TIMEOUT_MS)
+  const combinedSignal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout
+
+  for (const segmentText of segments) {
+    const response = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${options.apiKey}`,
+        'Content-Type': 'application/json',
+        'X-DashScope-SSE': 'enable',
+        'User-Agent': 'dsh-realtime-interview',
+      },
+      body: JSON.stringify({
+        model: options.model,
+        input: {
+          text: segmentText,
+          voice: options.voice,
+        },
+      }),
+      signal: combinedSignal,
+    })
+
+    const contentType = (response.headers.get('content-type') ?? '').toLowerCase()
+    if (!response.ok) {
+      const raw = await response.text()
+      let code = ''
+      let detail = raw
+      try {
+        const body = JSON.parse(raw)
+        code = body?.code ?? body?.error?.code ?? ''
+        detail = body?.message ?? body?.error?.message ?? raw
+      } catch { /* raw text */ }
+      const err = new Error(`DashScope 合成失败（HTTP ${response.status}${code ? ` · ${code}` : ''}）：${redactSecret(String(detail), options.apiKey).slice(0, 300)}`)
+      err.hint = hintForError(code || String(response.status), String(detail))
+      throw err
+    }
+
+    let yieldedInSegment = false
+    let fallbackAudioUrl = ''
+
+    const consumeJsonFrame = frameText => {
+      const trimmed = frameText.trim()
+      if (trimmed === '' || trimmed === '[DONE]') return undefined
+      const parsed = JSON.parse(trimmed)
+      if (parsed?.code) {
+        const detail = parsed?.message ?? '任务失败'
+        const err = new Error(`DashScope 合成失败（${parsed.code}）：${redactSecret(String(detail), options.apiKey).slice(0, 300)}`)
+        err.hint = hintForError(parsed.code, String(detail))
+        throw err
+      }
+      const audio = parsed?.output?.audio
+      if (typeof audio?.url === 'string' && audio.url.trim() !== '') {
+        fallbackAudioUrl = audio.url.trim()
+      }
+      if (typeof audio?.data === 'string' && audio.data.trim() !== '') {
+        const pcm = Buffer.from(audio.data.trim(), 'base64')
+        if (pcm.length > 0) return pcm
+      }
+      return undefined
+    }
+
+    if (contentType.includes('text/event-stream') && response.body) {
+      const decoder = new TextDecoder()
+      let pending = ''
+      for await (const rawBytes of response.body) {
+        pending += decoder.decode(rawBytes, { stream: true })
+        let nl
+        while ((nl = pending.indexOf('\n')) !== -1) {
+          const line = pending.slice(0, nl).replace(/\r$/, '')
+          pending = pending.slice(nl + 1)
+          if (line.startsWith('data:')) {
+            const pcm = consumeJsonFrame(line.slice(5))
+            if (pcm) {
+              yieldedInSegment = true
+              yield pcm
+            }
+          }
+        }
+      }
+      pending += decoder.decode()
+      for (const tailLine of pending.split(/\r?\n/)) {
+        if (tailLine.startsWith('data:')) {
+          const pcm = consumeJsonFrame(tailLine.slice(5))
+          if (pcm) {
+            yieldedInSegment = true
+            yield pcm
+          }
+        }
+      }
+    } else {
+      const raw = await response.text()
+      const pcm = consumeJsonFrame(raw)
+      if (pcm) {
+        yieldedInSegment = true
+        yield pcm
+      }
+    }
+
+    if (!yieldedInSegment && fallbackAudioUrl !== '') {
+      const wavRes = await fetch(fallbackAudioUrl, { signal: combinedSignal })
+      if (!wavRes.ok) {
+        throw new Error(`DashScope 音频拉取失败（HTTP ${wavRes.status}）`)
+      }
+      const wavBytes = stripWavHeaderIfPresent(Buffer.from(await wavRes.arrayBuffer()))
+      if (wavBytes.length > 0) {
+        yieldedInSegment = true
+        yield wavBytes
+      }
+    }
+
+    if (!yieldedInSegment) {
+      const err = new Error('DashScope 任务结束了，但没返回任何音频数据。')
+      err.hint = '换一个音色或模型再试；也可改用免费神经音色继续面试。'
+      throw err
+    }
+  }
+}
 
 /**
  * Synthesize one line of speech through the tts_v2 WebSocket protocol.
@@ -53,14 +236,47 @@ export async function synthesizeWithDashScope(options) {
   if (options.signal?.aborted) return { ok: false, reason: '语音合成已取消。' }
 
   const url = typeof options.baseUrl === 'string' && options.baseUrl.trim() !== '' ? options.baseUrl.trim() : DEFAULT_URL
-  if (!/^wss?:\/\//i.test(url)) {
-    return { ok: false, reason: `DashScope 语音要 WebSocket 端点（wss://…/api-ws/v1/inference），当前是：${url}`, hint: '这不是 HTTP /audio/speech 端点。把端点改成 wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/inference（官方 DashScope 用 wss://dashscope.aliyuncs.com/api-ws/v1/inference）。' }
-  }
-
   const model = String(options.model ?? '').trim()
   const voice = resolveModelVoice(model, options.voice)
   if (voice === '') {
     return { ok: false, reason: `模型 ${model || '(未填)'} 没有可用音色。`, hint: '在音色下拉里选一个该模型支持的音色；未知模型可手填官方音色 id。' }
+  }
+
+  if (isQwen3TtsModel(model)) {
+    if (!/^(?:wss?|https?):\/\//i.test(url)) {
+      return { ok: false, reason: `DashScope 端点协议无效：${url}`, hint: '请使用官方百炼默认端点或 https://dashscope.aliyuncs.com。' }
+    }
+    try {
+      const pcmChunks = []
+      for await (const chunk of streamQwen3TtsPcmChunks({
+        baseUrl: url,
+        apiKey: options.apiKey,
+        model,
+        voice,
+        text,
+        signal: options.signal,
+      })) {
+        pcmChunks.push(chunk)
+      }
+      const pcm = Buffer.concat(pcmChunks)
+      const evenPcm = pcm.length % 2 === 0 ? pcm : pcm.subarray(0, pcm.length - 1)
+      if (evenPcm.length === 0) {
+        return { ok: false, reason: 'DashScope 没有返回有效 PCM 音频采样。', hint: '换一个音色或模型再试。' }
+      }
+      const wav = encodeWav(evenPcm, QWEN3_SAMPLE_RATE)
+      return { ok: true, audioBase64: wav.toString('base64'), mimeType: 'audio/wav' }
+    } catch (error) {
+      if (options.signal?.aborted) return { ok: false, reason: '语音合成已取消。' }
+      return {
+        ok: false,
+        reason: redactSecret(messageOf(error), options.apiKey),
+        hint: error?.hint ?? '核对百炼凭据（DASHSCOPE_API_KEY）、模型与音色；也可切回免密钥神经音色。',
+      }
+    }
+  }
+
+  if (!/^wss?:\/\//i.test(url)) {
+    return { ok: false, reason: `DashScope 语音要 WebSocket 端点（wss://…/api-ws/v1/inference），当前是：${url}`, hint: '这不是 HTTP /audio/speech 端点。把端点改成 wss://cn-beijing.maas.qianwenaiapi.com/api-ws/v1/inference（官方 DashScope 用 wss://dashscope.aliyuncs.com/api-ws/v1/inference）。' }
   }
   const format = options.format === 'wav' ? 'wav' : 'mp3'
   const wireFormat = format === 'wav' ? 'pcm' : format
@@ -196,7 +412,7 @@ async function probeHandshakeError(url, apiKey, signal) {
 }
 
 /** DashScope PCM is 16-bit little-endian mono at the requested sample rate. */
-function encodeWav(pcm) {
+export function encodeWav(pcm, sampleRate = SAMPLE_RATE) {
   const header = Buffer.alloc(44)
   header.write('RIFF', 0)
   header.writeUInt32LE(36 + pcm.length, 4)
@@ -204,8 +420,8 @@ function encodeWav(pcm) {
   header.writeUInt32LE(16, 16)
   header.writeUInt16LE(1, 20)
   header.writeUInt16LE(1, 22)
-  header.writeUInt32LE(SAMPLE_RATE, 24)
-  header.writeUInt32LE(SAMPLE_RATE * 2, 28)
+  header.writeUInt32LE(sampleRate, 24)
+  header.writeUInt32LE(sampleRate * 2, 28)
   header.writeUInt16LE(2, 32)
   header.writeUInt16LE(16, 34)
   header.write('data', 36)

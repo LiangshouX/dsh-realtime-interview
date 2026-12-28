@@ -8,6 +8,7 @@ import { resolveModelVoice } from './voices.js'
 import { redactSecrets } from './redact.js'
 import { VoiceWebSocket } from './ws-client.js'
 import { edgeFailure } from './tts/edge.js'
+import { isQwen3TtsModel, streamQwen3TtsPcmChunks } from './tts/dashscope.js'
 import { endpointFor as minimaxEndpoint } from './tts/minimax.js'
 import { joinEndpoint } from './tts/openai.js'
 
@@ -165,9 +166,41 @@ function prependAudio(first, iterator, signal, clean) {
   }
 }
 
+function streamingWavHeader(sampleRate = 24000) {
+  const header = Buffer.alloc(44)
+  header.write('RIFF', 0)
+  header.writeUInt32LE(0x7fffffff, 4)
+  header.write('WAVEfmt ', 8)
+  header.writeUInt32LE(16, 16)
+  header.writeUInt16LE(1, 20)
+  header.writeUInt16LE(1, 22)
+  header.writeUInt32LE(sampleRate, 24)
+  header.writeUInt32LE(sampleRate * 2, 28)
+  header.writeUInt16LE(2, 32)
+  header.writeUInt16LE(16, 34)
+  header.write('data', 36)
+  header.writeUInt32LE(0x7fffffff - 36, 40)
+  return header
+}
+
 function streamDashScope(options) {
   const { apiKey, baseUrl, format, model, voice, text, signal } = options
   if (!voice) throw new Error('当前 DashScope 模型没有可用音色。')
+  if (isQwen3TtsModel(model)) {
+    const pcmStream = (async function* () {
+      let headerSent = false
+      for await (const pcm of streamQwen3TtsPcmChunks({ baseUrl, apiKey, model, voice, text, signal })) {
+        if (!pcm || pcm.length === 0) continue
+        if (!headerSent) {
+          headerSent = true
+          yield Buffer.concat([streamingWavHeader(24000), pcm])
+        } else {
+          yield pcm
+        }
+      }
+    })()
+    return { stream: pcmStream, mimeType: 'audio/wav' }
+  }
   const taskId = randomUUID()
   const rate = Number.isFinite(options.rate) ? Math.min(2, Math.max(0.5, options.rate)) : 1
   let stop

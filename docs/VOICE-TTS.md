@@ -18,8 +18,8 @@
 |---|---|---|---|---|
 | Qwen-Audio-TTS | `dashscope-token-plan` / `dashscope` | **tts_v2 WebSocket** | `wss://token-plan.maas.qianwenaiapi.com/api-ws/v1/inference` / `wss://dashscope.aliyuncs.com/api-ws/v1/inference` | `qwen-audio-3.0-tts-plus` |
 | CosyVoice | `dashscope`（同协议） | tts_v2 WebSocket / HTTP | 同上 / 百炼 | `cosyvoice-v3-flash` |
-| Qwen3-TTS | （未接，见 ROADMAP） | DashScope 原生 multimodal-generation HTTP | `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation` | `qwen3-tts-flash` |
-| MiniMax | `minimax-token-plan` / `minimax-cn` | HTTP `t2a_v2`（音频=**hex**） | `https://api.minimax.cn/v1/t2a_v2` | `speech-02-hd` |
+| Qwen3-TTS | `dashscope`（官方直连默认） | DashScope 原生 multimodal-generation HTTP/SSE | `https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation` | `qwen3-tts-flash` |
+| MiniMax | `minimax-token-plan` / `minimax-cn` / `minimax-io` | HTTP `t2a_v2`（音频=**hex**） | `https://api.minimax.cn/v1/t2a_v2` | `speech-2.8-hd` |
 | MiMo | `mimo-token-plan` / `mimo` | HTTP `chat/completions`+`audio` | `https://token-plan-cn.xiaomimimo.com/v1` / `https://api.xiaomimimo.com/v1` | `mimo-v2.5-tts` |
 | OpenAI 兼容 | `openai` | HTTP `/audio/speech` | 任意兼容网关 | `gpt-4o-mini-tts` |
 | 免密钥兜底 | `baidu` / `edge` / `browser` | 非公开朗读接口 / WS / `speechSynthesis` | — | — |
@@ -124,7 +124,7 @@ body `{model, input:{text, voice, format, sample_rate}}`；非流式回 `output.
 模型：`cosyvoice-v3-flash`、`cosyvoice-v3-plus`（另有 v2/v1 存量）。协议与 Qwen-Audio-TTS 相同（tts_v2 WS / HTTP 非实时）。
 音色（v3-flash 部分）：`longanyang`(龙安洋·男)、`longanhuan`(龙安欢·女)、`longhuhu_v3`、`longxiaochun_v3`、`longxiaoxia_v3`、`longlaotie_v3`、`longshuo_v3`、`longshu_v3` 等；v3-plus：`longanyang`、`longanhuan`。全表见 [CosyVoice 音色列表](https://help.aliyun.com/zh/model-studio/cosyvoice-voice-list)。
 
-### 1.3 Qwen3-TTS（协议不同，插件尚未接）
+### 1.3 Qwen3-TTS（已接入 `dashscope` 预设并设为官方直连默认）
 
 **模型：** `qwen3-tts-flash`（非实时）、`qwen3-tts-flash-realtime`（实时 WS）、`qwen3-tts-vc-*`（复刻音色，待核实）。
 **`qwen3-tts-instruct-flash` 已下线**（指令控制改用 `qwen-audio-3.1-tts-*` 的 `instruction` 参数）；旧 `qwen-tts`/`qwen-tts-latest` 也已下线。

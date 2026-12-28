@@ -25,11 +25,69 @@
  * 键是模型 id（与 TTS 请求里的 model 一致），值是该模型支持的音色。
  */
 const COSYVOICE_V3_VOICES = [
-  { id: 'longanyang', label: '龙安洋（男）', gender: 'male' },
-  { id: 'longanhuan', label: '龙安欢（女）', gender: 'female' },
+  { id: 'longanyang', label: '龙安洋 · 阳光干练（男）', gender: 'male', groupLabel: '推荐面试官音色' },
+  { id: 'longanhuan', label: '龙安欢 · 亲和自然（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+]
+
+/** 千问 3 拟人语音大模型（qwen3-tts-flash / realtime 共用 48 个官方系统音色）。 */
+const QWEN3_TTS_VOICES = [
+  // ── 推荐面试官音色（置顶：自然松弛、吐字清晰、适合技术/HR 对谈） ──
+  { id: 'Cherry', label: '芊悦 Cherry · 亲切自然（女 · 默认推荐）', gender: 'female', groupLabel: '推荐面试官音色' },
+  { id: 'Ethan', label: '晨煦 Ethan · 阳光沉稳（男 · 推荐）', gender: 'male', groupLabel: '推荐面试官音色' },
+  { id: 'Serena', label: '苏瑶 Serena · 温和知性（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+  { id: 'Maia', label: '四月 Maia · 知性从容（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+  { id: 'Neil', label: '阿闻 Neil · 专业干练主持（男）', gender: 'male', groupLabel: '推荐面试官音色' },
+  { id: 'Elias', label: '墨讲师 Elias · 严谨技术讲解（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+  { id: 'Kai', label: '凯 Kai · 磁性温和（男）', gender: 'male', groupLabel: '推荐面试官音色' },
+  { id: 'Andre', label: '安德雷 Andre · 低沉稳重（男）', gender: 'male', groupLabel: '推荐面试官音色' },
+  { id: 'Jennifer', label: 'Jennifer · 英文专业女面试官', gender: 'female', groupLabel: '推荐面试官音色' },
+  { id: 'Aiden', label: 'Aiden · 英文阳光男面试官', gender: 'male', groupLabel: '推荐面试官音色' },
+  // ── 更多普通话人设 ──
+  { id: 'Moon', label: '月白 Moon · 率性利落（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Katerina', label: '卡捷琳娜 Katerina · 成熟御姐（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Bellona', label: '燕铮莺 Bellona · 洪亮清晰（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Eldric Sage', label: '沧明子 · 沉稳睿智长者（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Ryan', label: '甜茶 Ryan · 富有表现力（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Chelsie', label: '千雪 Chelsie · 轻快元气（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Vivian', label: '十三 Vivian · 清亮干脆（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Seren', label: '小婉 Seren · 温和舒缓（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Mia', label: '乖小妹 Mia · 温和柔顺（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Vincent', label: '田叔 Vincent · 醇厚质感（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Arthur', label: '徐大爷 Arthur · 质朴沉稳（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Nofish', label: '不吃鱼 Nofish · 自然松弛（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Momo', label: '茉兔 Momo · 灵动活泼（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Mochi', label: '沙小弥 Mochi · 机敏少年（男）', gender: 'male', groupLabel: '普通话人设' },
+  { id: 'Nini', label: '邻家妹妹 Nini（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Stella', label: '阿月 Stella（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Bella', label: '萌宝 Bella（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Bunny', label: '萌小姬 Bunny（女）', gender: 'female', groupLabel: '普通话人设' },
+  { id: 'Pip', label: '小皮 Pip（男）', gender: 'male', groupLabel: '普通话人设' },
+  // ── 外语与国际化 ──
+  { id: 'Sohee', label: '素熙 Sohee · 温柔韩语风（女）', gender: 'female', groupLabel: '多语种与国际' },
+  { id: 'Ono Anna', label: '小野杏 Ono Anna · 日语风（女）', gender: 'female', groupLabel: '多语种与国际' },
+  { id: 'Lenn', label: '莱恩 Lenn · 理性德语风（男）', gender: 'male', groupLabel: '多语种与国际' },
+  { id: 'Emilien', label: '埃米尔安 Emilien · 法语风（男）', gender: 'male', groupLabel: '多语种与国际' },
+  { id: 'Bodega', label: '博德加 Bodega · 西语风（男）', gender: 'male', groupLabel: '多语种与国际' },
+  { id: 'Sonrisa', label: '索尼莎 Sonrisa · 拉美西语风（女）', gender: 'female', groupLabel: '多语种与国际' },
+  { id: 'Alek', label: '阿列克 Alek · 俄语风（男）', gender: 'male', groupLabel: '多语种与国际' },
+  { id: 'Dolce', label: '多尔切 Dolce · 意语风（男）', gender: 'male', groupLabel: '多语种与国际' },
+  { id: 'Radio Gol', label: '拉迪奥 Radio Gol · 激情解说（男）', gender: 'male', groupLabel: '多语种与国际' },
+  // ── 方言特色 ──
+  { id: 'Dylan', label: '北京 · 晓东 Dylan（男）', gender: 'male', groupLabel: '方言特色' },
+  { id: 'Jada', label: '上海 · 阿珍 Jada（女）', gender: 'female', groupLabel: '方言特色' },
+  { id: 'Rocky', label: '粤语 · 阿强 Rocky（男）', gender: 'male', groupLabel: '方言特色' },
+  { id: 'Kiki', label: '粤语 · 阿清 Kiki（女）', gender: 'female', groupLabel: '方言特色' },
+  { id: 'Sunny', label: '四川 · 晴儿 Sunny（女）', gender: 'female', groupLabel: '方言特色' },
+  { id: 'Eric', label: '四川 · 程川 Eric（男）', gender: 'male', groupLabel: '方言特色' },
+  { id: 'Li', label: '南京 · 老李 Li（男）', gender: 'male', groupLabel: '方言特色' },
+  { id: 'Marcus', label: '陕西 · 秦川 Marcus（男）', gender: 'male', groupLabel: '方言特色' },
+  { id: 'Roy', label: '闽南 · 阿杰 Roy（男）', gender: 'male', groupLabel: '方言特色' },
+  { id: 'Peter', label: '天津 · 李彼得 Peter（男）', gender: 'male', groupLabel: '方言特色' },
 ]
 
 export const MODEL_VOICES = {
+  'qwen3-tts-flash': QWEN3_TTS_VOICES,
+  'qwen3-tts-flash-realtime': QWEN3_TTS_VOICES,
   'cosyvoice-v3-plus': COSYVOICE_V3_VOICES,
   'cosyvoice-v3-flash': [
     ...COSYVOICE_V3_VOICES,
@@ -233,16 +291,32 @@ export const PROVIDER_VOICES = {
     { id: 'Milo', label: 'Milo（男 · 英文慢）' },
     { id: 'Dean', label: 'Dean（男 · 英文）' },
   ],
-  // MiniMax 经典中文音色（跨代通用）；新式 `Chinese (Mandarin)_*` 太多，留给文本输入。
+  // MiniMax 职场面试官精选 + 经典中文音色（跨代兼容 Speech 2.8 / 2.6 / 02）。
   minimax: [
-    { id: 'female-shaonv', label: '少女（女 · 默认）' },
-    { id: 'female-yujie', label: '御姐（女）' },
-    { id: 'female-chengshu', label: '成熟女性（女）' },
-    { id: 'female-tianmei', label: '甜美女性（女）' },
-    { id: 'male-qn-qingse', label: '青涩青年（男）' },
-    { id: 'male-qn-jingying', label: '精英青年（男）' },
-    { id: 'male-qn-badao', label: '霸道青年（男）' },
-    { id: 'male-qn-daxuesheng', label: '青年大学生（男）' },
+    { id: 'male-qn-jingying', label: '精英青年 · 干练技术面试官（男 · 默认推荐）', gender: 'male', groupLabel: '推荐面试官音色' },
+    { id: 'female-chengshu', label: '成熟知性 · 资深女主管（女 · 推荐）', gender: 'female', groupLabel: '推荐面试官音色' },
+    { id: 'Chinese (Mandarin)_Reliable_Executive', label: '沉稳高管 · 终面总监（男）', gender: 'male', groupLabel: '推荐面试官音色' },
+    { id: 'Chinese (Mandarin)_Gentleman', label: '温润男声 · 引导型面试官（男）', gender: 'male', groupLabel: '推荐面试官音色' },
+    { id: 'Chinese (Mandarin)_News_Anchor', label: '端庄女声 · 标准 HR 面试官（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+    { id: 'Chinese (Mandarin)_Warm_Bestie', label: '亲和女声 · 轻松陪练（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+    { id: 'female-yujie', label: '御姐 · 高压深挖面（女）', gender: 'female', groupLabel: '推荐面试官音色' },
+    { id: 'English_Trustworthy_Man', label: 'Trustworthy Man · 英文沉稳男面试官', gender: 'male', groupLabel: '推荐面试官音色' },
+    { id: 'English_Graceful_Lady', label: 'Graceful Lady · 英文知性女面试官', gender: 'female', groupLabel: '推荐面试官音色' },
+    { id: 'female-tianmei', label: '甜美女性（女）', gender: 'female', groupLabel: '更多经典音色' },
+    { id: 'female-shaonv', label: '少女（女）', gender: 'female', groupLabel: '更多经典音色' },
+    { id: 'male-qn-qingse', label: '青涩青年（男）', gender: 'male', groupLabel: '更多经典音色' },
+    { id: 'male-qn-daxuesheng', label: '青年大学生（男）', gender: 'male', groupLabel: '更多经典音色' },
+    { id: 'male-qn-badao', label: '霸道青年（男）', gender: 'male', groupLabel: '更多经典音色' },
+  ],
+  // Edge 免费神经音色精选（免密钥即可试听与面试）。
+  edge: [
+    { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 温暖自然（女 · 默认）', gender: 'female', groupLabel: '中文神经音色' },
+    { id: 'zh-CN-YunjianNeural', label: '云健 · 沉稳资深（男 · 推荐）', gender: 'male', groupLabel: '中文神经音色' },
+    { id: 'zh-CN-YunxiNeural', label: '云希 · 清朗阳光（男）', gender: 'male', groupLabel: '中文神经音色' },
+    { id: 'zh-CN-XiaoyiNeural', label: '晓伊 · 轻快亲和（女）', gender: 'female', groupLabel: '中文神经音色' },
+    { id: 'zh-CN-YunyangNeural', label: '云扬 · 专业播报（男）', gender: 'male', groupLabel: '中文神经音色' },
+    { id: 'en-US-JennyNeural', label: 'Jenny · 英文自然女声', gender: 'female', groupLabel: '英文神经音色' },
+    { id: 'en-US-GuyNeural', label: 'Guy · 英文沉稳男声', gender: 'male', groupLabel: '英文神经音色' },
   ],
 }
 

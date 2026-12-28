@@ -146,6 +146,11 @@ function SettingsView(props) {
   // 宿主助手模型目录（GET agent/models）
   const [agentCatalog, setAgentCatalog] = useState(undefined)
 
+  // 语音区暗房下拉菜单（当前展开的菜单 key，替代原生白底 <select>）与高级折叠开关
+  const [openMenuKey, setOpenMenuKey] = useState('')
+  const [voiceAdvancedOpen, setVoiceAdvancedOpen] = useState(false)
+  const openMenuRef = useRef(null)
+
   const mountedRef = useRef(true)
   const purgeArmTimerRef = useRef(undefined)
   const clearArmTimerRef = useRef(undefined)
@@ -273,6 +278,28 @@ function SettingsView(props) {
     }
   }, [voiceOpen])
 
+  // 定制暗房下拉菜单：点击外部或按 Esc 自动收起。
+  useEffect(() => {
+    if (openMenuKey === '') return undefined
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+    const onDown = event => {
+      const box = openMenuRef.current
+      if (box !== null && typeof box?.contains === 'function' && box.contains(event.target)) return
+      setOpenMenuKey('')
+    }
+    const onKey = event => {
+      if (event.key === 'Escape') setOpenMenuKey('')
+    }
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('mousedown', onDown, true)
+        document.removeEventListener('keydown', onKey)
+      }
+    }
+  }, [openMenuKey])
+
   // 首次拿到快照时，用**面板设置**填表单（配置文件锁定的键优先取 effective）。
   useEffect(() => {
     if (form !== undefined || data === undefined) return
@@ -328,8 +355,11 @@ function SettingsView(props) {
   // 当前 TTS 模型或供应商切换时，向 `GET voice/voices` 查询匹配音色列表。
   const allPresetsEarly = Array.isArray(data?.presets) ? data.presets : []
   const ttsPresetEarly = allPresetsEarly.find(preset => preset.kind === 'tts' && preset.id === form?.ttsProvider)
+  const sameSavedTtsEarly = form?.ttsProvider === (data?.effective?.ttsProvider ?? '')
   const activeTtsModel = form !== undefined
-    ? (form.ttsModel !== '' ? form.ttsModel : (data?.effective?.ttsModel || ttsPresetEarly?.model || ''))
+    ? (form.ttsModel !== ''
+      ? form.ttsModel
+      : (ttsPresetEarly?.model || (sameSavedTtsEarly ? data?.effective?.ttsModel : '') || ''))
     : ''
   const activeTtsVendor = form !== undefined ? (ttsPresetEarly?.vendor ?? form.ttsProvider ?? '') : ''
 
@@ -713,8 +743,15 @@ function SettingsView(props) {
       releaseTtsPreview()
       return
     }
-    if (form !== undefined && isVoiceSectionDirty('tts', form, data?.settings, data?.effective)) {
+    if (form !== undefined && (isVoiceSectionDirty('tts', form, data?.settings, data?.effective) || isVoiceSectionDirty('asr', form, data?.settings, data?.effective))) {
       const saved = await save({
+        asrProvider: form.asrProvider,
+        asrBaseUrl: form.asrBaseUrl,
+        asrModel: form.asrModel,
+        asrApiKeyEnv: form.asrApiKeyEnv,
+        asrGroupId: form.asrGroupId,
+        asrLanguage: form.asrLanguage,
+        asrRealtime: form.asrRealtime,
         ttsProvider: form.ttsProvider,
         ttsModel: form.ttsModel,
         ttsVoice: form.ttsVoice,
@@ -808,7 +845,7 @@ function SettingsView(props) {
 
   /** 识别测试：若有未保存草稿先自动落盘，再录 2 秒 → 走完整回落链 → 回显结果、链路、耗时、每次尝试。 */
   const testAsr = useCallback(async () => {
-    if (form !== undefined && isVoiceSectionDirty('asr', form, data?.settings, data?.effective)) {
+    if (form !== undefined && (isVoiceSectionDirty('asr', form, data?.settings, data?.effective) || isVoiceSectionDirty('tts', form, data?.settings, data?.effective))) {
       const saved = await save({
         asrProvider: form.asrProvider,
         asrBaseUrl: form.asrBaseUrl,
@@ -817,6 +854,16 @@ function SettingsView(props) {
         asrGroupId: form.asrGroupId,
         asrLanguage: form.asrLanguage,
         asrRealtime: form.asrRealtime,
+        ttsProvider: form.ttsProvider,
+        ttsModel: form.ttsModel,
+        ttsVoice: form.ttsVoice,
+        ttsBaseUrl: form.ttsBaseUrl,
+        ttsApiKeyEnv: form.ttsApiKeyEnv,
+        ttsGroupId: form.ttsGroupId,
+        ttsFormat: form.ttsFormat,
+        ttsRate: form.ttsRate,
+        ttsStyle: form.ttsStyle,
+        ttsReferenceAudio: form.ttsReferenceAudio,
       }, 'asr-test', { allowEmpty: true, silentSuccess: true })
       if (!saved) return
     }
@@ -865,8 +912,27 @@ function SettingsView(props) {
   const credentials = Array.isArray(data.credentials) ? data.credentials : []
   const asrPreset = asrPresets.find(preset => preset.id === form.asrProvider)
   const ttsPreset = ttsPresets.find(preset => preset.id === form.ttsProvider)
-  const asrRef = form.asrApiKeyEnv !== '' ? form.asrApiKeyEnv : (asrPreset?.apiKeyEnv ?? '')
-  const ttsRef = form.ttsApiKeyEnv !== '' ? form.ttsApiKeyEnv : (ttsPreset?.apiKeyEnv ?? '')
+  const DEFAULT_PRESET_KEY_ENV = {
+    qwen: 'DASHSCOPE_API_KEY',
+    dashscope: 'DASHSCOPE_API_KEY',
+    'qwen-token-plan': 'QIANWEN_TOKEN_PLAN_API_KEY',
+    'dashscope-token-plan': 'QIANWEN_TOKEN_PLAN_API_KEY',
+    'minimax-cn': 'MINIMAX_API_KEY',
+    'minimax-io': 'MINIMAX_API_KEY',
+    'minimax-token-plan': 'M_PLAN_API_KEY',
+    mimo: 'MIMO_API_KEY',
+    'mimo-token-plan': 'XIAOMI_TOKEN_PLAN_CN_API_KEY',
+    openai: 'OPENAI_API_KEY',
+    'openai-custom': 'OPENAI_API_KEY',
+    siliconflow: 'SILICONFLOW_API_KEY',
+  }
+  const defaultPresetKeyEnv = (providerId, preset) => (
+    preset?.apiKeyEnv !== undefined && preset.apiKeyEnv !== ''
+      ? preset.apiKeyEnv
+      : (DEFAULT_PRESET_KEY_ENV[providerId] ?? '')
+  )
+  const asrRef = form.asrApiKeyEnv !== '' ? form.asrApiKeyEnv : defaultPresetKeyEnv(form.asrProvider, asrPreset)
+  const ttsRef = form.ttsApiKeyEnv !== '' ? form.ttsApiKeyEnv : defaultPresetKeyEnv(form.ttsProvider, ttsPreset)
 
   const lockBadge = key => {
     const keys = Array.isArray(key) ? key : [key]
@@ -933,7 +999,10 @@ function SettingsView(props) {
     if (Array.isArray(byProvider) && byProvider.length > 0) return byProvider
     return []
   }
-  const currentTtsModel = form.ttsModel !== '' ? form.ttsModel : (effective.ttsModel || ttsPreset?.model || '')
+  const sameEffectiveTtsProvider = form.ttsProvider === effective.ttsProvider
+  const currentTtsModel = form.ttsModel !== ''
+    ? form.ttsModel
+    : (ttsPreset?.model || (sameEffectiveTtsProvider ? effective.ttsModel : '') || '')
   const currentTtsVendor = ttsPreset?.vendor ?? form.ttsProvider
   const ttsVoiceOptions = remoteVoices !== undefined
     && remoteVoices.model === currentTtsModel
@@ -953,9 +1022,10 @@ function SettingsView(props) {
   const voiceControl = () => {
     const current = String(form.ttsVoice ?? '')
     const matched = mergedVoiceEntries.find(item => item.id === current)
+    const fallbackDefaultVoice = ttsPreset?.voice || (sameEffectiveTtsProvider ? effective.ttsVoice : '') || ''
     const defaultLabel = ttsVoiceOptions.length > 0
       ? `默认 · ${ttsVoiceOptions[0].label || ttsVoiceOptions[0].id}`
-      : (effective.ttsVoice || ttsPreset?.voice ? `默认 · ${effective.ttsVoice || ttsPreset?.voice}` : '默认音色')
+      : (fallbackDefaultVoice ? `默认 · ${fallbackDefaultVoice}` : '默认音色')
     const displayLabel = current === ''
       ? defaultLabel
       : (matched !== undefined
@@ -1280,6 +1350,127 @@ function SettingsView(props) {
       : null,
   ])
 
+  /** 暗房风格定制下拉框（彻底替代语音区刺眼的系统原生白底 <select>）。 */
+  const darkMenuSelect = (menuKey, currentValue, options, onSelect, placeholderText = '请选择') => {
+    const isOpen = openMenuKey === menuKey
+    const currentStr = String(currentValue ?? '')
+    const activeOpt = options.find(opt => opt.id === currentStr)
+    const buttonLabel = activeOpt?.label ?? (currentStr === '' ? placeholderText : currentStr)
+    const grouped = []
+    for (const opt of options) {
+      const grp = typeof opt.groupLabel === 'string' ? opt.groupLabel : ''
+      const last = grouped[grouped.length - 1]
+      if (last === undefined || last.label !== grp) {
+        grouped.push({ label: grp, items: [opt] })
+      } else {
+        last.items.push(opt)
+      }
+    }
+    return h('div', {
+      key: `dm:${menuKey}`,
+      ref: isOpen ? openMenuRef : null,
+      style: { position: 'relative', minWidth: 0, flex: '1 1 auto' },
+    }, [
+      h('button', {
+        key: 'trg',
+        type: 'button',
+        'aria-haspopup': 'listbox',
+        'aria-expanded': isOpen,
+        title: activeOpt?.title || buttonLabel,
+        style: {
+          ...S.input,
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          cursor: 'pointer',
+          textAlign: 'left',
+          color: C.bone,
+        },
+        onClick: () => {
+          setVoiceOpen(false)
+          setOpenMenuKey(prev => (prev === menuKey ? '' : menuKey))
+        },
+      }, [
+        h('span', {
+          key: 'l',
+          style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+        }, buttonLabel),
+        h('span', {
+          key: 'c',
+          'aria-hidden': true,
+          style: { fontFamily: F.mono, fontSize: TYPE.meta.fontSize, color: C.boneFaint, flex: '0 0 auto' },
+        }, '▾'),
+      ]),
+      isOpen
+        ? h('div', {
+          key: 'pop',
+          role: 'listbox',
+          style: {
+            position: 'absolute',
+            top: 'calc(100% + 4px)',
+            left: 0,
+            right: 0,
+            zIndex: 85,
+            ...S.surface('stage'),
+            borderRadius: RADIUS.md,
+            padding: 6,
+            boxShadow: C.elev4,
+            maxHeight: 260,
+            overflowY: 'auto',
+          },
+        }, grouped.map((grp, grpIdx) => h('div', {
+          key: `g:${grp.label || grpIdx}`,
+          style: grpIdx > 0 ? { marginTop: 4, paddingTop: 4, borderTop: `1px solid ${C.ruleSoft}` } : undefined,
+        }, [
+          grp.label !== ''
+            ? h('div', { key: 'gh', style: { padding: '4px 10px' } }, h(Meta, { key: 'gm', tone: 'faint' }, grp.label))
+            : null,
+          ...grp.items.map(opt => {
+            const active = opt.id === currentStr
+            return h('button', {
+              key: `o:${opt.id || '__empty'}`,
+              type: 'button',
+              role: 'option',
+              'aria-selected': active,
+              title: opt.title || opt.label,
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                width: '100%',
+                padding: '7px 10px',
+                borderRadius: RADIUS.sm,
+                borderWidth: 1,
+                borderStyle: 'solid',
+                borderColor: active ? C.rule : 'transparent',
+                background: active ? C.surface2 : 'transparent',
+                color: C.bone,
+                cursor: 'pointer',
+                fontFamily: F.ui,
+                fontSize: TYPE.sub.fontSize,
+                textAlign: 'left',
+              },
+              onClick: () => {
+                setOpenMenuKey('')
+                onSelect(opt.id)
+              },
+            }, [
+              h('span', {
+                key: 't',
+                style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+              }, opt.label),
+              opt.badge
+                ? h(Meta, { key: 'b', tone: opt.badgeTone ?? 'faint', style: { flex: '0 0 auto' } }, opt.badge)
+                : null,
+            ])
+          }),
+        ])))
+        : null,
+    ])
+  }
+
   const presetSelect = (key, presets, resetKeys) => {
     const current = String(form[key] ?? '')
     const options = presets.length > 0
@@ -1287,35 +1478,24 @@ function SettingsView(props) {
         id: preset.id,
         label: preset.label,
         title: preset.notes,
-        group: preset.group,
         groupLabel: preset.groupLabel,
+        badge: preset.id === 'qwen' || preset.id === 'dashscope'
+          ? '推荐'
+          : (preset.keyless === true && preset.group === 'free' ? '免密钥' : ''),
+        badgeTone: preset.id === 'qwen' || preset.id === 'dashscope' ? 'jade' : 'faint',
       }))
-      : [{ id: current === '' ? 'auto' : current, label: current === '' ? '默认' : current, title: '', group: 'control', groupLabel: '' }]
-    const hasCurrent = options.some(option => option.id === current)
-    const nodes = []
-    let lastGroup = undefined
-    for (const option of options) {
-      if (typeof option.groupLabel === 'string' && option.groupLabel !== '' && option.group !== lastGroup) {
-        nodes.push(h('option', { key: `__group_${option.group}`, disabled: true }, `── ${option.groupLabel} ──`))
-      }
-      lastGroup = option.group
-      nodes.push(h('option', { key: option.id, value: option.id, title: option.title }, option.label))
+      : [{ id: current === '' ? 'auto' : current, label: current === '' ? '默认' : current, title: '', groupLabel: '' }]
+    if (!options.some(option => option.id === current)) {
+      options.push({ id: current, label: current, title: '', groupLabel: '' })
     }
-    if (!hasCurrent) nodes.push(h('option', { key: '__current', value: current }, current))
-    return h('select', {
-      key: 's',
-      style: S.input,
-      value: current,
-      onChange: event => {
-        const value = event.target.value
-        setForm(previous => {
-          const next = { ...previous, [key]: value }
-          for (const resetKey of resetKeys ?? []) next[resetKey] = ''
-          return next
-        })
-        setSecretEdit(undefined)
-      },
-    }, nodes)
+    return darkMenuSelect(`preset-${key}`, current, options, value => {
+      setForm(previous => {
+        const next = { ...previous, [key]: value }
+        for (const resetKey of resetKeys ?? []) next[resetKey] = ''
+        return next
+      })
+      setSecretEdit(undefined)
+    })
   }
 
   /** 只读值：预设供应商的端点/模型是固定的，展示但不给改。 */
@@ -1446,7 +1626,7 @@ function SettingsView(props) {
 
   const actions = children => h('div', { key: 'b', style: { display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' } }, children)
 
-  const credentialRow = (key, kind, label) => {
+  const credentialRow = (key, kind, label, sharedBoth = false) => {
     const refKey = kind === 'asr' ? 'asrApiKeyEnv' : 'ttsApiKeyEnv'
     const selectedRef = kind === 'asr' ? asrRef : ttsRef
     const status = credentials.find(item => item.ref === selectedRef)
@@ -1454,42 +1634,51 @@ function SettingsView(props) {
       ? '宿主凭据'
       : (status?.source === 'env' ? '环境变量' : '')
     const editing = secretEdit !== undefined && secretEdit.kind === kind
-    const options = credentials.map(item => ({ id: item.ref, label: `${item.ref}${item.configured === true ? ' · 已配置' : ''}` }))
-    if (selectedRef !== '' && !options.some(option => option.id === selectedRef)) {
-      options.push({ id: selectedRef, label: selectedRef })
+    const defaultLabel = asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset, defaultPresetKeyEnv(kind === 'asr' ? form.asrProvider : form.ttsProvider, kind === 'asr' ? asrPreset : ttsPreset))
+    const menuOptions = [
+      { id: '', label: defaultLabel },
+      ...credentials.map(item => ({
+        id: item.ref,
+        label: item.ref,
+        badge: item.configured === true ? '已配置' : '',
+        badgeTone: 'jade',
+      })),
+    ]
+    if (selectedRef !== '' && !menuOptions.some(option => option.id === selectedRef)) {
+      menuOptions.push({ id: selectedRef, label: selectedRef })
     }
-    return h('div', { key, style: { marginTop: 8 } }, [
-      h('div', { key: 'l', style: { ...S.label, display: 'flex', alignItems: 'center' } }, [
+    return h('div', { key, style: { marginTop: 12 } }, [
+      h('div', { key: 'l', style: { ...S.label, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } }, [
         h('span', { key: 't' }, label),
-        lockBadge(refKey),
+        h(Pill, { key: 'state', tone: status?.configured === true ? 'jade' : 'amber' },
+          status?.configured === true ? `已配置${sourceLabel ? ` · ${sourceLabel}` : ''}` : '未配密钥'),
+        lockBadge(sharedBoth ? ['asrApiKeyEnv', 'ttsApiKeyEnv'] : refKey),
       ]),
       h('div', { key: 'row', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
-        h('select', {
-          key: 'sel',
-          style: { ...S.input, flex: '1 1 220px', minWidth: 0 },
-          value: form[refKey] ?? '',
-          onChange: event => {
-            set(refKey, event.target.value)
+        h('div', { key: 'sel-wrap', style: { flex: '1 1 220px', minWidth: 0, display: 'flex' } }, [
+          darkMenuSelect(`cred-${key}`, form[refKey] ?? '', menuOptions, nextVal => {
+            setForm(prev => ({
+              ...prev,
+              [refKey]: nextVal,
+              ...(sharedBoth ? { asrApiKeyEnv: nextVal, ttsApiKeyEnv: nextVal } : {}),
+            }))
             setSecretEdit(undefined)
-          },
-        }, [
-          h('option', { key: '__default', value: '' }, asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset)),
-          ...options.map(option => h('option', { key: option.id, value: option.id }, option.label)),
+          }, defaultLabel),
         ]),
-        h(Pill, { key: 'state', tone: status?.configured === true ? 'jade' : 'faint' },
-          status?.configured === true ? `已配置 · ${sourceLabel}` : '未配置'),
         h('button', {
           key: 'replace',
           type: 'button',
-          style: S.btn(false, false),
+          style: S.btn(status?.configured === true ? false : 'primary', false),
           onClick: () => setSecretEdit({ kind, ref: selectedRef, value: '' }),
-        }, '替换…'),
-        h('button', {
-          key: 'clear',
-          type: 'button',
-          style: S.btn(clearArm === kind ? 'tally' : false, false),
-          onClick: () => clearCredential(kind, selectedRef),
-        }, clearArm === kind ? '再次点击确认清除' : '清除'),
+        }, status?.configured === true ? '更换密钥…' : '填写密钥…'),
+        status?.configured === true
+          ? h('button', {
+            key: 'clear',
+            type: 'button',
+            style: S.btn(clearArm === kind ? 'tally' : false, false),
+            onClick: () => clearCredential(kind, selectedRef),
+          }, clearArm === kind ? '确认清除' : '清除')
+          : null,
       ]),
       editing ? h('div', { key: 'edit', style: { display: 'flex', gap: 8, marginTop: 8, flexWrap: 'wrap' } }, [
         h('input', {
@@ -1498,7 +1687,7 @@ function SettingsView(props) {
           autoComplete: 'off',
           spellCheck: false,
           style: { ...S.input, flex: '1 1 240px', minWidth: 0 },
-          placeholder: selectedRef === '' ? '先选凭据名' : `${selectedRef} 的密钥`,
+          placeholder: selectedRef === '' ? '先选凭据名' : `粘贴 ${selectedRef}（只写进 DSH 凭据库，不落明文配置）`,
           value: secretEdit.value,
           onChange: event => setSecretEdit({ ...secretEdit, value: event.target.value }),
         }),
@@ -1553,7 +1742,7 @@ function SettingsView(props) {
   const asrSummary = asr.mode === 'host'
     ? joinParts(['宿主语音服务', asr.host?.provider?.name])
     : asr.mode === 'server'
-      ? joinParts([asr.server?.label ?? '服务端', asr.server?.protocolLabel ?? asr.server?.protocol, asr.server?.model])
+      ? joinParts([asr.server?.label ?? '服务端', asr.server?.model])
       : asr.mode === 'none'
         ? '已关闭'
         : '浏览器 Web Speech'
@@ -1576,27 +1765,135 @@ function SettingsView(props) {
   const asrLocked = asrPreset?.locked === true
   const ttsLocked = ttsPreset?.locked === true
   const ttsModels = Array.isArray(ttsPreset?.models) ? ttsPreset.models : []
+  const asrAcceptsCustomEndpoint = form.asrProvider === 'openai-custom'
+  const ttsAcceptsCustomEndpoint = form.ttsProvider === 'openai'
+  const ttsHasVoices = ttsVoiceOptions.length > 0 || customVoiceList.length > 0 || ttsAcceptsCustomEndpoint || (ttsPreset !== undefined && ttsPreset.control !== true && form.ttsProvider !== 'baidu')
+  const ttsHasModelChoice = ttsModels.length > 0 || ttsAcceptsCustomEndpoint
+
+  // 识别当前是否处于「一家包揽」快捷套装，或「混搭/自定义」态
+  const detectVoiceSuite = () => {
+    const a = form.asrProvider || 'auto'
+    const t = form.ttsProvider || 'auto'
+    if (a === 'auto' && t === 'auto') return 'auto'
+    if ((a === 'qwen' && t === 'dashscope') || (a === 'qwen-token-plan' && t === 'dashscope-token-plan')) return 'qwen'
+    if ((a === 'minimax-cn' && (t === 'minimax-cn' || t === 'minimax-io')) || (a === 'minimax-token-plan' && t === 'minimax-token-plan')) return 'minimax'
+    if ((a === 'mimo' && t === 'mimo') || (a === 'mimo-token-plan' && t === 'mimo-token-plan')) return 'mimo'
+    if ((a === 'browser' || a === 'host') && (t === 'edge' || t === 'baidu' || t === 'browser')) return 'free'
+    return 'custom'
+  }
+  const activeSuite = detectVoiceSuite()
+  const isCustomMix = activeSuite === 'custom'
+  const sharedCredential = !asrKeyless && !ttsKeyless && asrRef !== '' && asrRef === ttsRef
+
+  const applyVoiceSuite = suiteId => {
+    setSecretEdit(undefined)
+    setOpenMenuKey('')
+    if (suiteId === 'custom') {
+      setVoiceAdvancedOpen(true)
+      return
+    }
+    const map = {
+      auto: { asrProvider: 'auto', ttsProvider: 'auto' },
+      qwen: { asrProvider: 'qwen', ttsProvider: 'dashscope' },
+      minimax: { asrProvider: 'minimax-cn', ttsProvider: 'minimax-cn' },
+      mimo: { asrProvider: 'mimo', ttsProvider: 'mimo' },
+      free: { asrProvider: 'browser', ttsProvider: 'edge' },
+    }[suiteId]
+    if (!map) return
+    setForm(prev => ({
+      ...prev,
+      asrProvider: map.asrProvider,
+      ttsProvider: map.ttsProvider,
+      asrBaseUrl: '',
+      asrModel: '',
+      asrApiKeyEnv: '',
+      asrGroupId: '',
+      ttsBaseUrl: '',
+      ttsModel: '',
+      ttsVoice: '',
+      ttsApiKeyEnv: '',
+      ttsGroupId: '',
+      ttsStyle: '',
+      ttsReferenceAudio: '',
+    }))
+  }
+
+  const applySuiteChannel = channel => {
+    setSecretEdit(undefined)
+    setForm(prev => {
+      const next = {
+        ...prev,
+        asrBaseUrl: '', asrModel: '', asrApiKeyEnv: '',
+        ttsBaseUrl: '', ttsModel: '', ttsVoice: '', ttsApiKeyEnv: '',
+      }
+      if (activeSuite === 'qwen') {
+        next.asrProvider = channel === 'token' ? 'qwen-token-plan' : 'qwen'
+        next.ttsProvider = channel === 'token' ? 'dashscope-token-plan' : 'dashscope'
+      } else if (activeSuite === 'minimax') {
+        next.asrProvider = channel === 'token' ? 'minimax-token-plan' : 'minimax-cn'
+        next.ttsProvider = channel === 'token' ? 'minimax-token-plan' : (channel === 'io' ? 'minimax-io' : 'minimax-cn')
+      } else if (activeSuite === 'mimo') {
+        next.asrProvider = channel === 'token' ? 'mimo-token-plan' : 'mimo'
+        next.ttsProvider = channel === 'token' ? 'mimo-token-plan' : 'mimo'
+      }
+      return next
+    })
+  }
+
+  const currentChannel = (form.asrProvider?.includes('token-plan') || form.ttsProvider?.includes('token-plan'))
+    ? 'token'
+    : (form.ttsProvider === 'minimax-io' ? 'io' : 'direct')
+
   const ttsModelControl = () => {
     if (!ttsLocked || ttsModels.length === 0) {
       return h('input', {
         key: 'i',
         style: S.input,
         value: form.ttsModel,
-        placeholder: effective.ttsModel || ttsPreset?.model || '留空用该服务默认',
+        placeholder: effective.ttsModel || ttsPreset?.model || '模型 ID（如 gpt-4o-mini-tts）',
         onChange: event => { const value = event.target.value; setForm(previous => ({ ...previous, ttsModel: value, ttsVoice: '' })) },
       })
     }
     const chosen = ttsModels.some(item => item.id === form.ttsModel) ? form.ttsModel : ''
-    return h('select', {
-      key: 's',
-      style: S.input,
-      value: chosen,
-      onChange: event => { const value = event.target.value; setForm(previous => ({ ...previous, ttsModel: value, ttsVoice: '' })) },
-    }, [
-      h('option', { key: '__def', value: '' }, `默认 · ${ttsPreset?.model ?? ttsModels[0].id}`),
-      ...ttsModels.map(item => h('option', { key: item.id, value: item.id }, item.label || item.id)),
-    ])
+    const defaultModelObj = ttsModels.find(item => item.id === ttsPreset?.model) ?? ttsModels[0]
+    const menuOpts = [
+      { id: '', label: `默认 · ${defaultModelObj?.label || defaultModelObj?.id || ''}` },
+      ...ttsModels.map(item => ({
+        id: item.id,
+        label: item.label || item.id,
+        badge: item.id === 'qwen3-tts-flash' || item.id === 'speech-2.8-hd' ? '推荐' : '',
+        badgeTone: 'jade',
+      })),
+    ]
+    return darkMenuSelect('tts-model', chosen, menuOpts, value => {
+      setForm(previous => ({ ...previous, ttsModel: value, ttsVoice: '' }))
+    })
   }
+
+  const saveAllVoice = () => save({
+    asrProvider: form.asrProvider,
+    asrBaseUrl: form.asrBaseUrl,
+    asrModel: form.asrModel,
+    asrApiKeyEnv: form.asrApiKeyEnv,
+    asrGroupId: form.asrGroupId,
+    asrLanguage: form.asrLanguage,
+    asrRealtime: form.asrRealtime,
+    ttsProvider: form.ttsProvider,
+    ttsModel: form.ttsModel,
+    ttsVoice: form.ttsVoice,
+    ttsBaseUrl: form.ttsBaseUrl,
+    ttsApiKeyEnv: form.ttsApiKeyEnv,
+    ttsGroupId: form.ttsGroupId,
+    ttsFormat: form.ttsFormat,
+    ttsRate: form.ttsRate,
+    ttsStyle: form.ttsStyle,
+    ttsReferenceAudio: form.ttsReferenceAudio,
+  }, 'voice-all', { allowEmpty: true })
+
+  const parsedRate = (() => {
+    const n = Number(form.ttsRate)
+    return Number.isFinite(n) && n >= 0.5 && n <= 2 ? n : (Number(effective.ttsRate) || 1)
+  })()
 
   return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } }, [
     section('appearance', '外观', [themeRow()]),
@@ -1663,116 +1960,253 @@ function SettingsView(props) {
         : null,
     ]),
 
-    section('asr', '语音识别', [
-      nowRow('now', '现在用', asrSummary, asr.reason),
-      h('div', { key: 'g', style: grid }, [
-        field('asrProvider', '服务', presetSelect('asrProvider', asrPresets, ['asrBaseUrl', 'asrModel', 'asrGroupId', 'asrApiKeyEnv'])),
-        asrLocked
-          ? field('asrFixed', '端点 · 模型', readonly('fixed', `${asrPreset?.baseUrl ?? ''} · ${asrPreset?.model ?? ''}`), ['asrBaseUrl', 'asrModel'])
-          : field('asrBaseUrl', '端点', input('asrBaseUrl', effective.asrBaseUrl || asrPreset?.baseUrl || '留空用该服务默认')),
-        asrLocked
-          ? null
-          : field('asrModel', '模型', input('asrModel', effective.asrModel || asrPreset?.model || '留空用该服务默认')),
-        field('asrLanguage', '语言', input('asrLanguage', effective.asrLanguage || 'zh')),
-        asrNeedsGroupId
-          ? field('asrGroupId', 'Group ID（MiniMax 可选）', input('asrGroupId', effective.asrGroupId || '留空 = 不带 GroupId'))
-          : null,
+    section('voice-unified', '语音服务与面试官音色', [
+      // ① 当前生效双链路状态条（保留「语音识别」「语音播报」清晰锚点，不重复印长 URL）
+      h('div', {
+        key: 'live-chains',
+        className: 'iv-well',
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(260px, 100%), 1fr))',
+          gap: 10,
+          padding: '10px 12px',
+          borderRadius: RADIUS.md,
+          marginBottom: 14,
+        },
+      }, [
+        h('div', { key: 'asr-now', style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' } }, [
+          h(Meta, { key: 'k' }, '语音识别'),
+          h('div', { key: 'v', style: { flex: '1 1 120px', minWidth: 0 } }, [
+            typeof asr.reason === 'string' && asr.reason !== ''
+              ? h(Hint, { key: 'h', label: asrSummary }, asr.reason)
+              : h('span', { key: 's', style: { ...TYPE.sub, fontFamily: F.mono, color: C.bone } }, asrSummary),
+          ]),
+          h('button', {
+            key: 'tbtn',
+            type: 'button',
+            style: { ...S.btn(false, busy === 'asr-test' || recording), padding: '4px 10px', fontSize: TYPE.sub.fontSize, flex: '0 0 auto' },
+            onClick: testAsr,
+          }, busy === 'asr-test' || recording ? '录音 2 秒…' : '测试识别'),
+        ]),
+        h('div', { key: 'tts-now', style: { display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' } }, [
+          h(Meta, { key: 'k' }, '语音播报'),
+          h('div', { key: 'v', style: { flex: '1 1 120px', minWidth: 0 } }, [
+            typeof tts.reason === 'string' && tts.reason !== ''
+              ? h(Hint, { key: 'h', label: ttsSummary }, tts.reason)
+              : h('span', { key: 's', style: { ...TYPE.sub, fontFamily: F.mono, color: C.bone } }, ttsSummary),
+          ]),
+          h('button', {
+            key: 'tbtn',
+            type: 'button',
+            disabled: busy === 'tts-test' && !ttsPlaying,
+            style: { ...S.btn(ttsPlaying ? 'tally' : false, busy === 'tts-test' && !ttsPlaying), padding: '4px 10px', fontSize: TYPE.sub.fontSize, flex: '0 0 auto' },
+            onClick: testTts,
+          }, ttsPlaying ? '停止试听' : (busy === 'tts-test' ? '合成中…' : '测试播报')),
+        ]),
       ]),
-      h('div', { key: 'rt', style: { marginTop: 8 } }, [
-        checkbox('asrRealtime', '准实时识别', '百炼识别下流式边说边出字，其他服务自动回落分段识别'),
-      ]),
-      asrKeyless ? null : credentialRow('cred', 'asr', '凭据'),
-      actions([
-        h('button', {
-          key: 'save',
-          type: 'button',
-          style: S.btn('primary', busy === 'asr'),
-          onClick: () => save({
-            asrProvider: form.asrProvider,
-            asrBaseUrl: form.asrBaseUrl,
-            asrModel: form.asrModel,
-            asrApiKeyEnv: form.asrApiKeyEnv,
-            asrGroupId: form.asrGroupId,
-            asrLanguage: form.asrLanguage,
-            asrRealtime: form.asrRealtime,
-          }, 'asr', { allowEmpty: true }),
-        }, busy === 'asr' ? '保存中…' : '保存识别设置'),
-        h('button', {
-          key: 'test',
-          type: 'button',
-          style: S.btn(false, busy === 'asr-test' || recording),
-          onClick: testAsr,
-        }, busy === 'asr-test' || recording ? '录音 2 秒…' : '测试识别'),
-        asrDirty
-          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点测试将先自动保存')
-          : null,
-      ]),
-      testLine('test', asrTest),
-      asrQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 8, alignItems: 'flex-start' } }, asrQuiet),
-    ]),
 
-    section('tts', '语音播报', [
-      nowRow('now', '现在用', ttsSummary, tts.reason),
-      h('div', { key: 'g', style: grid }, [
-        field('ttsProvider', '服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv', 'ttsStyle', 'ttsReferenceAudio'])),
-        ttsLocked
-          ? field('ttsFixed', '端点（固定）', readonly('fixed', ttsPreset?.baseUrl ?? ''), 'ttsBaseUrl')
-          : field('ttsBaseUrl', '端点', input('ttsBaseUrl', effective.ttsBaseUrl || ttsPreset?.baseUrl || '留空用该服务默认')),
-        field('ttsModel', '模型', ttsModelControl()),
-        field('ttsVoice', '音色', voiceControl()),
-        field('ttsFormat', '音频格式', h('select', {
-          key: 's',
-          style: S.input,
-          value: form.ttsFormat,
-          onChange: event => set('ttsFormat', event.target.value),
-        }, [
-          h('option', { key: 'm', value: 'mp3' }, 'mp3'),
-          h('option', { key: 'w', value: 'wav' }, 'wav'),
-        ])),
-        field('ttsRate', '语速', input('ttsRate', String(effective.ttsRate ?? 1))),
-        ttsNeedsGroupId
-          ? field('ttsGroupId', 'Group ID（MiniMax 可选）', input('ttsGroupId', effective.ttsGroupId || '留空 = 不带 GroupId'))
-          : null,
-        ttsNeedsStyle
-          ? field('ttsStyle', '风格指令（可选）', input('ttsStyle', effective.ttsStyle || '例如：语速偏慢、沉稳'))
-          : null,
-        ttsNeedsReferenceAudio
-          ? field('ttsReferenceAudio', '参考音频路径（复刻样本）', input('ttsReferenceAudio', effective.ttsReferenceAudio || '本机 mp3 / wav 路径（5–30 秒，≤10 MB）'))
+      // ② 一键供应商套装卡片栏（解决两张卡片重复选厂商、一级下拉 15 行术语混乱的问题）
+      h('div', { key: 'suite-head', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', marginBottom: 8 } }, [
+        h('div', { key: 'lbl', style: { ...S.label, margin: 0, display: 'flex', alignItems: 'center' } }, [
+          h('span', { key: 't' }, '语音供应商方案'),
+          lockBadge(['asrProvider', 'ttsProvider']),
+        ]),
+        // 仅在选中百炼 / MiniMax / MiMo 时展示小巧的接入通道切换（不再塞进一级下拉）
+        (activeSuite === 'qwen' || activeSuite === 'minimax' || activeSuite === 'mimo')
+          ? h('div', { key: 'chan', style: { display: 'inline-flex', alignItems: 'center', gap: 4, flexWrap: 'wrap' } }, [
+            h(Meta, { key: 'cl', tone: 'faint', style: { marginRight: 2 } }, '通道'),
+            ...[
+              { id: 'direct', label: '官方直连' },
+              ...(activeSuite === 'minimax' ? [{ id: 'io', label: '海外直连' }] : []),
+              { id: 'token', label: 'Token Plan' },
+            ].map(ch => {
+              const on = currentChannel === ch.id
+              return h('button', {
+                key: ch.id,
+                type: 'button',
+                'aria-pressed': on,
+                style: {
+                  ...S.btn(on ? 'primary' : false, false),
+                  padding: '3px 10px',
+                  fontSize: TYPE.meta.fontSize,
+                },
+                onClick: () => applySuiteChannel(ch.id),
+              }, ch.label)
+            }),
+          ])
           : null,
       ]),
-      ttsKeyless ? null : credentialRow('cred', 'tts', '凭据'),
-      customVoicesBlock(),
+
+      h('div', {
+        key: 'suites',
+        style: {
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fit, minmax(min(230px, 100%), 1fr))',
+          gap: 8,
+        },
+      }, [
+        { id: 'qwen', title: '阿里云百炼', sub: '流式识别 + 千问 3 拟人音色', badge: '推荐' },
+        { id: 'minimax', title: 'MiniMax', sub: '识别 + Speech 2.8 高拟人', badge: '' },
+        { id: 'mimo', title: '小米 MiMo', sub: 'MiMo 2.5 识别与播报', badge: '' },
+        { id: 'free', title: '免密钥免费', sub: '浏览器识别 + Edge 神经音色', badge: '免费' },
+        { id: 'auto', title: '自动优选', sub: '按已配密钥与宿主自动回落', badge: '' },
+        { id: 'custom', title: '分别混搭', sub: '识别与播报各选不同服务', badge: '' },
+      ].map(item => {
+        const active = activeSuite === item.id
+        return h('button', {
+          key: item.id,
+          type: 'button',
+          'aria-pressed': active,
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'flex-start',
+            gap: 3,
+            padding: '10px 12px',
+            borderRadius: RADIUS.sm,
+            borderWidth: 1,
+            borderStyle: 'solid',
+            borderColor: active ? C.amber : C.ruleSoft,
+            background: active ? C.surface2 : 'transparent',
+            color: C.bone,
+            cursor: 'pointer',
+            fontFamily: F.ui,
+            textAlign: 'left',
+            minWidth: 0,
+          },
+          onClick: () => applyVoiceSuite(item.id),
+        }, [
+          h('div', { key: 'r1', style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, width: '100%' } }, [
+            h('span', { key: 't', style: { ...TYPE.body, color: C.bone } }, item.title),
+            item.badge !== ''
+              ? h(Pill, { key: 'b', tone: item.id === 'qwen' ? 'jade' : 'faint' }, item.badge)
+              : null,
+          ]),
+          h('span', { key: 's', style: { ...TYPE.meta, textTransform: 'none', letterSpacing: 0, color: C.boneFaint, lineHeight: 1.35 } }, item.sub),
+        ])
+      })),
+
+      // ③ 分别混搭区（当前识别与播报并非同一套装、或用户展开高级设置时显示）
+      (isCustomMix || voiceAdvancedOpen)
+        ? h('div', {
+          key: 'split-pickers',
+          style: { ...grid, marginTop: 12, paddingTop: 12, borderTop: `1px solid ${C.ruleSoft}` },
+        }, [
+          field('asrProvider', '语音识别服务', presetSelect('asrProvider', asrPresets, ['asrBaseUrl', 'asrModel', 'asrGroupId', 'asrApiKeyEnv'])),
+          field('ttsProvider', '语音播报服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv', 'ttsStyle', 'ttsReferenceAudio'])),
+          asrAcceptsCustomEndpoint
+            ? field('asrBaseUrl', '识别自定义端点', input('asrBaseUrl', effective.asrBaseUrl || 'https://api.openai.com/v1'))
+            : null,
+          asrAcceptsCustomEndpoint
+            ? field('asrModel', '识别模型 ID', input('asrModel', effective.asrModel || 'whisper-1'))
+            : null,
+          ttsAcceptsCustomEndpoint
+            ? field('ttsBaseUrl', '播报自定义端点', input('ttsBaseUrl', effective.ttsBaseUrl || 'https://api.openai.com/v1'))
+            : null,
+        ])
+        : null,
+
+      // ④ 凭据区：同供应商一把 Key 共用一行；异供应商按需分别展示；免密钥完全隐藏！
+      sharedCredential
+        ? credentialRow('cred-shared', 'tts', 'API 密钥（识别与播报共用）', true)
+        : h(React.Fragment, { key: 'cred-split' }, [
+          asrKeyless ? null : credentialRow('cred-asr', 'asr', '语音识别密钥'),
+          ttsKeyless ? null : credentialRow('cred-tts', 'tts', '语音播报密钥'),
+        ]),
+
+      // ⑤ 核心音色与语速区（按所选服务智能裁剪：免密钥/自动不出现无效的模型与端点灰框！）
+      form.ttsProvider === 'none'
+        ? null
+        : h('div', { key: 'voice-core', style: { ...grid, marginTop: 12 } }, [
+          ttsHasModelChoice ? field('ttsModel', '播报模型', ttsModelControl()) : null,
+          ttsHasVoices ? field('ttsVoice', '面试官音色', voiceControl()) : null,
+          field('ttsRate', '播报语速', h('div', {
+            key: 'rate-ctrl',
+            style: { ...S.input, display: 'flex', alignItems: 'center', gap: 10 },
+          }, [
+            h('input', {
+              key: 'rng',
+              type: 'range',
+              min: 0.5,
+              max: 2,
+              step: 0.05,
+              value: parsedRate,
+              style: { flex: '1 1 auto', minWidth: 0, cursor: 'pointer' },
+              onChange: event => set('ttsRate', event.target.value),
+            }),
+            h('span', {
+              key: 'val',
+              style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize, color: C.bone, flex: '0 0 auto', minWidth: 40, textAlign: 'right' },
+            }, `${parsedRate.toFixed(2).replace(/\.?0+$/, '')}x`),
+          ])),
+          ttsNeedsStyle
+            ? field('ttsStyle', '风格指令（可选）', input('ttsStyle', effective.ttsStyle || '例如：语速偏慢、沉稳知性'))
+            : null,
+          ttsNeedsReferenceAudio
+            ? field('ttsReferenceAudio', '参考音频路径（复刻样本）', input('ttsReferenceAudio', effective.ttsReferenceAudio || '本机 mp3 / wav 路径（5–30 秒，≤10 MB）'))
+            : null,
+        ]),
+
+      // ⑥ 准实时流式识别开关 + 低频高级选项折叠入口
+      h('div', {
+        key: 'voice-toggles',
+        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap', marginTop: 10 },
+      }, [
+        form.asrProvider === 'none'
+          ? h('span', { key: 'asr-off', style: { ...TYPE.sub, color: C.boneFaint } }, '语音识别已关闭（仅键盘输入）')
+          : checkbox('asrRealtime', '开启准实时流式识别（百炼下边说边出字，其余自动分段）'),
+        h('button', {
+          key: 'adv-toggle',
+          type: 'button',
+          'aria-expanded': voiceAdvancedOpen,
+          style: { ...S.btn(false, false), padding: '4px 10px', fontSize: TYPE.meta.fontSize },
+          onClick: () => setVoiceAdvancedOpen(open => !open),
+        }, `${voiceAdvancedOpen ? '收起高级项 ▴' : '高级与自定义音色 ▾'}${customVoiceList.length > 0 ? ` (${customVoiceList.length})` : ''}`),
+      ]),
+
+      voiceAdvancedOpen
+        ? h('div', { key: 'adv-panel', style: { marginTop: 10, paddingTop: 12, borderTop: `1px solid ${C.ruleSoft}` } }, [
+          h('div', { key: 'adv-grid', style: grid }, [
+            field('asrLanguage', '识别语种提示', darkMenuSelect('asr-lang', form.asrLanguage || '', [
+              { id: '', label: '自动跟随面试语种（默认）' },
+              { id: 'zh', label: '中文 (zh)' },
+              { id: 'en', label: '英文 (en)' },
+            ], val => set('asrLanguage', val))),
+            field('ttsFormat', '合成音频封装', darkMenuSelect('tts-fmt', form.ttsFormat || 'mp3', [
+              { id: 'mp3', label: 'MP3（体积小 · 默认）' },
+              { id: 'wav', label: 'WAV（无损 PCM）' },
+            ], val => set('ttsFormat', val))),
+            (asrNeedsGroupId || ttsNeedsGroupId)
+              ? field('ttsGroupId', 'MiniMax Group ID（仅旧账户需要）', h('input', {
+                key: 'gid',
+                style: S.input,
+                value: form.ttsGroupId || form.asrGroupId || '',
+                placeholder: '现行开放平台留空即可',
+                onChange: event => {
+                  const v = event.target.value
+                  setForm(prev => ({ ...prev, asrGroupId: v, ttsGroupId: v }))
+                },
+              }), ['asrGroupId', 'ttsGroupId'])
+              : null,
+          ]),
+          customVoicesBlock(),
+        ])
+        : null,
+
+      // ⑦ 统一保存与测试结果反馈
       actions([
         h('button', {
           key: 'save',
           type: 'button',
-          style: S.btn('primary', busy === 'tts'),
-          onClick: () => save({
-            ttsProvider: form.ttsProvider,
-            ttsModel: form.ttsModel,
-            ttsVoice: form.ttsVoice,
-            ttsBaseUrl: form.ttsBaseUrl,
-            ttsApiKeyEnv: form.ttsApiKeyEnv,
-            ttsGroupId: form.ttsGroupId,
-            ttsFormat: form.ttsFormat,
-            ttsRate: form.ttsRate,
-            ttsStyle: form.ttsStyle,
-            ttsReferenceAudio: form.ttsReferenceAudio,
-          }, 'tts', { allowEmpty: true }),
-        }, busy === 'tts' ? '保存中…' : '保存播报设置'),
-        h('button', {
-          key: 'test',
-          type: 'button',
-          disabled: busy === 'tts-test' && !ttsPlaying,
-          style: S.btn(ttsPlaying ? 'tally' : false, busy === 'tts-test' && !ttsPlaying),
-          onClick: testTts,
-        }, ttsPlaying ? '停止试听' : (busy === 'tts-test' ? '合成中…' : '测试播报')),
-        ttsDirty
-          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点试听将先自动保存')
+          style: S.btn('primary', busy === 'voice-all' || busy === 'asr' || busy === 'tts'),
+          onClick: saveAllVoice,
+        }, busy === 'voice-all' ? '保存中…' : '保存语音设置'),
+        (asrDirty || ttsDirty)
+          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '有未保存更改 · 点击试听或测试将先自动保存')
           : null,
       ]),
-      testLine('test', ttsTest),
-      ttsQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 8, alignItems: 'flex-start' } }, ttsQuiet),
+      testLine('asr-test-res', asrTest),
+      testLine('tts-test-res', ttsTest),
     ]),
 
     section('camera', '摄像头', [
@@ -2040,10 +2474,11 @@ function SettingsView(props) {
 }
 
 /** 「凭据 = 服务默认」那一行的文案：告诉用户默认是哪个 ref，但值留空。 */
-function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
+function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset, fallbackEnv = '') {
   const preset = kind === 'asr' ? asrPreset : ttsPreset
-  if (preset === undefined || preset.apiKeyEnv === undefined || preset.apiKeyEnv === '') return '服务默认（免密钥）'
-  return `服务默认 · ${preset.apiKeyEnv}`
+  const envName = (preset?.apiKeyEnv !== undefined && preset.apiKeyEnv !== '') ? preset.apiKeyEnv : fallbackEnv
+  if (envName === '') return '服务默认（免密钥）'
+  return `服务默认 · ${envName}`
 }
 
 /** 将服务端真实生效值映射回设置表单字段类型（用于 ignored / invalid 锁定回填）。 */

@@ -272,29 +272,87 @@ Nginx、Prometheus / Grafana、Kubernetes`
   // 形状与 host 的 `voicePresets()` 一致：分组、只读标记、按预设给的模型清单。
   // 这里只放**有代表性的子集**——下拉里的完整顺序由 Host 决定，界面不硬编码。
   const presets = [
-    { id: 'auto', kind: 'asr', group: 'control', groupLabel: '', label: '自动', protocol: 'auto', protocolLabel: 'auto', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '宿主 → 预设供应商 → 浏览器' },
-    { id: 'qwen-token-plan', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: 'Qwen · Token Plan（千问中转）', protocol: 'dashscope-asr', protocolLabel: 'DashScope multimodal-generation', baseUrl: 'https://token-plan.maas.qianwenaiapi.com', model: 'qwen-audio-3.0-asr-flash', models: [], voice: '', apiKeyEnv: 'QIANWEN_TOKEN_PLAN_API_KEY', keyless: false, locked: true, notes: '千问 Token Plan 中转' },
-    { id: 'mimo', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: 'MiMo · API 直连（官方按量）', protocol: 'chat-audio', protocolLabel: 'chat/completions + input_audio', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.5-asr', models: [], voice: '', apiKeyEnv: 'MIMO_API_KEY', keyless: false, locked: true, notes: 'chat/completions + input_audio' },
+    { id: 'auto', kind: 'asr', group: 'control', groupLabel: '', control: true, label: '自动', protocol: 'auto', protocolLabel: 'auto', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '宿主 → 预设供应商 → 浏览器' },
+    { id: 'qwen', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: '阿里云百炼 · 官方直连（推荐）', protocol: 'dashscope-asr', protocolLabel: 'DashScope multimodal-generation', baseUrl: 'https://dashscope.aliyuncs.com', model: 'qwen3-asr-flash', models: [], voice: '', apiKeyEnv: 'DASHSCOPE_API_KEY', keyless: false, locked: true, notes: '阿里云百炼官方直连（支持准实时流式识别）' },
+    { id: 'qwen-token-plan', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: '阿里云百炼 · Token Plan（千问中转）', protocol: 'dashscope-asr', protocolLabel: 'DashScope multimodal-generation', baseUrl: 'https://token-plan.maas.qianwenaiapi.com', model: 'qwen-audio-3.0-asr-flash', models: [], voice: '', apiKeyEnv: 'QIANWEN_TOKEN_PLAN_API_KEY', keyless: false, locked: true, notes: '千问 Token Plan 中转' },
+    { id: 'minimax-cn', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'minimax', label: 'MiniMax · 官方直连（国内）', protocol: 'minimax', protocolLabel: 'MiniMax speech_to_text', baseUrl: 'https://api.minimax.cn/v1', model: 'speech-01', models: [], voice: '', apiKeyEnv: 'MINIMAX_API_KEY', keyless: false, locked: true, notes: 'MiniMax 国内官方直连' },
+    { id: 'minimax-token-plan', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'minimax', label: 'MiniMax · Token Plan（M Plan）', protocol: 'minimax', protocolLabel: 'MiniMax speech_to_text', baseUrl: 'https://api.minimax.cn/v1', model: 'speech-01', models: [], voice: '', apiKeyEnv: 'M_PLAN_API_KEY', keyless: false, locked: true, notes: 'MiniMax Token Plan' },
+    { id: 'mimo', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: '小米 MiMo · 官方直连', protocol: 'chat-audio', protocolLabel: 'chat/completions + input_audio', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.5-asr', models: [], voice: '', apiKeyEnv: 'MIMO_API_KEY', keyless: false, locked: true, notes: 'chat/completions + input_audio' },
+    { id: 'mimo-token-plan', kind: 'asr', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: '小米 MiMo · Token Plan', protocol: 'chat-audio', protocolLabel: 'chat/completions + input_audio', baseUrl: 'https://token-plan-cn.xiaomimimo.com/v1', model: 'mimo-v2.5-asr', models: [], voice: '', apiKeyEnv: 'XIAOMI_TOKEN_PLAN_CN_API_KEY', keyless: false, locked: true, notes: '小米 Token Plan 中转' },
     { id: 'openai-custom', kind: 'asr', group: 'compatible', groupLabel: '任意 OpenAI 协议兼容', vendor: '', label: 'OpenAI 兼容 · 自定义端点', protocol: 'openai', protocolLabel: 'OpenAI /audio/transcriptions', baseUrl: '', model: 'whisper-1', models: [], voice: '', apiKeyEnv: 'OPENAI_API_KEY', keyless: false, locked: false, notes: '任何 /audio/transcriptions 网关' },
     { id: 'browser', kind: 'asr', group: 'free', groupLabel: '免密钥免费方案', vendor: '', label: '浏览器 Web Speech（免密钥）', protocol: 'browser', protocolLabel: '浏览器 Web Speech', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '零配置兜底' },
-    { id: 'mimo', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: 'MiMo TTS · API 直连（官方按量）', protocol: 'chat-audio', protocolLabel: 'chat/completions + input_audio', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.5-tts', models: [
+    { id: 'auto', kind: 'tts', group: 'control', groupLabel: '', control: true, label: '自动', protocol: 'auto', protocolLabel: 'auto', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '预设供应商 → Edge → 百度 → 浏览器' },
+    { id: 'dashscope', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: '阿里云百炼 TTS · 官方直连（推荐）', protocol: 'dashscope', protocolLabel: 'DashScope tts_v2 WebSocket', baseUrl: 'wss://dashscope.aliyuncs.com/api-ws/v1/inference', model: 'qwen3-tts-flash', models: [
+      { id: 'qwen3-tts-flash', label: 'Qwen3-TTS Flash · 千问 3 拟人旗舰（48 音色 · 推荐）' },
+      { id: 'cosyvoice-v3-plus', label: 'CosyVoice v3 Plus · 超自然精品音色' },
+      { id: 'qwen-audio-3.1-tts-flash', label: 'Qwen-Audio 3.1 TTS Flash · 多语种（139 音色）' },
+      { id: 'qwen-audio-3.0-tts-plus', label: 'Qwen-Audio 3.0 TTS Plus · 旗舰（2 音色）' },
+    ], voice: 'Cherry', apiKeyEnv: 'DASHSCOPE_API_KEY', keyless: false, locked: true, notes: '官方百炼全系 TTS 模型' },
+    { id: 'dashscope-token-plan', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: '阿里云百炼 TTS · Token Plan（千问中转）', protocol: 'dashscope', protocolLabel: 'DashScope tts_v2 WebSocket', baseUrl: 'wss://token-plan.maas.qianwenaiapi.com/api-ws/v1/inference', model: 'qwen-audio-3.0-tts-plus', models: [{ id: 'qwen-audio-3.0-tts-plus', label: 'Qwen-Audio 3.0 TTS Plus · 旗舰（2 音色）' }], voice: 'longanlingxin', apiKeyEnv: 'QIANWEN_TOKEN_PLAN_API_KEY', keyless: false, locked: true, notes: 'tts_v2 WebSocket；该中转只有 plus' },
+    { id: 'minimax-cn', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'minimax', label: 'MiniMax TTS · 官方直连（国内）', protocol: 'minimax', protocolLabel: 'MiniMax /v1/t2a_v2', baseUrl: 'https://api.minimax.cn/v1', model: 'speech-2.8-hd', models: [
+      { id: 'speech-2.8-hd', label: 'Speech 2.8 HD · 新一代高拟人旗舰（推荐）' },
+      { id: 'speech-2.8-turbo', label: 'Speech 2.8 Turbo · 新一代极速' },
+      { id: 'speech-02-hd', label: 'Speech 02 HD · 经典稳定' },
+    ], voice: 'male-qn-jingying', apiKeyEnv: 'MINIMAX_API_KEY', keyless: false, locked: true, notes: 'MiniMax T2A v2 高拟人音色' },
+    { id: 'minimax-io', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'minimax', label: 'MiniMax TTS · 海外官方直连', protocol: 'minimax', protocolLabel: 'MiniMax /v1/t2a_v2', baseUrl: 'https://api.minimax.io/v1', model: 'speech-2.8-hd', models: [
+      { id: 'speech-2.8-hd', label: 'Speech 2.8 HD · 新一代高拟人旗舰（推荐）' },
+      { id: 'speech-2.8-turbo', label: 'Speech 2.8 Turbo · 新一代极速' },
+    ], voice: 'male-qn-jingying', apiKeyEnv: 'MINIMAX_API_KEY', keyless: false, locked: true, notes: 'MiniMax 海外直连' },
+    { id: 'minimax-token-plan', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'minimax', label: 'MiniMax TTS · Token Plan（M Plan）', protocol: 'minimax', protocolLabel: 'MiniMax /v1/t2a_v2', baseUrl: 'https://api.minimax.cn/v1', model: 'speech-2.8-hd', models: [
+      { id: 'speech-2.8-hd', label: 'Speech 2.8 HD · 新一代高拟人旗舰（推荐）' },
+      { id: 'speech-2.8-turbo', label: 'Speech 2.8 Turbo · 新一代极速' },
+    ], voice: 'male-qn-jingying', apiKeyEnv: 'M_PLAN_API_KEY', keyless: false, locked: true, notes: 'MiniMax Token Plan' },
+    { id: 'mimo', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: '小米 MiMo TTS · 官方直连', protocol: 'chat-audio', protocolLabel: 'chat/completions + audio', baseUrl: 'https://api.xiaomimimo.com/v1', model: 'mimo-v2.5-tts', models: [
       { id: 'mimo-v2.5-tts', label: 'MiMo TTS · 预置音色（默认）' },
       { id: 'mimo-v2.5-tts-voicedesign', label: 'MiMo TTS · 文本描述音色' },
     ], voice: 'mimo_default', apiKeyEnv: 'MIMO_API_KEY', keyless: false, locked: true, notes: '小米 MiMo，走 chat/completions 带 audio 的协议' },
-    { id: 'dashscope-token-plan', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'qwen', label: 'Qwen TTS · Token Plan（千问中转）', protocol: 'dashscope', protocolLabel: 'DashScope tts_v2 WebSocket', baseUrl: 'wss://token-plan.maas.qianwenaiapi.com/api-ws/v1/inference', model: 'qwen-audio-3.0-tts-plus', models: [{ id: 'qwen-audio-3.0-tts-plus', label: 'Qwen-Audio 3.0 TTS Plus · 旗舰（2 音色）' }], voice: 'longanlingxin', apiKeyEnv: 'QIANWEN_TOKEN_PLAN_API_KEY', keyless: false, locked: true, notes: 'tts_v2 WebSocket；该中转只有 plus' },
+    { id: 'mimo-token-plan', kind: 'tts', group: 'vendor', groupLabel: '预设供应商', vendor: 'mimo', label: '小米 MiMo TTS · Token Plan', protocol: 'chat-audio', protocolLabel: 'chat/completions + audio', baseUrl: 'https://token-plan-cn.xiaomimimo.com/v1', model: 'mimo-v2.5-tts', models: [
+      { id: 'mimo-v2.5-tts', label: 'MiMo TTS · 预置音色（默认）' },
+      { id: 'mimo-v2.5-tts-voicedesign', label: 'MiMo TTS · 文本描述音色' },
+    ], voice: 'mimo_default', apiKeyEnv: 'XIAOMI_TOKEN_PLAN_CN_API_KEY', keyless: false, locked: true, notes: '小米 Token Plan 中转' },
     { id: 'openai', kind: 'tts', group: 'compatible', groupLabel: '任意 OpenAI 协议兼容', vendor: 'openai', label: 'OpenAI 兼容 · /audio/speech（自定义端点）', protocol: 'openai', protocolLabel: 'OpenAI /audio/speech', baseUrl: 'https://api.openai.com/v1', model: 'gpt-4o-mini-tts', models: [], voice: 'alloy', apiKeyEnv: 'OPENAI_API_KEY', keyless: false, locked: false, notes: '任何实现 /audio/speech 的网关' },
     { id: 'baidu', kind: 'tts', group: 'free', groupLabel: '免密钥免费方案', vendor: '', label: '百度朗读（免密钥）', protocol: 'baidu', protocolLabel: '百度朗读', baseUrl: '', model: '', models: [], voice: '', apiKeyEnv: '', keyless: true, locked: false, notes: '不需要密钥，音质一般但永远能用' },
-    { id: 'edge', kind: 'tts', group: 'free', groupLabel: '免密钥免费方案', vendor: '', label: 'Edge 神经音色（免密钥）', protocol: 'edge', protocolLabel: 'Edge 神经音色', baseUrl: '', model: '', models: [], voice: 'zh-CN-XiaoxiaoNeural', apiKeyEnv: '', keyless: true, locked: false, notes: 'Edge 的在线自然音，不需要密钥' },
+    { id: 'edge', kind: 'tts', group: 'free', groupLabel: '免密钥免费方案', vendor: 'edge', label: 'Edge 神经音色（免密钥）', protocol: 'edge', protocolLabel: 'Edge 神经音色', baseUrl: '', model: '', models: [], voice: 'zh-CN-XiaoxiaoNeural', apiKeyEnv: '', keyless: true, locked: false, notes: 'Edge 的在线自然音，不需要密钥' },
   ]
 
+  const previewVoices = {
+    models: {
+      'qwen3-tts-flash': [
+        { id: 'Cherry', label: '芊悦 Cherry · 亲切自然女声（推荐）', groupLabel: '推荐面试官音色' },
+        { id: 'Ethan', label: '晨煦 Ethan · 阳光沉稳男声（推荐）', groupLabel: '推荐面试官音色' },
+        { id: 'Maia', label: '四月 Maia · 知性温柔女声', groupLabel: '推荐面试官音色' },
+        { id: 'Neil', label: '阿闻 Neil · 专业主持男声', groupLabel: '推荐面试官音色' },
+      ],
+      'qwen-audio-3.0-tts-plus': [
+        { id: 'longanlingxin', label: '龙安灵心 · 女 · 知心温暖音' },
+        { id: 'longanlufeng', label: '龙安鲁风 · 男 · 明亮开朗音' },
+      ],
+    },
+    providers: {
+      minimax: [
+        { id: 'male-qn-jingying', label: '精英青年 · 专业干练男声（推荐）', groupLabel: '推荐面试官音色' },
+        { id: 'female-chengshu', label: '成熟御姐 · 沉稳知性女声（推荐）', groupLabel: '推荐面试官音色' },
+      ],
+      edge: [
+        { id: 'zh-CN-XiaoxiaoNeural', label: '晓晓 · 自然亲切女声（推荐）', groupLabel: '中文面试官' },
+        { id: 'zh-CN-YunjianNeural', label: '云健 · 沉稳厚重男声（推荐）', groupLabel: '中文面试官' },
+      ],
+      mimo: [
+        { id: 'mimo_default', label: 'MiMo 默认音色' },
+        { id: 'default_zh', label: '中文女声' },
+      ],
+    },
+  }
+
   const configuredCredentials = [
+    { ref: 'DASHSCOPE_API_KEY', configured: true, source: 'host' },
+    { ref: 'MINIMAX_API_KEY', configured: false, source: 'none' },
     { ref: 'XIAOMI_TOKEN_PLAN_CN_API_KEY', configured: true, source: 'host' },
     { ref: 'M_PLAN_API_KEY', configured: true, source: 'host' },
     { ref: 'QIANWEN_TOKEN_PLAN_API_KEY', configured: true, source: 'host' },
     { ref: 'SILICONFLOW_API_KEY', configured: true, source: 'host' },
     { ref: 'OPENAI_API_KEY', configured: false, source: 'none' },
     { ref: 'MIMO_API_KEY', configured: false, source: 'none' },
-    { ref: 'DASHSCOPE_API_KEY', configured: false, source: 'none' },
   ]
   const missingCredentials = configuredCredentials.map(entry => ({ ...entry, configured: false, source: 'none' }))
 
@@ -369,6 +427,7 @@ Nginx、Prometheus / Grafana、Kubernetes`
     },
     // 设置快照里直接带预设表与凭据清单（设置页不再各自去取一次）。
     presets,
+    voices: previewVoices,
     credentials: configured ? configuredCredentials : missingCredentials,
     effective: {
       asrProvider: configured ? 'qwen-token-plan' : 'auto',
