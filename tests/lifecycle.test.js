@@ -197,6 +197,7 @@ test('续接：done → running，中断时长记进 pausedMs，不算面试时�
     })
 
     const continued = await service.continueSession(session.id)
+    await service.lastDispatch
     assert.equal(continued.status, 'running')
     assert.equal(continued.endedAt, 0, '结束标记要清掉')
     assert.ok(continued.pausedMs >= 29 * 60 * 1000, '中断的 30 分钟记进 pausedMs')
