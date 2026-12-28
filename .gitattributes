@@ -1,0 +1,3 @@
+# Generated single-file browser bundle: worker branches keep their own copy or omit it;
+# integration gates always regenerate client.js deterministically via scripts/build.mjs.
+client.js merge=ours

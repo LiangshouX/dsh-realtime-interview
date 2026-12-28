@@ -83,3 +83,32 @@ test('ttsFormat 白名单仍只认 mp3/wav（bug1 在客户端去掉空选项，
   assert.equal(normalizeSetting('ttsFormat', 'wav').ok, true)
   assert.equal(normalizeSetting('ttsProvider', 'dashscope').ok, true, 'dashscope 已进 ttsProvider 枚举')
 })
+
+test('SETTING_SPECS / BUNDLE_DEFAULTS / resolveConfig 对齐：cameraBackend、guard*、GroupId、ttsReferenceAudio 双向可用', async () => {
+  await withProfile(async () => {
+    // 1) cordis.patch.yml 显式设置 cameraBackend / guardEnabled 时，resolveConfig 能保留生效值
+    const lockedSvc = new InterviewService({
+      config: { ...BUNDLE_DEFAULTS, cameraBackend: 'chromium-mf', guardEnabled: false },
+      ctx: bareCtx,
+    })
+    const lockedEffective = await lockedSvc.effectiveConfig()
+    assert.equal(lockedEffective.cameraBackend, 'chromium-mf')
+    assert.equal(lockedEffective.guardEnabled, false)
+
+    // 2) 默认配置下，面板可正常写入 cameraBackend / guardQuiet / ttsReferenceAudio / asrGroupId
+    const svc = new InterviewService({ config: { ...BUNDLE_DEFAULTS }, ctx: bareCtx })
+    await svc.updateSettings({
+      cameraBackend: 'ffmpeg',
+      guardQuiet: true,
+      asrGroupId: '123456',
+      ttsGroupId: '654321',
+      ttsReferenceAudio: 'D:\\samples\\voice.wav',
+    })
+    const effective = await svc.effectiveConfig()
+    assert.equal(effective.cameraBackend, 'ffmpeg')
+    assert.equal(effective.guardQuiet, true)
+    assert.equal(effective.asrGroupId, '123456')
+    assert.equal(effective.ttsGroupId, '654321')
+    assert.equal(effective.ttsReferenceAudio, 'D:\\samples\\voice.wav')
+  })
+})

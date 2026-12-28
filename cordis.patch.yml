@@ -104,12 +104,14 @@
         asrBaseUrl: ''
         asrApiKey: ''
         asrApiKeyEnv: ''
+        asrGroupId: ''
         asrModel: ''
         asrEndpoint: ''
         asrLanguage: 'zh'
         ttsProvider: 'auto'
         ttsBaseUrl: ''
         ttsApiKeyEnv: ''
+        ttsGroupId: ''
         ttsApiKey: ''
         ttsModel: ''
         ttsVoice: ''
@@ -117,8 +119,11 @@
         ttsReferenceAudio: ''
         ttsFormat: 'mp3'
         ttsRate: 1.0
+        cameraBackend: 'auto'
         recordVideo: true
         recordAudio: true
+        guardEnabled: true
+        guardQuiet: false
         answerMode: 'manual'
         turnEndSilenceMs: 2000
         interviewerAvatar: 'on'

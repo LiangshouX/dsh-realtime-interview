@@ -46,6 +46,7 @@ function shell(body) {
     'window.__ModuleLoader__.load({',
     "  id: 'dsh-realtime-interview',",
     '  factory: (require) => {',
+    "    'use strict'",
     body,
     '  },',
     '})',

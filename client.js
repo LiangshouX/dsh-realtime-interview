@@ -53,6 +53,7 @@
 window.__ModuleLoader__.load({
   id: 'dsh-realtime-interview',
   factory: (require) => {
+    'use strict'
     const React = require('react')
     const h = React.createElement
     const { useState, useEffect, useCallback, useMemo, useRef } = React
@@ -5080,6 +5081,7 @@ window.__ModuleLoader__.load({
       }, items)
     }
 
+    // ── prepare view ──────────────────────────────────────────────────────
     /** The preparation view: résumé, JD, and the interviewer's notes. */
     function PrepareView(props) {
       const { session, config, onChanged, notify } = props
@@ -6072,6 +6074,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    // ── live interview view ───────────────────────────────────────────────
     /** The live interview view: the stage is the main event. */
     function LiveView(props) {
       const { session, config, onChanged, notify } = props
@@ -8127,6 +8130,7 @@ window.__ModuleLoader__.load({
       ])
     }
 
+    // ── report view ───────────────────────────────────────────────────────
     /**
      * The report view: reading layout first, instrument readings second.
      *

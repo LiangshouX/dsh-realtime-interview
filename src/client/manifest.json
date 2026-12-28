@@ -9,7 +9,10 @@
     "60-voice.js",
     "61-avatar.js",
     "70-primitives.js",
-    "80-views.js",
+    "80-dialogs.js",
+    "82-prepare.js",
+    "83-live.js",
+    "84-report.js",
     "81-settings.js",
     "90-panel.js"
   ]

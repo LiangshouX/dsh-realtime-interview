@@ -17,17 +17,28 @@
  * （`/(`[^`]+`|…)/g`），任何基于字符串扫描的方案都会在那里错位。
  * acorn 给出精确的节点位置，改写不会碰到别的字��。
  *
- *   node scripts/fix-keys.mjs           # 改写 client.js
+ *   node scripts/fix-keys.mjs           # 改写 src/client/*.js（不碰生成物 client.js）
  *   node scripts/fix-keys.mjs --check   # 只报告缺哪些，不改
  */
 import { readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { parse } from 'acorn'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
-const FILE = join(ROOT, 'client.js')
+const CLIENT_SRC = join(ROOT, 'src', 'client')
 const checkOnly = process.argv.includes('--check')
+
+let acornParse
+async function loadAcorn() {
+  if (acornParse !== undefined) return acornParse
+  try {
+    const mod = await import('acorn')
+    acornParse = mod.parse
+    return acornParse
+  } catch {
+    return undefined
+  }
+}
 
 /**
  * Walk the AST and collect the key work: duplicates to renumber, gaps to fill.
@@ -48,8 +59,9 @@ const PRIMITIVE_HELPERS = new Set([
   'formatClock', 'formatTime', 'initialsOf',
 ])
 
-function findKeyWork(source) {
-  const ast = parse(source, { ecmaVersion: 'latest', sourceType: 'script' })
+export function findKeyWork(source, parseFn = acornParse) {
+  if (typeof parseFn !== 'function') throw new Error('acorn 未加载')
+  const ast = parseFn(source, { ecmaVersion: 'latest', sourceType: 'script' })
   const insertions = []
   // 重复 key 的判定在**数组作用域内**做（visit 时收集），React 也只要求这个。
   const duplicates = []
@@ -216,8 +228,9 @@ function findKeyWork(source) {
 }
 
 /** Every key literal value currently in the source. */
-function allKeyValues(source) {
-  const ast = parse(source, { ecmaVersion: 'latest', sourceType: 'script' })
+export function allKeyValues(source, parseFn = acornParse) {
+  if (typeof parseFn !== 'function') throw new Error('acorn 未加载')
+  const ast = parseFn(source, { ecmaVersion: 'latest', sourceType: 'script' })
   const values = []
   const visit = node => {
     if (node === null || typeof node !== 'object') return
@@ -238,68 +251,98 @@ function allKeyValues(source) {
 }
 
 async function main() {
-  const source = await readFile(FILE, 'utf8')
-  const { duplicates, insertions, unfixable } = findKeyWork(source)
+  const parseFn = await loadAcorn()
+  if (parseFn === undefined) {
+    console.log('· fix-keys 跳过（未安装 acorn；React key 完整性由 render-probe.mjs 运行时 0 警告闸门兜底）')
+    return
+  }
+  const manifest = JSON.parse(await readFile(join(CLIENT_SRC, 'manifest.json'), 'utf8'))
+  const files = manifest.parts.map(name => ({ name, path: join(CLIENT_SRC, name) }))
+  const loaded = await Promise.all(
+    files.map(async item => ({ ...item, source: await readFile(item.path, 'utf8') })),
+  )
 
-  if (unfixable.length > 0) {
-    console.log(`✗ ${unfixable.length} 处数组元素是组件直接调用，脚本无法自动补 key：`)
-    for (const item of unfixable) console.log(`  ${item.name}(`, item.context)
+  const used = new Set()
+  for (const item of loaded) {
+    for (const value of allKeyValues(item.source)) used.add(value)
+  }
+
+  let totalDuplicates = 0
+  let totalInsertions = 0
+  let totalUnfixable = 0
+  let renumber = 0
+  let counter = 0
+
+  for (const item of loaded) {
+    const { duplicates, insertions, unfixable } = findKeyWork(item.source)
+    totalDuplicates += duplicates.length
+    totalInsertions += insertions.length
+    totalUnfixable += unfixable.length
+
+    if (unfixable.length > 0) {
+      console.log(`✗ ${item.name} 有 ${unfixable.length} 处数组元素是组件直接调用，脚本无法自动补 key：`)
+      for (const bad of unfixable) console.log(`  ${bad.name}(`, bad.context)
+    }
+
+    if (checkOnly) {
+      if (duplicates.length > 0 || insertions.length > 0) {
+        console.log(`${item.name}: ${duplicates.length} 处重复 key，${insertions.length} 处缺 key`)
+        for (const miss of insertions.slice(0, 15)) console.log('  缺:', miss.context)
+      }
+      continue
+    }
+
+    /** @type {Array<{at: number, end?: number, text: string}>} */
+    const edits = []
+    for (const entry of duplicates) {
+      renumber += 1
+      let name = `dup-${renumber}`
+      while (used.has(name)) name = `${name}x`
+      used.add(name)
+      edits.push({ at: entry.start, end: entry.end, text: `'${name}'` })
+    }
+    for (const ins of insertions) {
+      counter += 1
+      let name = `k${counter}`
+      while (used.has(name)) {
+        counter += 1
+        name = `k${counter}`
+      }
+      used.add(name)
+      edits.push({ at: ins.insertAt, end: ins.end, text: ins.text.replace('%KEY%', name) })
+    }
+    if (edits.length === 0) continue
+
+    edits.sort((a, b) => b.at - a.at)
+    let output = item.source
+    for (const edit of edits) {
+      output = output.slice(0, edit.at) + edit.text + output.slice(edit.end ?? edit.at)
+    }
+    await writeFile(item.path, output, 'utf8')
+  }
+
+  if (totalUnfixable > 0) {
     console.log('  → 让组件自己接一个 key 参数，或改成 h(Component, { key, … })')
     process.exitCode = 1
   }
-
   if (checkOnly) {
-    console.log(`${duplicates.length} 处重复 key，${insertions.length} 处缺 key`)
-    for (const item of insertions.slice(0, 25)) console.log('  缺:', item.context)
+    console.log(`总计：${totalDuplicates} 处重复 key，${totalInsertions} 处缺 key`)
+    if (totalDuplicates > 0 || totalInsertions > 0) process.exitCode = 1
     return
   }
-
-  /** @type {Array<{at: number, end?: number, text: string}>} */
-  const edits = []
-
-  // 已经用掉的 key 值——新编号必须避开它们，否则只是把「缺 key」换成
-  // 「重复 key」，而重复 key 更糟（React 会复用错误的组件实例）。
-  const used = new Set(allKeyValues(source))
-
-  // ① 重复的 key → 改名成唯一值（**替换**整个字面量，不是插入）。
-  let renumber = 0
-  for (const entry of duplicates) {
-    renumber += 1
-    let name = `dup-${renumber}`
-    while (used.has(name)) name = `${name}x`
-    used.add(name)
-    edits.push({ at: entry.start, end: entry.end, text: `'${name}'` })
-  }
-
-  // ② 缺 key 的元素 → 补一个不会撞的编号。
-  let counter = 0
-  for (const item of insertions) {
-    counter += 1
-    let name = `k${counter}`
-    while (used.has(name)) {
-      counter += 1
-      name = `k${counter}`
-    }
-    used.add(name)
-    edits.push({ at: item.insertAt, end: item.end, text: item.text.replace('%KEY%', name) })
-  }
-
-  if (edits.length === 0) {
-    console.log('✓ key 齐全且唯一')
+  if (totalDuplicates === 0 && totalInsertions === 0) {
+    console.log('✓ src/client/*.js 所有数组元素 key 齐全且唯一')
     return
   }
-
-  // Apply from the end so earlier offsets stay valid.
-  edits.sort((a, b) => b.at - a.at)
-  let output = source
-  for (const edit of edits) {
-    output = output.slice(0, edit.at) + edit.text + output.slice(edit.end ?? edit.at)
-  }
-  await writeFile(FILE, output)
-  console.log(`✓ 重编号 ${duplicates.length} 个重复 key，补齐 ${insertions.length} 个缺失 key`)
+  console.log(`✓ 已改写 src/client/*.js：重编号 ${totalDuplicates} 个重复 key，补齐 ${totalInsertions} 个缺失 key（请接着运行 node scripts/build-client.mjs）`)
 }
 
-main().catch(error => {
-  console.error(`✗ ${error instanceof Error ? error.message : String(error)}`)
-  process.exit(1)
-})
+const invokedDirectly = process.argv[1] !== undefined
+  && resolve(process.argv[1]) === resolve(fileURLToPath(import.meta.url))
+
+if (invokedDirectly) {
+  main().catch(error => {
+    console.error(`✗ ${error instanceof Error ? error.message : String(error)}`)
+    process.exit(1)
+  })
+}

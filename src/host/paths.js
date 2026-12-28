@@ -21,11 +21,12 @@
  * 哪场面试属于哪个岗位。根目录由 `workspaceRoot` 决定，留空则自动
  * （用户主目录下的 `DSH-REALTIME-INTERVIEW`）。
  */
-import { existsSync } from 'node:fs'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { accessSync, constants as fsConstants, existsSync, statfsSync } from 'node:fs'
+import { mkdir, readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { createKeyedLock, writeJsonAtomic } from './fsx.js'
 // 服务 id 的唯一真源在预设表里。这里**不再硬编码第二份枚举**：
 // 以前 `SETTING_SPECS`、`resolveConfig`、`presets.js` 各写一遍，加一个预设
 // 要改三处，漏一处就是「面板选了却存不进去 / 存进去了却认不出来」。
@@ -74,13 +75,28 @@ function systemDrive() {
  *
  * @returns {string}
  */
+/** Whether a Windows drive root exists and has writable free space (skips read-only ISOs/DVDs). */
+function isWritableDriveRoot(driveRoot) {
+  if (!existsSync(driveRoot)) return false
+  try {
+    accessSync(driveRoot, fsConstants.W_OK)
+    if (typeof statfsSync === 'function') {
+      const fsInfo = statfsSync(driveRoot)
+      if (typeof fsInfo?.bavail === 'number' && fsInfo.bavail <= 0) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
 export function defaultWorkspaceRoot() {
   if (process.platform === 'win32') {
     const system = systemDrive()
-    for (let code = 66; code <= 90; code += 1) {
+    for (let code = 68; code <= 90; code += 1) {
       const drive = `${String.fromCharCode(code)}:`
       if (drive === system) continue
-      if (existsSync(`${drive}\\`)) return join(`${drive}\\`, 'DSH-REALTIME-INTERVIEW')
+      if (isWritableDriveRoot(`${drive}\\`)) return join(`${drive}\\`, 'DSH-REALTIME-INTERVIEW')
     }
   }
   return join(homedir(), 'DSH-REALTIME-INTERVIEW')
@@ -153,6 +169,7 @@ export const SETTING_SPECS = {
   ttsModel: { kind: 'string' },
   ttsVoice: { kind: 'string' },
   ttsStyle: { kind: 'string' },
+  ttsReferenceAudio: { kind: 'path' },
   ttsFormat: { kind: 'enum', values: ['mp3', 'wav'] },
   ttsRate: { kind: 'number', min: 0.5, max: 2 },
   // 摄像头：auto = ffmpeg 优先；chromium-mf = 浏览器采集优先
@@ -325,15 +342,16 @@ export function migrateSettings(settings) {
  * @param {object} patch
  * @returns {Promise<{path: string, workspaceRoot?: string}>}
  */
+const settingsWriteLock = createKeyedLock()
+
 export async function writeSettings(patch) {
-  const current = await readSettings()
-  const next = { ...current, ...patch }
   const path = settingsPath()
-  await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.tmp`
-  await writeFile(temporary, `${JSON.stringify(next, undefined, 2)}\n`, 'utf8')
-  await rename(temporary, path)
-  return { path, ...next }
+  return settingsWriteLock(path, async () => {
+    const current = await readSettings()
+    const next = { ...current, ...patch }
+    await writeJsonAtomic(path, next)
+    return { path, ...next }
+  })
 }
 
 /**
@@ -362,12 +380,14 @@ export const BUNDLE_DEFAULTS = {
   // 凭据名默认留空：由所选预设决定（Qwen/MiMo/MiniMax 三家的 ref 各不相同）。
   // 以前这里写死 MINIMAX_API_KEY，选别家时就会去找一把根本不存在的钥匙。
   asrApiKeyEnv: '',
+  asrGroupId: '',
   asrModel: '',
   asrEndpoint: '',
   asrLanguage: 'zh',
   ttsProvider: 'auto',
   ttsBaseUrl: '',
   ttsApiKeyEnv: '',
+  ttsGroupId: '',
   ttsApiKey: '',
   ttsModel: '',
   ttsVoice: '',
@@ -375,8 +395,11 @@ export const BUNDLE_DEFAULTS = {
   ttsReferenceAudio: '',
   ttsFormat: 'mp3',
   ttsRate: 1.0,
+  cameraBackend: 'auto',
   recordVideo: true,
   recordAudio: true,
+  guardEnabled: true,
+  guardQuiet: false,
   answerMode: 'manual',
   turnEndSilenceMs: 2000,
   interviewerAvatar: 'on',
@@ -460,8 +483,11 @@ export function resolveConfig(raw) {
     ttsReferenceAudio: text(config.ttsReferenceAudio) ?? '',
     ttsFormat: oneOf(config.ttsFormat, ['mp3', 'wav'], 'mp3'),
     ttsRate: number(config.ttsRate, 0.5, 2, 1),
+    cameraBackend: oneOf(config.cameraBackend, ['auto', 'ffmpeg', 'chromium-mf'], 'auto'),
     recordVideo: flag(config.recordVideo, true),
     recordAudio: flag(config.recordAudio, true),
+    guardEnabled: flag(config.guardEnabled, true),
+    guardQuiet: flag(config.guardQuiet, false),
     // 话轮（docs/TURN-TAKING.md §4）：默认 manual——升级不改变任何用户
     // 已适应的节奏；auto 稳定后翻默认只是一行改动。
     answerMode: oneOf(config.answerMode, ['manual', 'auto'], 'manual'),

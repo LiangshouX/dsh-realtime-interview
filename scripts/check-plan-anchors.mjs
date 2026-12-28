@@ -43,21 +43,21 @@ const ANCHORS = [
   ['src/client/61-avatar.js', 'prefers-reduced-motion', '减少动效降级'],
 
   // ── 客户端：面试中视图（状态机 / 舞台）──────────────────────
-  ['src/client/80-views.js', 'function LiveView(props)', '面试中视图'],
-  ['src/client/80-views.js', 'const tts = useSpeech(', '播报 hook'],
-  ['src/client/80-views.js', 'const videoRef = useRef(null)', '候选人画面 ref'],
-  ['src/client/80-views.js', 'const [preparing, setPreparing]', '备设备中间态'],
-  ['src/client/80-views.js', 'const [turnPhase, setTurnPhase] = useState', '话轮状态机'],
-  ['src/client/80-views.js', 'const ttsRef = useRef(tts)', 'useSpeech 结果的 ref 持有（口型通道照此模式）'],
-  ['src/client/80-views.js', 'armed: running && !paused', '半双工门控 armed'],
-  ['src/client/80-views.js', 'judge: autoDetectActive', '半双工门控 judge'],
-  ['src/client/80-views.js', 'const element = videoRef.current', '挂摄像头流'],
-  ['src/client/80-views.js', 'questioning → listening', '播报结束 → listening'],
-  ['src/client/80-views.js', "const stage = h('div'", '舞台容器'],
-  ['src/client/80-views.js', "position: 'relative', minWidth: 0", '舞台定位'],
-  ['src/client/80-views.js', "borderRadius: RADIUS.lg, overflow: 'hidden'", '舞台裁切'],
-  ['src/client/80-views.js', "h('video', {", '候选人画面'],
-  ['src/client/80-views.js', "h('img', {", '宿主画面'],
+   ['src/client/83-live.js', 'function LiveView(props)', '面试中视图'],
+   ['src/client/83-live.js', 'const tts = useSpeech(', '播报 hook'],
+   ['src/client/83-live.js', 'const videoRef = useRef(null)', '候选人画面 ref'],
+   ['src/client/83-live.js', 'const [preparing, setPreparing]', '备设备中间态'],
+   ['src/client/83-live.js', 'const [turnPhase, setTurnPhase] = useState', '话轮状态机'],
+   ['src/client/83-live.js', 'const ttsRef = useRef(tts)', 'useSpeech 结果的 ref 持有（口型通道照此模式）'],
+   ['src/client/83-live.js', 'armed: running && !paused', '半双工门控 armed'],
+   ['src/client/83-live.js', 'judge: autoDetectActive', '半双工门控 judge'],
+   ['src/client/83-live.js', 'const element = videoRef.current', '挂摄像头流'],
+   ['src/client/83-live.js', 'questioning → listening', '播报结束 → listening'],
+   ['src/client/83-live.js', "const stage = h('div'", '舞台容器'],
+   ['src/client/83-live.js', "position: 'relative', minWidth: 0", '舞台定位'],
+   ['src/client/83-live.js', "borderRadius: RADIUS.lg, overflow: 'hidden'", '舞台裁切'],
+   ['src/client/83-live.js', "h('video', {", '候选人画面'],
+   ['src/client/83-live.js', "h('img', {", '宿主画面'],
 
   // ── 客户端：摄像头路径（有 echoCancellation 的正确样板）──────
   ['src/client/50-hooks.js', 'echoCancellation: true', '摄像头音频约束（样板）'],
@@ -98,39 +98,39 @@ const ANCHORS = [
 // | `src/client/60-voice.js` | 534 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
 // | `src/client/61-avatar.js` | 41 | 运行时按需加载 | `function loadAvatarRuntime` |
 // | `src/client/61-avatar.js` | 178 | 形象 hook | `function useAvatar({` |
-// | `src/client/61-avatar.js` | 264 | 外部驱动口型 | `avatar.setVoiceLevel(` |
+// | `src/client/61-avatar.js` | 275 | 外部驱动口型 | `avatar.setVoiceLevel(` |
 // | `src/client/61-avatar.js` | 126 | 相态 → 姿态映射 | `function avatarPose` |
 // | `src/client/61-avatar.js` | 101 | 减少动效降级 | `prefers-reduced-motion` |
-// | `src/client/80-views.js` | 1892 | 面试中视图 | `function LiveView(props)` |
-// | `src/client/80-views.js` | 1906 | 播报 hook | `const tts = useSpeech(` |
-// | `src/client/80-views.js` | 1907 | 候选人画面 ref | `const videoRef = useRef(null)` |
-// | `src/client/80-views.js` | 1913 | 备设备中间态 | `const [preparing, setPreparing]` |
-// | `src/client/80-views.js` | 1927 | 话轮状态机 | `const [turnPhase, setTurnPhase] = useState` |
-// | `src/client/80-views.js` | 1949 | useSpeech 结果的 ref 持有（口型通道照此模式） | `const ttsRef = useRef(tts)` |
-// | `src/client/80-views.js` | 2031 | 半双工门控 armed | `armed: running && !paused` |
-// | `src/client/80-views.js` | 2034 | 半双工门控 judge | `judge: autoDetectActive` |
-// | `src/client/80-views.js` | 2078 | 挂摄像头流 | `const element = videoRef.current` |
-// | `src/client/80-views.js` | 2456 | 播报结束 → listening | `questioning → listening` |
-// | `src/client/80-views.js` | 3031 | 舞台容器 | `const stage = h('div'` |
-// | `src/client/80-views.js` | 3035 | 舞台定位 | `position: 'relative', minWidth: 0` |
-// | `src/client/80-views.js` | 3041 | 舞台裁切 | `borderRadius: RADIUS.lg, overflow: 'hidden'` |
-// | `src/client/80-views.js` | 3051 | 候选人画面 | `h('video', {` |
-// | `src/client/80-views.js` | 3064 | 宿主画面 | `h('img', {` |
-// | `src/client/50-hooks.js` | 309 | 摄像头音频约束（样板） | `echoCancellation: true` |
+// | `src/client/83-live.js` | 3 | 面试中视图 | `function LiveView(props)` |
+// | `src/client/83-live.js` | 22 | 播报 hook | `const tts = useSpeech(` |
+// | `src/client/83-live.js` | 23 | 候选人画面 ref | `const videoRef = useRef(null)` |
+// | `src/client/83-live.js` | 29 | 备设备中间态 | `const [preparing, setPreparing]` |
+// | `src/client/83-live.js` | 43 | 话轮状态机 | `const [turnPhase, setTurnPhase] = useState` |
+// | `src/client/83-live.js` | 65 | useSpeech 结果的 ref 持有（口型通道照此模式） | `const ttsRef = useRef(tts)` |
+// | `src/client/83-live.js` | 147 | 半双工门控 armed | `armed: running && !paused` |
+// | `src/client/83-live.js` | 150 | 半双工门控 judge | `judge: autoDetectActive` |
+// | `src/client/83-live.js` | 194 | 挂摄像头流 | `const element = videoRef.current` |
+// | `src/client/83-live.js` | 731 | 播报结束 → listening | `questioning → listening` |
+// | `src/client/83-live.js` | 1298 | 舞台容器 | `const stage = h('div'` |
+// | `src/client/83-live.js` | 1302 | 舞台定位 | `position: 'relative', minWidth: 0` |
+// | `src/client/83-live.js` | 1308 | 舞台裁切 | `borderRadius: RADIUS.lg, overflow: 'hidden'` |
+// | `src/client/83-live.js` | 1318 | 候选人画面 | `h('video', {` |
+// | `src/client/83-live.js` | 1334 | 宿主画面 | `h('img', {` |
+// | `src/client/50-hooks.js` | 371 | 摄像头音频约束（样板） | `echoCancellation: true` |
 // | `src/host/api.js` | 26 | 非 JSON 路由先例 | `const CAMERA_STREAM_PATH` |
 // | `src/host/api.js` | 137 | 摄像头流分支（资源路由的插入先例） | `if (url.pathname === CAMERA_STREAM_PATH)` |
 // | `src/host/api.js` | 57 | 信任围栏 | `export function isTrustedRequest` |
 // | `src/host/api.js` | 74 | JSON 响应 | `function sendJson` |
 // | `src/host/api.js` | 119 | 路由注册 | `export function registerApi` |
 // | `src/host/api.js` | 165 | 资源路由要插在它之前 | `const prefix = `${API_PREFIX}/api/`` |
-// | `src/host/paths.js` | 35 | 包根目录 | `export const PACKAGE_DIR` |
-// | `src/host/paths.js` | 50 | 包内只读素材目录 | `export const ASSET_DIR` |
-// | `src/host/paths.js` | 53 | 路由前缀 | `export const API_PREFIX` |
-// | `src/host/paths.js` | 136 | 设置白名单 | `export const SETTING_SPECS` |
-// | `src/host/paths.js` | 355 | 发版默认值 | `export const BUNDLE_DEFAULTS` |
-// | `src/host/paths.js` | 352 | BUNDLE_DEFAULTS 一致性注释 | `必须与 cordis.patch.yml` |
-// | `src/host/paths.js` | 408 | 配置归一 | `export function resolveConfig` |
-// | `src/host/avatar.js` | 172 | 形象资源服务 | `export function createAvatarService` |
+// | `src/host/paths.js` | 36 | 包根目录 | `export const PACKAGE_DIR` |
+// | `src/host/paths.js` | 51 | 包内只读素材目录 | `export const ASSET_DIR` |
+// | `src/host/paths.js` | 54 | 路由前缀 | `export const API_PREFIX` |
+// | `src/host/paths.js` | 152 | 设置白名单 | `export const SETTING_SPECS` |
+// | `src/host/paths.js` | 373 | 发版默认值 | `export const BUNDLE_DEFAULTS` |
+// | `src/host/paths.js` | 370 | BUNDLE_DEFAULTS 一致性注释 | `必须与 cordis.patch.yml` |
+// | `src/host/paths.js` | 431 | 配置归一 | `export function resolveConfig` |
+// | `src/host/avatar.js` | 180 | 形象资源服务 | `export function createAvatarService` |
 // ANCHORS:END
 
 /** 把文件读成行数组。 */

@@ -172,8 +172,8 @@ async function checkPluginHalf() {
 async function checkSyntax() {
   const targets = [join(ROOT, 'index.js'), join(ROOT, 'client.js')]
   if (existsSync(HOST_SRC)) {
-    for (const entry of await readdir(HOST_SRC, { withFileTypes: true })) {
-      if (entry.isFile() && entry.name.endsWith('.js')) targets.push(join(HOST_SRC, entry.name))
+    for (const file of await walk(HOST_SRC)) {
+      if (file.endsWith('.js')) targets.push(file)
     }
   }
   for (const target of targets) {
@@ -331,6 +331,9 @@ async function checkLayout() {
 if (!onlyCheck) {
   await writeClient()
   console.log('✓ 已拼装 client.js（src/client/*）')
+} else if (await clientOutOfDate()) {
+  // 客户端 bundle 的新鲜度：源码改了但没重新拼装，必须先报出来。
+  problems.push('client.js 与 src/client/ 不同步：先跑 node scripts/build-client.mjs')
 }
 
 await checkPluginHalf()
@@ -349,13 +352,25 @@ if (!onlyCheck) {
   console.log(`✓ 已构建：build/skills（${skillDirs.length} 个）`)
   await checkRuntime()
 } else {
-  // 客户端 bundle 的新鲜度：源码改了但没重新拼装，等于校验了上一版。
-  if (await clientOutOfDate()) problems.push('client.js 与 src/client/ 不同步：先跑 node scripts/build-client.mjs')
+  const buildSkillsRoot = join(BUILD, 'skills')
   const srcFiles = (await walk(SKILLS_SRC)).map(file => relative(SKILLS_SRC, file)).sort()
-  const buildFiles = (await walk(join(BUILD, 'skills'))).map(file => relative(join(BUILD, 'skills'), file)).sort()
-  const same = JSON.stringify(srcFiles) === JSON.stringify(buildFiles)
-  console.log(same ? '✓ build/skills 与 src/skills 一致' : '✗ build/ 已过期：请运行 node scripts/build.mjs')
-  if (!same) problems.push('build/ 与 src/ 不同步')
+  const buildFiles = (await walk(buildSkillsRoot)).map(file => relative(buildSkillsRoot, file)).sort()
+  let same = JSON.stringify(srcFiles) === JSON.stringify(buildFiles)
+  if (same) {
+    for (const rel of srcFiles) {
+      const [srcBuf, buildBuf] = await Promise.all([
+        readFile(join(SKILLS_SRC, rel)),
+        readFile(join(buildSkillsRoot, rel)),
+      ])
+      if (Buffer.compare(srcBuf, buildBuf) !== 0) {
+        same = false
+        break
+      }
+    }
+  }
+  console.log(same ? '✓ build/skills 与 src/skills 内容一致' : '✗ build/ 已过期：请运行 node scripts/build.mjs')
+  if (!same) problems.push('build/skills 与 src/skills 内容不同步')
+  await checkRuntime()
 }
 
 // ── 6. 报告 ────────────────────────────────────────────────────────────────
