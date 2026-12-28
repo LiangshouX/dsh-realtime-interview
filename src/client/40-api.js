@@ -1,22 +1,38 @@
     // ── api ───────────────────────────────────────────────────────────────
     const API = '/interviewer/api'
 
+    /** Format query object safely across browsers and Node vm sandboxes. */
+    function formatQuery(query) {
+      if (query === undefined || query === null) return ''
+      const text = typeof URLSearchParams === 'function'
+        ? String(new URLSearchParams(query))
+        : Object.entries(query)
+          .filter(([, value]) => value !== undefined)
+          .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+          .join('&')
+      return text === '' ? '' : `?${text}`
+    }
+
     /** Read one JSON resource. */
-    async function apiGet(resource, query) {
-      const search = query === undefined ? '' : `?${new URLSearchParams(query)}`
-      const response = await fetch(`${API}/${resource}${search}`, { credentials: 'same-origin' })
+    async function apiGet(resource, query, options = {}) {
+      const search = formatQuery(query)
+      const response = await fetch(`${API}/${resource}${search}`, {
+        credentials: 'same-origin',
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      })
       const body = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!body.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
       return body.data
     }
 
     /** Post one JSON action. */
-    async function apiPost(resource, body) {
+    async function apiPost(resource, body, options = {}) {
       const response = await fetch(`${API}/${resource}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body ?? {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       })
       const payload = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!payload.ok) throw new Error(payload.error ?? `HTTP ${response.status}`)
@@ -63,6 +79,59 @@
     }
 
     /**
+     * 抗混叠重采样：降采样时先做零相位盒式均值低通，再按连续坐标线性插值。
+     *
+     * 直接 `Math.floor(index * ratio)` 抽点会把 8 kHz 以上的高频能量折叠进语音频带
+     * （擦音/齿音混叠失真），且在 44.1 kHz → 16 kHz 非整数倍率下引入周期性相位抖动。
+     *
+     * @param {Float32Array} samples
+     * @param {number} fromRate
+     * @param {number} [toRate]
+     * @returns {Float32Array}
+     */
+    function resampleFloat32(samples, fromRate, toRate = 16000) {
+      if (!(samples instanceof Float32Array) || samples.length === 0) return new Float32Array(0)
+      if (!Number.isFinite(fromRate) || fromRate <= 0 || fromRate === toRate) return samples
+      const srcLength = samples.length
+      const ratio = fromRate / toRate
+      const outLength = Math.max(1, Math.floor(srcLength / ratio))
+
+      let filtered = samples
+      if (ratio > 1) {
+        const kernel = Math.max(2, Math.round(ratio))
+        const halfLeft = Math.floor((kernel - 1) / 2)
+        const halfRight = kernel - 1 - halfLeft
+        filtered = new Float32Array(srcLength)
+        let windowSum = 0
+        let lo = 0
+        let hi = -1
+        for (let index = 0; index < srcLength; index += 1) {
+          const targetLo = Math.max(0, index - halfLeft)
+          const targetHi = Math.min(srcLength - 1, index + halfRight)
+          while (hi < targetHi) {
+            hi += 1
+            windowSum += samples[hi]
+          }
+          while (lo < targetLo) {
+            windowSum -= samples[lo]
+            lo += 1
+          }
+          filtered[index] = windowSum / (hi - lo + 1)
+        }
+      }
+
+      const output = new Float32Array(outLength)
+      for (let index = 0; index < outLength; index += 1) {
+        const pos = Math.min(srcLength - 1, index * ratio)
+        const i0 = Math.floor(pos)
+        const i1 = Math.min(srcLength - 1, i0 + 1)
+        const frac = pos - i0
+        output[index] = filtered[i0] * (1 - frac) + filtered[i1] * frac
+      }
+      return output
+    }
+
+    /**
      * Decode a recording into 16 kHz mono float samples.
      *
      * **为什么必须转码。** 浏览器只会录 webm/opus，而主流识别服务
@@ -86,18 +155,24 @@
         }
         context.decodeAudioData(arrayBuffer, buffer => {
           try {
-            const channels = buffer.numberOfChannels
-            const ratio = buffer.sampleRate / 16000
-            const length = Math.max(1, Math.floor(buffer.length / ratio))
-            const mono = new Float32Array(length)
-            for (let index = 0; index < length; index += 1) {
-              const source = Math.min(buffer.length - 1, Math.floor(index * ratio))
-              let sum = 0
+            const channels = Math.max(1, buffer.numberOfChannels)
+            let rawMono
+            if (channels === 1) {
+              rawMono = new Float32Array(buffer.getChannelData(0))
+            } else {
+              rawMono = new Float32Array(buffer.length)
               for (let channel = 0; channel < channels; channel += 1) {
-                sum += buffer.getChannelData(channel)[source]
+                const channelData = buffer.getChannelData(channel)
+                for (let index = 0; index < buffer.length; index += 1) {
+                  rawMono[index] += channelData[index]
+                }
               }
-              mono[index] = sum / channels
+              const inv = 1 / channels
+              for (let index = 0; index < buffer.length; index += 1) {
+                rawMono[index] *= inv
+              }
             }
+            const mono = resampleFloat32(rawMono, buffer.sampleRate, 16000)
             context.close().catch(() => {})
             resolve({ samples: mono, sampleRate: 16000 })
           } catch (error) {
