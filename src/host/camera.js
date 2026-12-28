@@ -61,11 +61,12 @@
  */
 
 import { spawn } from 'node:child_process'
-import { randomUUID } from 'node:crypto'
 import { constants, createWriteStream, mkdirSync, statSync } from 'node:fs'
-import { access, rename, rm, stat } from 'node:fs/promises'
+import { access, rm } from 'node:fs/promises'
 import { join } from 'node:path'
+import { performance } from 'node:perf_hooks'
 import { BrowserCamera, locateChromium } from './camera-browser.js'
+import { transcodeConcatMjpeg } from './muxer.js'
 
 /** MIME type of the streaming preview format. */
 export const MJPEG_CONTENT_TYPE = 'multipart/x-mixed-replace; boundary=--dshframe'
@@ -421,6 +422,19 @@ function writePreviewFrame(client, frame) {
   client.write(`--${FRAME_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`)
   client.write(frame)
   client.write('\r\n')
+}
+
+function recordingTime(recording) {
+  return recording.startedAt + Math.round(performance.now() - recording.startedMonotonicAt)
+}
+
+/** Keep the legacy stop-result keys while exposing the timing to JS and JSON callers. */
+function withRecordingTiming(result, timing) {
+  const properties = Object.fromEntries(Object.entries(timing).map(([key, value]) => [key, { value }]))
+  return Object.defineProperties(result, {
+    ...properties,
+    toJSON: { value: () => ({ ...result, ...timing }) },
+  })
 }
 
 function stopFfmpeg(child, timeoutMs) {
@@ -849,6 +863,17 @@ export class CameraService {
    */
   publishFrame(frame) {
     if (this.stopping) return
+    const recording = this.recording
+    if (recording !== undefined) {
+      try {
+        const timestamp = recordingTime(recording)
+        recording.stream.write(frame)
+        recording.frameTimestamps.push(timestamp)
+        recording.frameSizes.push(frame.length)
+      } catch (error) {
+        recording.stream.destroy(error)
+      }
+    }
     this.lastFrame = frame
     this.hasFrame = true
     for (const client of this.clients) {
@@ -857,15 +882,6 @@ export class CameraService {
         writePreviewFrame(client, frame)
       } catch {
         this.clients.delete(client)
-      }
-    }
-    const recording = this.recording
-    if (recording !== undefined) {
-      try {
-        recording.stream.write(frame)
-        recording.frames += 1
-      } catch (error) {
-        recording.stream.destroy(error)
       }
     }
   }
@@ -921,7 +937,8 @@ export class CameraService {
    *
    * @param {string} directory where the recording lands
    * @param {string} basename file name without extension
-   * @returns {{ok: boolean, path?: string, error?: string}}
+   * @returns {{ok: boolean, path?: string, error?: string, startedAt?: number,
+   *   endedAt?: null, durationMs?: number, effectiveFps?: null}}
    */
   startRecording(directory, basename) {
     if (this.recording !== undefined) return { ok: false, error: '已经在录像了。' }
@@ -942,14 +959,16 @@ export class CameraService {
         path,
         stream,
         closed: new Promise(resolve => stream.once('close', resolve)),
-        frames: 0,
+        frameTimestamps: [],
+        frameSizes: [],
         startedAt: Date.now(),
+        startedMonotonicAt: performance.now(),
       }
     } catch (error) {
       this.recording = undefined
       return { ok: false, error: `录像文件开不了：${error instanceof Error ? error.message : String(error)}` }
     }
-    return { ok: true, path }
+    return { ok: true, path, startedAt: this.recording.startedAt, endedAt: null, durationMs: 0, effectiveFps: null }
   }
 
   /**
@@ -957,72 +976,55 @@ export class CameraService {
    *
    * The transcode reads a **file**, so it never touches the camera.
    *
-   * @returns {Promise<{ok: boolean, path?: string, bytes?: number, frames?: number, error?: string}>}
+   * @returns {Promise<{ok: boolean, path?: string, frames?: number, format?: string, warning?: string,
+   *   error?: string, startedAt?: number, endedAt?: number, durationMs?: number, effectiveFps?: number | null}>}
    */
   async stopRecording() {
     const recording = this.endRecording()
     if (recording === undefined) return { ok: false, error: '没有在录像。' }
+    const { startedAt, endedAt, frameTimestamps, frameSizes } = recording
+    const frames = frameTimestamps.length
+    const durationMs = endedAt - startedAt
+    const elapsedSec = Math.max(0.1, (endedAt - frameTimestamps[0]) / 1000)
+    const effectiveFps = frames === 0 ? null : Math.min(30, Math.max(1, frames / elapsedSec))
+    const timing = { startedAt, endedAt, durationMs, effectiveFps }
     await recording.closed
     const preserved = `原始 MJPEG 录像已保留在卷宗目录：${recording.path}`
     if (recording.stream.errored) {
-      return { ok: false, error: `录像写入失败：${recording.stream.errored.message}。请检查卷宗目录权限和磁盘空间。` }
+      return withRecordingTiming({
+        ok: false, error: `录像写入失败：${recording.stream.errored.message}。请检查卷宗目录权限和磁盘空间。`,
+      }, timing)
     }
-    if (recording.frames === 0) {
-      return { ok: false, error: '录像里一帧都没有，请重新启动摄像头后重试。' }
+    if (frames === 0) {
+      return withRecordingTiming({ ok: false, error: '录像里一帧都没有，请重新启动摄像头后重试。' }, timing)
     }
     const ff = await this.ensureFfmpeg()
     if (!ff.ok) {
-      return {
-        ok: true, path: recording.path, frames: recording.frames, format: 'mjpeg',
+      return withRecordingTiming({
+        ok: true, path: recording.path, frames, format: 'mjpeg',
         warning: '未检测到 ffmpeg，已保留原始 MJPEG 录像文件',
-      }
+      }, timing)
     }
 
     const target = recording.path.replace(/\.mjpeg$/, '.mp4')
-    // `-r` **before** `-i` sets the *input* frame rate. Without it ffmpeg
-    // guesses 25 fps and the finished video plays back several times too fast.
-    const input = [
-      '-hide_banner', '-loglevel', 'error', '-y',
-      '-f', 'mjpeg',
-      '-r', String(PREVIEW_FPS),
-      '-i', recording.path,
-    ]
-    const encoders = [
-      ['-c:v', 'libx264', '-preset', 'ultrafast'],
-      ['-c:v', 'mpeg4', '-q:v', '4'],
-    ]
-    const failures = []
-    for (const encoder of encoders) {
-      // Each attempt writes a fresh file so old or partial output cannot pass validation.
-      const temporary = `${target}.${randomUUID()}.mp4`
-      try {
-        const result = await runProcess(ff.path, [...input, ...encoder, '-pix_fmt', 'yuv420p', temporary], { timeoutMs: 120000 })
-        if (result.code !== 0) {
-          const detail = result.stderr.trim().split(/\r?\n/).at(-1)
-          failures.push(detail || `ffmpeg 退出码 ${result.code}`)
-          continue
-        }
-        const output = await stat(temporary).catch(() => undefined)
-        if (!output?.isFile() || output.size === 0) {
-          failures.push('录像转码没有产出非空文件')
-          continue
-        }
-        await rename(temporary, target)
-        await rm(recording.path, { force: true }).catch(() => {})
-        return { ok: true, path: target, frames: recording.frames }
-      } catch (error) {
-        failures.push(error.message)
-      } finally {
-        await rm(temporary, { force: true }).catch(() => {})
-      }
+    const result = await transcodeConcatMjpeg({
+      ffmpegPath: ff.path, mjpegPath: recording.path, outputPath: target, frameTimestamps, frameSizes,
+      startedAt, endedAt, effectiveFps,
+    })
+    if (!result.ok) {
+      return withRecordingTiming({ ok: false, error: `录像转码失败：${result.reason}。${preserved}。${result.hint}` }, timing)
     }
-    return { ok: false, error: `录像转码失败：${failures.join('；')}。${preserved}。可安装或更新 ffmpeg 后再转换原片。` }
+    await rm(recording.path, { force: true }).catch(() => {})
+    return withRecordingTiming({ ok: true, path: target, frames }, timing)
   }
 
   endRecording() {
     const recording = this.recording
     this.recording = undefined
-    recording?.stream.end()
+    if (recording !== undefined) {
+      recording.endedAt = recordingTime(recording)
+      recording.stream.end()
+    }
     return recording
   }
 
