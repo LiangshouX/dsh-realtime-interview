@@ -85,44 +85,44 @@ const ANCHORS = [
 // ANCHORS:BEGIN
 // | 文件 | 行号 | 内容 | 特征串 |
 // |---|---|---|---|
-// | `src/client/60-voice.js` | 75 | 音频解锁 | `function unlockAudio` |
-// | `src/client/60-voice.js` | 180 | 播报停止 | `const stop = useCallback` |
-// | `src/client/60-voice.js` | 205 | 服务端音频 base64 | `typeof result.audioBase64` |
-// | `src/client/60-voice.js` | 220 | 浏览器音色兜底 | `const speakBrowser = useCallback` |
-// | `src/client/60-voice.js` | 254 | 播报入口 | `const speak = useCallback` |
-// | `src/client/60-voice.js` | 267 | 播报音频元素 | `audioRef.current = new Audio()` |
-// | `src/client/60-voice.js` | 502 | ASR 麦克风（回声消除已补） | `echoCancellation: true, noiseSuppression: true` |
-// | `src/client/60-voice.js` | 129 | 播报音频接分析器（口型） | `const attachAnalyser = useCallback` |
-// | `src/client/60-voice.js` | 162 | 非响应式音量通道 | `const readLevel = useCallback` |
-// | `src/client/60-voice.js` | 530 | ASR 帧回调 | `processor.onaudioprocess` |
-// | `src/client/60-voice.js` | 534 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
+// | `src/client/60-voice.js` | 162 | 音频解锁 | `function unlockAudio` |
+// | `src/client/60-voice.js` | 293 | 播报停止 | `const stop = useCallback` |
+// | `src/client/60-voice.js` | 328 | 服务端音频 base64 | `typeof result.audioBase64` |
+// | `src/client/60-voice.js` | 343 | 浏览器音色兜底 | `const speakBrowser = useCallback` |
+// | `src/client/60-voice.js` | 433 | 播报入口 | `const speak = useCallback` |
+// | `src/client/60-voice.js` | 446 | 播报音频元素 | `audioRef.current = new Audio()` |
+// | `src/client/60-voice.js` | 792 | ASR 麦克风（回声消除已补） | `echoCancellation: true, noiseSuppression: true` |
+// | `src/client/60-voice.js` | 220 | 播报音频接分析器（口型） | `const attachAnalyser = useCallback` |
+// | `src/client/60-voice.js` | 253 | 非响应式音量通道 | `const readLevel = useCallback` |
+// | `src/client/60-voice.js` | 831 | ASR 帧回调 | `processor.onaudioprocess` |
+// | `src/client/60-voice.js` | 835 | 现成 RMS 算法 | `Math.sqrt(sum / input.length)` |
 // | `src/client/61-avatar.js` | 41 | 运行时按需加载 | `function loadAvatarRuntime` |
-// | `src/client/61-avatar.js` | 178 | 形象 hook | `function useAvatar({` |
-// | `src/client/61-avatar.js` | 275 | 外部驱动口型 | `avatar.setVoiceLevel(` |
-// | `src/client/61-avatar.js` | 126 | 相态 → 姿态映射 | `function avatarPose` |
-// | `src/client/61-avatar.js` | 101 | 减少动效降级 | `prefers-reduced-motion` |
-// | `src/client/83-live.js` | 3 | 面试中视图 | `function LiveView(props)` |
-// | `src/client/83-live.js` | 22 | 播报 hook | `const tts = useSpeech(` |
-// | `src/client/83-live.js` | 23 | 候选人画面 ref | `const videoRef = useRef(null)` |
-// | `src/client/83-live.js` | 29 | 备设备中间态 | `const [preparing, setPreparing]` |
-// | `src/client/83-live.js` | 43 | 话轮状态机 | `const [turnPhase, setTurnPhase] = useState` |
-// | `src/client/83-live.js` | 65 | useSpeech 结果的 ref 持有（口型通道照此模式） | `const ttsRef = useRef(tts)` |
-// | `src/client/83-live.js` | 147 | 半双工门控 armed | `armed: running && !paused` |
-// | `src/client/83-live.js` | 150 | 半双工门控 judge | `judge: autoDetectActive` |
-// | `src/client/83-live.js` | 194 | 挂摄像头流 | `const element = videoRef.current` |
-// | `src/client/83-live.js` | 731 | 播报结束 → listening | `questioning → listening` |
-// | `src/client/83-live.js` | 1298 | 舞台容器 | `const stage = h('div'` |
-// | `src/client/83-live.js` | 1302 | 舞台定位 | `position: 'relative', minWidth: 0` |
-// | `src/client/83-live.js` | 1308 | 舞台裁切 | `borderRadius: RADIUS.lg, overflow: 'hidden'` |
-// | `src/client/83-live.js` | 1318 | 候选人画面 | `h('video', {` |
-// | `src/client/83-live.js` | 1334 | 宿主画面 | `h('img', {` |
-// | `src/client/50-hooks.js` | 371 | 摄像头音频约束（样板） | `echoCancellation: true` |
+// | `src/client/61-avatar.js` | 198 | 形象 hook | `function useAvatar({` |
+// | `src/client/61-avatar.js` | 331 | 外部驱动口型 | `avatar.setVoiceLevel(` |
+// | `src/client/61-avatar.js` | 135 | 相态 → 姿态映射 | `function avatarPose` |
+// | `src/client/61-avatar.js` | 110 | 减少动效降级 | `prefers-reduced-motion` |
+// | `src/client/83-live.js` | 92 | 面试中视图 | `function LiveView(props)` |
+// | `src/client/83-live.js` | 116 | 播报 hook | `const tts = useSpeech(` |
+// | `src/client/83-live.js` | 117 | 候选人画面 ref | `const videoRef = useRef(null)` |
+// | `src/client/83-live.js` | 123 | 备设备中间态 | `const [preparing, setPreparing]` |
+// | `src/client/83-live.js` | 137 | 话轮状态机 | `const [turnPhase, setTurnPhase] = useState` |
+// | `src/client/83-live.js` | 166 | useSpeech 结果的 ref 持有（口型通道照此模式） | `const ttsRef = useRef(tts)` |
+// | `src/client/83-live.js` | 250 | 半双工门控 armed | `armed: running && !paused` |
+// | `src/client/83-live.js` | 253 | 半双工门控 judge | `judge: autoDetectActive` |
+// | `src/client/83-live.js` | 296 | 挂摄像头流 | `const element = videoRef.current` |
+// | `src/client/83-live.js` | 899 | 播报结束 → listening | `questioning → listening` |
+// | `src/client/83-live.js` | 1556 | 舞台容器 | `const stage = h('div'` |
+// | `src/client/83-live.js` | 1560 | 舞台定位 | `position: 'relative', minWidth: 0` |
+// | `src/client/83-live.js` | 1566 | 舞台裁切 | `borderRadius: RADIUS.lg, overflow: 'hidden'` |
+// | `src/client/83-live.js` | 1576 | 候选人画面 | `h('video', {` |
+// | `src/client/83-live.js` | 1592 | 宿主画面 | `h('img', {` |
+// | `src/client/50-hooks.js` | 486 | 摄像头音频约束（样板） | `echoCancellation: true` |
 // | `src/host/api.js` | 26 | 非 JSON 路由先例 | `const CAMERA_STREAM_PATH` |
-// | `src/host/api.js` | 137 | 摄像头流分支（资源路由的插入先例） | `if (url.pathname === CAMERA_STREAM_PATH)` |
-// | `src/host/api.js` | 57 | 信任围栏 | `export function isTrustedRequest` |
-// | `src/host/api.js` | 74 | JSON 响应 | `function sendJson` |
-// | `src/host/api.js` | 119 | 路由注册 | `export function registerApi` |
-// | `src/host/api.js` | 165 | 资源路由要插在它之前 | `const prefix = `${API_PREFIX}/api/`` |
+// | `src/host/api.js` | 182 | 摄像头流分支（资源路由的插入先例） | `if (url.pathname === CAMERA_STREAM_PATH)` |
+// | `src/host/api.js` | 91 | 信任围栏 | `export function isTrustedRequest` |
+// | `src/host/api.js` | 110 | JSON 响应 | `function sendJson` |
+// | `src/host/api.js` | 164 | 路由注册 | `export function registerApi` |
+// | `src/host/api.js` | 215 | 资源路由要插在它之前 | `const prefix = `${API_PREFIX}/api/`` |
 // | `src/host/paths.js` | 36 | 包根目录 | `export const PACKAGE_DIR` |
 // | `src/host/paths.js` | 51 | 包内只读素材目录 | `export const ASSET_DIR` |
 // | `src/host/paths.js` | 54 | 路由前缀 | `export const API_PREFIX` |

@@ -1000,22 +1000,38 @@ window.__ModuleLoader__.load({
     // ── api ───────────────────────────────────────────────────────────────
     const API = '/interviewer/api'
 
+    /** Format query object safely across browsers and Node vm sandboxes. */
+    function formatQuery(query) {
+      if (query === undefined || query === null) return ''
+      const text = typeof URLSearchParams === 'function'
+        ? String(new URLSearchParams(query))
+        : Object.entries(query)
+          .filter(([, value]) => value !== undefined)
+          .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(String(value))}`)
+          .join('&')
+      return text === '' ? '' : `?${text}`
+    }
+
     /** Read one JSON resource. */
-    async function apiGet(resource, query) {
-      const search = query === undefined ? '' : `?${new URLSearchParams(query)}`
-      const response = await fetch(`${API}/${resource}${search}`, { credentials: 'same-origin' })
+    async function apiGet(resource, query, options = {}) {
+      const search = formatQuery(query)
+      const response = await fetch(`${API}/${resource}${search}`, {
+        credentials: 'same-origin',
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      })
       const body = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!body.ok) throw new Error(body.error ?? `HTTP ${response.status}`)
       return body.data
     }
 
     /** Post one JSON action. */
-    async function apiPost(resource, body) {
+    async function apiPost(resource, body, options = {}) {
       const response = await fetch(`${API}/${resource}`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(body ?? {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
       })
       const payload = await response.json().catch(() => ({ ok: false, error: `HTTP ${response.status}` }))
       if (!payload.ok) throw new Error(payload.error ?? `HTTP ${response.status}`)
@@ -1062,6 +1078,59 @@ window.__ModuleLoader__.load({
     }
 
     /**
+     * 抗混叠重采样：降采样时先做零相位盒式均值低通，再按连续坐标线性插值。
+     *
+     * 直接 `Math.floor(index * ratio)` 抽点会把 8 kHz 以上的高频能量折叠进语音频带
+     * （擦音/齿音混叠失真），且在 44.1 kHz → 16 kHz 非整数倍率下引入周期性相位抖动。
+     *
+     * @param {Float32Array} samples
+     * @param {number} fromRate
+     * @param {number} [toRate]
+     * @returns {Float32Array}
+     */
+    function resampleFloat32(samples, fromRate, toRate = 16000) {
+      if (!(samples instanceof Float32Array) || samples.length === 0) return new Float32Array(0)
+      if (!Number.isFinite(fromRate) || fromRate <= 0 || fromRate === toRate) return samples
+      const srcLength = samples.length
+      const ratio = fromRate / toRate
+      const outLength = Math.max(1, Math.floor(srcLength / ratio))
+
+      let filtered = samples
+      if (ratio > 1) {
+        const kernel = Math.max(2, Math.round(ratio))
+        const halfLeft = Math.floor((kernel - 1) / 2)
+        const halfRight = kernel - 1 - halfLeft
+        filtered = new Float32Array(srcLength)
+        let windowSum = 0
+        let lo = 0
+        let hi = -1
+        for (let index = 0; index < srcLength; index += 1) {
+          const targetLo = Math.max(0, index - halfLeft)
+          const targetHi = Math.min(srcLength - 1, index + halfRight)
+          while (hi < targetHi) {
+            hi += 1
+            windowSum += samples[hi]
+          }
+          while (lo < targetLo) {
+            windowSum -= samples[lo]
+            lo += 1
+          }
+          filtered[index] = windowSum / (hi - lo + 1)
+        }
+      }
+
+      const output = new Float32Array(outLength)
+      for (let index = 0; index < outLength; index += 1) {
+        const pos = Math.min(srcLength - 1, index * ratio)
+        const i0 = Math.floor(pos)
+        const i1 = Math.min(srcLength - 1, i0 + 1)
+        const frac = pos - i0
+        output[index] = filtered[i0] * (1 - frac) + filtered[i1] * frac
+      }
+      return output
+    }
+
+    /**
      * Decode a recording into 16 kHz mono float samples.
      *
      * **为什么必须转码。** 浏览器只会录 webm/opus，而主流识别服务
@@ -1085,18 +1154,24 @@ window.__ModuleLoader__.load({
         }
         context.decodeAudioData(arrayBuffer, buffer => {
           try {
-            const channels = buffer.numberOfChannels
-            const ratio = buffer.sampleRate / 16000
-            const length = Math.max(1, Math.floor(buffer.length / ratio))
-            const mono = new Float32Array(length)
-            for (let index = 0; index < length; index += 1) {
-              const source = Math.min(buffer.length - 1, Math.floor(index * ratio))
-              let sum = 0
+            const channels = Math.max(1, buffer.numberOfChannels)
+            let rawMono
+            if (channels === 1) {
+              rawMono = new Float32Array(buffer.getChannelData(0))
+            } else {
+              rawMono = new Float32Array(buffer.length)
               for (let channel = 0; channel < channels; channel += 1) {
-                sum += buffer.getChannelData(channel)[source]
+                const channelData = buffer.getChannelData(channel)
+                for (let index = 0; index < buffer.length; index += 1) {
+                  rawMono[index] += channelData[index]
+                }
               }
-              mono[index] = sum / channels
+              const inv = 1 / channels
+              for (let index = 0; index < buffer.length; index += 1) {
+                rawMono[index] *= inv
+              }
             }
+            const mono = resampleFloat32(rawMono, buffer.sampleRate, 16000)
             context.close().catch(() => {})
             resolve({ samples: mono, sampleRate: 16000 })
           } catch (error) {
@@ -1234,33 +1309,104 @@ window.__ModuleLoader__.load({
       const [error, setError] = useState(undefined)
       const loaderRef = useRef(loader)
       loaderRef.current = loader
+      const revisionOfRef = useRef(revisionOf)
+      revisionOfRef.current = revisionOf
       const revisionRef = useRef(undefined)
+      const errorRef = useRef(undefined)
+      const generationRef = useRef(0)
+      const inFlightRef = useRef(undefined)
+      const queuedRef = useRef(undefined)
 
-      const refresh = useCallback(async () => {
-        try {
-          const value = await loaderRef.current()
-          if (typeof revisionOf === 'function') {
-            const next = revisionOf(value)
-            const previous = revisionRef.current
-            revisionRef.current = next
-            if (next !== undefined && previous !== undefined && next === previous) return
+      const run = useCallback(async (isManual = true) => {
+        const generation = generationRef.current
+        if (inFlightRef.current !== undefined && inFlightRef.current.generation === generation) {
+          // 轮询定时器遇到在途请求直接单飞跳过；手动 refresh 仅排一次尾随刷新，防并发堆叠。
+          if (!isManual) return inFlightRef.current.promise
+          if (queuedRef.current === undefined) {
+            let resolveQueued
+            const promise = new Promise(resolve => { resolveQueued = resolve })
+            queuedRef.current = { promise, resolve: resolveQueued }
           }
-          setData(value)
-          setError(undefined)
-        } catch (failure) {
-          setError(failure instanceof Error ? failure.message : String(failure))
+          return queuedRef.current.promise
         }
+        const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+        const promise = (async () => {
+          try {
+            const value = await loaderRef.current(controller?.signal)
+            if (generation !== generationRef.current || controller?.signal?.aborted) return
+            const revFn = revisionOfRef.current
+            if (typeof revFn === 'function') {
+              const next = revFn(value)
+              const previous = revisionRef.current
+              revisionRef.current = next
+              if (next !== undefined && previous !== undefined && next === previous) {
+                if (errorRef.current !== undefined) {
+                  errorRef.current = undefined
+                  setError(undefined)
+                }
+                return
+              }
+            }
+            setData(value)
+            if (errorRef.current !== undefined) {
+              errorRef.current = undefined
+              setError(undefined)
+            }
+          } catch (failure) {
+            if (generation !== generationRef.current || controller?.signal?.aborted) return
+            if (failure?.name === 'AbortError') return
+            const message = failure instanceof Error ? failure.message : String(failure)
+            errorRef.current = message
+            setError(message)
+          } finally {
+            if (inFlightRef.current?.promise === promise) {
+              inFlightRef.current = undefined
+            }
+            if (generation === generationRef.current && queuedRef.current !== undefined) {
+              const queued = queuedRef.current
+              queuedRef.current = undefined
+              void run(false).finally(() => queued.resolve())
+            }
+          }
+        })()
+        inFlightRef.current = { generation, controller, promise }
+        return promise
       }, deps ?? [])
 
+      const refresh = useCallback(() => run(true), [run])
+
       useEffect(() => {
-        void refresh()
-      }, [refresh])
+        // 切换依赖（如 sessionId）时立刻递增请求代数、重置 revisionRef 并中止在途旧会话请求。
+        generationRef.current += 1
+        revisionRef.current = undefined
+        if (queuedRef.current !== undefined) {
+          queuedRef.current.resolve()
+          queuedRef.current = undefined
+        }
+        if (inFlightRef.current !== undefined) {
+          try { inFlightRef.current.controller?.abort() } catch { /* 已中止 */ }
+          inFlightRef.current = undefined
+        }
+        void run(false)
+        return () => {
+          generationRef.current += 1
+          revisionRef.current = undefined
+          if (queuedRef.current !== undefined) {
+            queuedRef.current.resolve()
+            queuedRef.current = undefined
+          }
+          if (inFlightRef.current !== undefined) {
+            try { inFlightRef.current.controller?.abort() } catch { /* 已中止 */ }
+            inFlightRef.current = undefined
+          }
+        }
+      }, [run])
 
       useEffect(() => {
         if (intervalMs === null || intervalMs === undefined) return undefined
-        const timer = setInterval(() => { void refresh() }, intervalMs)
+        const timer = setInterval(() => { void run(false) }, intervalMs)
         return () => clearInterval(timer)
-      }, [refresh, intervalMs])
+      }, [run, intervalMs])
 
       return { data, error, refresh }
     }
@@ -1426,21 +1572,18 @@ window.__ModuleLoader__.load({
       const [stream, setStream] = useState(undefined)
       const [error, setError] = useState(undefined)
       const [permission, setPermission] = useState({ camera: 'unknown', microphone: 'unknown' })
-      const [level, setLevel] = useState(0)
       const [busy, setBusy] = useState(false)
       const audioRef = useRef(undefined)
-      const rafRef = useRef(0)
+      const levelRef = useRef(0)
       const streamRef = useRef(undefined)
       const watchersRef = useRef([])
+      const watchEpochRef = useRef(0)
+      const mountedRef = useRef(true)
       /**
        * **正在进行的申请。**
        *
-       * 同一时刻只允许一条申请链在跑：权限放行触发的自动重连会调 `start()`，
-       * 而它常常和用户那一下点击的 `start()` 重叠。两条链各自
-       * `getUserMedia` 一次，就会拿到两条流——只有最后一条被留住，
-       * 另一条成了没人管的孤儿，摄像头指示灯就一直亮着。
-       *
-       * 让后来的那一次**复用**正在跑的那一条，两条链就合并成一条。
+       * 同一时刻只允许一条申请链在跑，并发调用复用同一个 Promise，
+       * 只申请一次、只留下一条流。
        */
       const pendingRef = useRef(undefined)
 
@@ -1465,6 +1608,41 @@ window.__ModuleLoader__.load({
         mediaRegistry.streams.clear()
       }, [])
 
+      /** 关闭并释放硬件 AudioContext，防止暂停/继续循环泄漏音频上下文。 */
+      const closeAudioMeter = useCallback(() => {
+        levelRef.current = 0
+        const audio = audioRef.current
+        audioRef.current = undefined
+        if (audio !== undefined) {
+          try { audio.source?.disconnect() } catch { /* 已断开 */ }
+          try { audio.context.close().catch(() => {}) } catch { /* 已关闭 */ }
+        }
+      }, [])
+
+      /**
+       * 非响应式输入电平（0..1），恒定函数引用。
+       *
+       * 由叶子电平表组件在自己的 rAF 中直接读取并更新子 DOM，
+       * 严禁在每帧调用 setState 引发 LiveView 全树 60fps 重渲染。
+       */
+      const readLevel = useCallback(() => {
+        const entry = audioRef.current
+        if (entry === undefined) {
+          levelRef.current = 0
+          return 0
+        }
+        const { analyser, data } = entry
+        analyser.getByteTimeDomainData(data)
+        let peak = 0
+        for (let index = 0; index < data.length; index += 1) {
+          const value = Math.abs(data[index] - 128) / 128
+          if (value > peak) peak = value
+        }
+        const next = Math.min(1, peak * 1.8)
+        levelRef.current = next
+        return next
+      }, [])
+
       /** Read the current permission state for camera and microphone. */
       const probe = useCallback(async () => {
         if (typeof navigator === 'undefined' || navigator.permissions === undefined) return
@@ -1478,51 +1656,63 @@ window.__ModuleLoader__.load({
         }
         const camera = await read('camera')
         const microphone = await read('microphone')
-        setPermission(previous => {
-          if (previous.camera === camera && previous.microphone === microphone) return previous
-          return { camera, microphone }
-        })
+        if (mountedRef.current) {
+          setPermission(previous => {
+            if (previous.camera === camera && previous.microphone === microphone) return previous
+            return { camera, microphone }
+          })
+        }
         return { camera, microphone }
       }, [])
 
-      /** Watch for permission changes so we can reconnect on our own. */
+      /**
+       * 监听权限状态变化以同步 UI 提示。
+       *
+       * 注意：异步 `permissions.query` 返回前可能已卸载或重入，必须核对代数与挂载态；
+       * 且绝不在 `status.state === 'granted'` 时无视会话状态自动强开摄像头/麦克风。
+       */
       const watch = useCallback(() => {
         if (typeof navigator === 'undefined' || navigator.permissions === undefined) return
-        // 先拆掉上一轮的监听，否则每次重试都会多挂一个 onchange。
+        const epoch = ++watchEpochRef.current
         for (const dispose of watchersRef.current) dispose()
         watchersRef.current = []
         const disposers = []
+        watchersRef.current = disposers
         for (const name of ['camera', 'microphone']) {
           try {
             navigator.permissions.query({ name }).then(status => {
-              status.onchange = () => {
-                setPermission(previous => ({ ...previous, [name]: status.state }))
-                // 用户在系统设置里放行了 → 自动重连，别让他再点一次。
-                if (status.state === 'granted') { void startRef.current?.() }
+              if (!mountedRef.current || epoch !== watchEpochRef.current) return
+              const onChange = () => {
+                if (!mountedRef.current || epoch !== watchEpochRef.current) return
+                setPermission(previous => (
+                  previous[name] === status.state ? previous : { ...previous, [name]: status.state }
+                ))
               }
-              disposers.push(() => { status.onchange = null })
+              if (typeof status.addEventListener === 'function') {
+                status.addEventListener('change', onChange)
+                disposers.push(() => {
+                  try { status.removeEventListener('change', onChange) } catch { /* ignore */ }
+                })
+              } else {
+                status.onchange = onChange
+                disposers.push(() => { status.onchange = null })
+              }
             }).catch(() => {})
           } catch {
             // 这个浏览器不认识这个权限名。
           }
         }
-        watchersRef.current = disposers
       }, [])
 
       /**
-       * 关掉摄像头与麦克风。
-       *
-       * **关的是登记过的每一条流**，不只是当前挂在 `streamRef` 上的那一条：
-       * 申请过程中可能拿到过好几条（权限放行触发的自动重连会多拿一条），
-       * 只关最后一条，漏掉的那几条会一直占着设备——指示灯不灭就是这么来的。
+       * 关掉摄像头与麦克风，并关闭用于测电平的 AudioContext。
        */
       const stop = useCallback(() => {
-        cancelFrame(rafRef.current)
+        closeAudioMeter()
         releaseOwned()
         streamRef.current = undefined
-        setStream(undefined)
-        setLevel(0)
-      }, [releaseOwned])
+        if (mountedRef.current) setStream(undefined)
+      }, [closeAudioMeter, releaseOwned])
 
       /**
        * 申请一块媒体。
@@ -1725,61 +1915,47 @@ window.__ModuleLoader__.load({
             setError(undefined)
           }
 
-          // 音量条：示波器式的输入电平。
-          try {
-            const AudioCtx = window.AudioContext ?? window.webkitAudioContext
-            if (AudioCtx !== undefined) {
-              const context = new AudioCtx()
-              const source = context.createMediaStreamSource(media)
-              const analyser = context.createAnalyser()
-              analyser.fftSize = 512
-              source.connect(analyser)
-              const data = new Uint8Array(analyser.frequencyBinCount)
-              audioRef.current = { context, analyser, data }
-              const tick = () => {
-                analyser.getByteTimeDomainData(data)
-                let peak = 0
-                for (let index = 0; index < data.length; index += 1) {
-                  const value = Math.abs(data[index] - 128) / 128
-                  if (value > peak) peak = value
-                }
-                setLevel(Math.min(1, peak * 1.8))
-                rafRef.current = requestFrame(tick)
+          // 音量通道：只建分析器节点供 readLevel() 按需采样，不在 hook 内跑 setState 的 rAF 循环。
+          closeAudioMeter()
+          if (media.getAudioTracks().length > 0) {
+            try {
+              const AudioCtx = window.AudioContext ?? window.webkitAudioContext
+              if (AudioCtx !== undefined) {
+                const context = new AudioCtx()
+                context.resume?.().catch?.(() => {})
+                const source = context.createMediaStreamSource(media)
+                const analyser = context.createAnalyser()
+                analyser.fftSize = 512
+                source.connect(analyser)
+                const data = new Uint8Array(analyser.frequencyBinCount)
+                audioRef.current = { context, source, analyser, data }
               }
-              rafRef.current = requestFrame(tick)
+            } catch {
+              // 音量分析器失败不影响录音与识别。
             }
-          } catch {
-            // 音量条失败不影响录音与识别。
           }
           return media
         } catch (failure) {
           // 申请本身的失败已经被 `request()` 分类过了；能落到这里的，
           // 是拼流之类的意外（比如环境里没有 MediaStream 构造器）。
-          setError({
-            kind: 'other',
-            text: `打不开摄像头/麦克风：${failure instanceof Error ? failure.message : String(failure)}`,
-            action: '可以先用键盘继续面试。',
-          })
+          if (mountedRef.current) {
+            setError({
+              kind: 'other',
+              text: `打不开摄像头/麦克风：${failure instanceof Error ? failure.message : String(failure)}`,
+              action: '可以先用键盘继续面试。',
+            })
+          }
           return undefined
         } finally {
-          setBusy(false)
-          watch()
+          if (mountedRef.current) {
+            setBusy(false)
+            watch()
+          }
         }
-      }, [cameraBlockedError, own, probe, request, watch])
+      }, [cameraBlockedError, closeAudioMeter, own, probe, request, watch])
 
       /**
        * 申请摄像头与麦克风（对外唯一入口）。
-       *
-       * **同一时刻只跑一条申请链。**
-       *
-       * 权限从「未决」变成「已放行」时，`navigator.permissions` 会推一个事件，
-       * 插件据此自动重连（`watch()` 里那一句 `startRef.current?.()`）。
-       * 那次重连常常和用户那一下点击撞在一起——两条链各自 `getUserMedia`
-       * 一次，于是拿到两条流；最后只有一条被留住，另一条成了没人管的孤儿：
-       * **画面早就关了，摄像头的指示灯却一直亮着。**
-       *
-       * 让后来的那一次**复用**正在跑的那一条，两条链就合并成一条，
-       * 只申请一次、只留下一条流。
        */
       const start = useCallback(async () => {
         if (pendingRef.current !== undefined) return pendingRef.current
@@ -1792,25 +1968,21 @@ window.__ModuleLoader__.load({
         }
       }, [acquire])
 
-      const startRef = useRef(undefined)
-      startRef.current = start
-
       useEffect(() => {
+        mountedRef.current = true
         void probe()
         watch()
         return () => {
-          cancelFrame(rafRef.current)
-          // **卸载要把登记过的每一条流都放掉**，不只是当前那一条：
-          // 申请过程中漏下的那几条会一直占着设备，指示灯不灭就是这么来的。
-          releaseOwned()
-          streamRef.current = undefined
-          const audio = audioRef.current
-          if (audio !== undefined) audio.context.close().catch(() => {})
+          // 卸载时仅拆掉权限监听与标记卸载；媒体流与 AudioContext 的停止顺序
+          // 统一由 LiveView.leaveRuntime 按「先停 MediaRecorder 等尾块上传 → 再停流」收尾。
+          mountedRef.current = false
+          watchEpochRef.current += 1
           for (const dispose of watchersRef.current) dispose()
+          watchersRef.current = []
         }
-      }, [probe, releaseOwned, watch])
+      }, [probe, watch])
 
-      return { stream, error, level, busy, permission, start, stop, probe }
+      return { stream, error, level: 0, readLevel, busy, permission, start, stop, probe }
     }
 
     /**
@@ -1833,6 +2005,7 @@ window.__ModuleLoader__.load({
      */
     function useHostCamera() {
       const [state, setState] = useState({ active: false, busy: false, error: undefined, recording: false, epoch: 0 })
+      const mountedRef = useRef(true)
 
       /**
        * Ask the Host to open the camera.
@@ -1843,38 +2016,40 @@ window.__ModuleLoader__.load({
         setState(previous => ({ ...previous, busy: true, error: undefined }))
         try {
           await apiPost('camera/start', {})
-          setState(previous => ({
-            ...previous,
-            active: true,
-            busy: false,
-            error: undefined,
-            recording: false,
-            // **每开一次就换一个号。**
-            // 预览那张 `<img>` 的地址是不变的（同一个路由），浏览器可能
-            // 沿用上一次的连接——那条连接早就断了，画面就停在退出前那一帧。
-            // 换个查询串 = 强制重新请求。
-            epoch: previous.epoch + 1,
-          }))
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              active: true,
+              busy: false,
+              error: undefined,
+              recording: false,
+              // **每开一次就换一个号。**
+              // 预览那张 `<img>` 的地址是不变的（同一个路由），浏览器可能
+              // 沿用上一次的连接——那条连接早就断了，画面就停在退出前那一帧。
+              // 换个查询串 = 强制重新请求。
+              epoch: (previous.epoch ?? 0) + 1,
+            }))
+          }
           return true
         } catch (error) {
           const text = error instanceof Error ? error.message : String(error)
-          // Host 已经把「为什么打不开」和「下一步怎么办」写在 message 里了。
-          // 这里只补一句不影响面试的兜底，**不要**再猜一个原因——上一版
-          // 无论什么错都提示「装一个 ffmpeg」，而 ffmpeg 明明已经找到了，
-          // 那种自相矛盾的提示比不给提示更糟。
           const needsFfmpeg = /ffmpeg|采集程序/i.test(text)
-          setState({
-            active: false,
-            busy: false,
-            error: {
-              kind: 'host-camera',
-              text,
-              action: needsFfmpeg
-                ? '宿主侧没有找到 ffmpeg：在「设置」里填它的路径，或让插件帮你装一个。'
-                  + '面试照常进行，语音提问、文字回答、录音都不受影响。'
-                : '原因与下一步见上一条。面试照常进行，语音提问、文字回答、录音都不受影响。',
-            },
-          })
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              active: false,
+              busy: false,
+              recording: false,
+              error: {
+                kind: 'host-camera',
+                text,
+                action: needsFfmpeg
+                  ? '宿主侧没有找到 ffmpeg：在「设置」里填它的路径，或让插件帮你装一个。'
+                    + '面试照常进行，语音提问、文字回答、录音都不受影响。'
+                  : '原因与下一步见上一条。面试照常进行，语音提问、文字回答、录音都不受影响。',
+              },
+            }))
+          }
           return false
         }
       }, [])
@@ -1885,12 +2060,22 @@ window.__ModuleLoader__.load({
        * @returns {Promise<void>}
        */
       const stop = useCallback(async () => {
+        mediaRegistry.hostActive = false
+        mediaRegistry.hostStop = undefined
         try {
           await apiPost('camera/stop', {})
         } catch {
           // 停不掉也不要紧——宿主重启时会释放摄像头。
         }
-        setState({ active: false, busy: false, error: undefined, recording: false })
+        if (mountedRef.current) {
+          setState(previous => ({
+            ...previous,
+            active: false,
+            busy: false,
+            error: undefined,
+            recording: false,
+          }))
+        }
       }, [])
 
       // Host 摄像头也登记到 registry：离开面试间时要能关掉它（设备是独占的）。
@@ -1909,17 +2094,19 @@ window.__ModuleLoader__.load({
         if (sessionId === '') return false
         try {
           await apiPost('camera/record/start', { sessionId })
-          setState(previous => ({ ...previous, recording: true }))
+          if (mountedRef.current) setState(previous => ({ ...previous, recording: true }))
           return true
         } catch (error) {
-          setState(previous => ({
-            ...previous,
-            error: {
-              kind: 'host-camera',
-              text: error instanceof Error ? error.message : String(error),
-              action: '录像开不了。画面本身不受影响，面试可以继续。',
-            },
-          }))
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              error: {
+                kind: 'host-camera',
+                text: error instanceof Error ? error.message : String(error),
+                action: '录像开不了。画面本身不受影响，面试可以继续。',
+              },
+            }))
+          }
           return false
         }
       }, [])
@@ -1933,28 +2120,31 @@ window.__ModuleLoader__.load({
       const stopRecording = useCallback(async sessionId => {
         try {
           const result = await apiPost('camera/record/stop', { sessionId })
-          setState(previous => ({ ...previous, recording: false }))
+          if (mountedRef.current) setState(previous => ({ ...previous, recording: false }))
           return result
         } catch (error) {
-          setState(previous => ({
-            ...previous,
-            recording: false,
-            error: {
-              kind: 'host-camera',
-              text: error instanceof Error ? error.message : String(error),
-              action: '录像收尾没成功。面试可以继续。',
-            },
-          }))
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              recording: false,
+              error: {
+                kind: 'host-camera',
+                text: error instanceof Error ? error.message : String(error),
+                action: '录像收尾没成功。面试可以继续。',
+              },
+            }))
+          }
           return undefined
         }
       }, [])
 
-      useEffect(() => () => {
-        // 组件卸载时把摄像头还回去——不然它会一直被独占着。
-        // **登记也要清掉**：不然「离开面试间」的确认弹窗会一直以为设备还开着。
-        mediaRegistry.hostActive = false
-        mediaRegistry.hostStop = undefined
-        apiPost('camera/stop', {}).catch(() => {})
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          // 卸载时不抢跑 camera/stop（避免赶在 stopRecording 前杀掉录制进程），
+          // 统一由 LiveView.leaveRuntime 先 stopRecording 再 await hostCamera.stop()。
+          mountedRef.current = false
+        }
       }, [])
 
       return { ...state, start, stop, startRecording, stopRecording }
@@ -2030,14 +2220,14 @@ window.__ModuleLoader__.load({
       const [state, setState] = useState({ recording: false, busy: false, error: undefined, bytes: 0 })
       const recorderRef = useRef(undefined)
       const nameRef = useRef('')
+      const activeSessionIdRef = useRef('')
       const queueRef = useRef(Promise.resolve())
       const bytesRef = useRef(0)
       const sessionRef = useRef(options.sessionId)
       sessionRef.current = options.sessionId
       const streamRef = useRef(options.stream)
       streamRef.current = options.stream
-      // 卸载时用：异步收尾不能依赖 props 的最新值。
-      const stoppedRef = useRef(true)
+      const mountedRef = useRef(true)
 
       /**
        * @param {MediaStream} [streamOverride] 刚申请到的流（`media.stream` 这一帧
@@ -2047,97 +2237,121 @@ window.__ModuleLoader__.load({
       const start = useCallback(async streamOverride => {
         if (recorderRef.current !== undefined) return true
         const stream = streamOverride ?? streamRef.current
-        const sessionId = sessionRef.current
+        const lockedSessionId = sessionRef.current
         if (stream === undefined || typeof MediaRecorder === 'undefined') {
           const reason = '这个环境不支持录制（没有 MediaRecorder）。'
-          setState({ recording: false, busy: false, error: reason, bytes: 0 })
+          if (mountedRef.current) setState({ recording: false, busy: false, error: reason, bytes: 0 })
           return reason
         }
-        if (typeof sessionId !== 'string' || sessionId === '') return '还没有选中的面试场次。'
-        setState(previous => ({ ...previous, busy: true, error: undefined }))
+        if (typeof lockedSessionId !== 'string' || lockedSessionId === '') return '还没有选中的面试场次。'
+        if (mountedRef.current) setState(previous => ({ ...previous, busy: true, error: undefined }))
         try {
           const hasVideo = typeof stream.getVideoTracks === 'function' && stream.getVideoTracks().length > 0
-          const begun = await apiPost(`sessions/${sessionId}/recording/start`, {
+          const begun = await apiPost(`sessions/${lockedSessionId}/recording/start`, {
             kind: hasVideo ? 'video' : 'audio',
             tag: 'interview',
           })
-          const name = String(begun?.name ?? '')
-          if (name === '') throw new Error('宿主没有返回录像文件名')
+          const lockedName = String(begun?.name ?? '')
+          if (lockedName === '') throw new Error('宿主没有返回录像文件名')
           const mimeType = pickMimeType(stream)
           const recorder = mimeType === undefined ? new MediaRecorder(stream) : new MediaRecorder(stream, { mimeType })
-          nameRef.current = name
+          nameRef.current = lockedName
+          activeSessionIdRef.current = lockedSessionId
           bytesRef.current = 0
           queueRef.current = Promise.resolve()
+          let chunkIndex = 0
+          let consecutiveFailures = 0
+          let headerLost = false
           recorder.ondataavailable = event => {
             if (event.data === undefined || event.data.size === 0) return
             const blob = event.data
+            const currentIndex = chunkIndex
+            chunkIndex += 1
             // **串行上传**：并行 append 会让块顺序错乱，WebM 直接播不出来。
             queueRef.current = queueRef.current
               .then(async () => {
                 const dataBase64 = await blobToBase64(blob)
-                const result = await apiPost(`sessions/${sessionId}/recording/chunk`, {
-                  name: nameRef.current,
+                const result = await apiPost(`sessions/${lockedSessionId}/recording/chunk`, {
+                  name: lockedName,
                   dataBase64,
                 })
                 bytesRef.current += Number(result?.bytes ?? 0)
+                consecutiveFailures = 0
+                if (!headerLost && mountedRef.current) {
+                  setState(previous => (previous.error === undefined ? previous : { ...previous, error: undefined }))
+                }
               })
-              .catch(() => { /* 丢一块不致命：后面继续传，文件仍可播 */ })
+              .catch(chunkError => {
+                consecutiveFailures += 1
+                if (currentIndex === 0) headerLost = true
+                // 第 0 块携带 WebM EBML 容器头（丢了整份录像不可解码）；连续失败同样必须立即告知用户。
+                if ((currentIndex === 0 || consecutiveFailures >= 2) && mountedRef.current) {
+                  const detail = chunkError instanceof Error ? chunkError.message : String(chunkError)
+                  const reason = currentIndex === 0
+                    ? `首块写入失败（录像头丢失）：${detail}`
+                    : `连续 ${consecutiveFailures} 块上传失败：${detail}`
+                  setState(previous => ({ ...previous, error: reason }))
+                }
+              })
           }
           recorder.start(5000)
           recorderRef.current = recorder
-          stoppedRef.current = false
-          setState({ recording: true, busy: false, error: undefined, bytes: 0 })
+          if (mountedRef.current) setState({ recording: true, busy: false, error: undefined, bytes: 0 })
           return true
         } catch (error) {
           const reason = error instanceof Error ? error.message : String(error)
-          setState({ recording: false, busy: false, error: reason, bytes: 0 })
+          if (mountedRef.current) setState({ recording: false, busy: false, error: reason, bytes: 0 })
           return reason
         }
       }, [])
 
       /**
-       * 收尾：等最后一块落盘，回 `{ name, bytes }`。
-       * @returns {Promise<{name: string, bytes: number}|undefined>}
+       * 收尾：使用 start() 锁定的 sessionId 与文件名，等最后一块落盘后回 `{ name, bytes }`。
+       * @returns {Promise<{name: string, bytes: number, empty?: boolean}|undefined>}
        */
       const stop = useCallback(async () => {
         const recorder = recorderRef.current
         if (recorder === undefined) return undefined
-        stoppedRef.current = true
-        // 先让 MediaRecorder 吐出最后一块（在 Promise 执行器里同步调用 stop）。
-        await new Promise(resolve => {
-          recorder.onstop = () => resolve(undefined)
-          try { recorder.stop() } catch { resolve(undefined) }
-        })
         recorderRef.current = undefined
-        await queueRef.current
-        const name = nameRef.current
-        const sessionId = sessionRef.current
+        const lockedName = nameRef.current
+        const lockedSessionId = activeSessionIdRef.current
         nameRef.current = ''
-        if (typeof sessionId !== 'string' || sessionId === '' || name === '') {
-          setState({ recording: false, busy: false, error: undefined, bytes: bytesRef.current })
+        activeSessionIdRef.current = ''
+        // 先让 MediaRecorder 在流仍存活时吐出最后一块（在 Promise 执行器里同步调用 stop）。
+        if (recorder.state !== 'inactive') {
+          await new Promise(resolve => {
+            recorder.onstop = () => resolve(undefined)
+            try { recorder.stop() } catch { resolve(undefined) }
+          })
+        }
+        await queueRef.current
+        if (typeof lockedSessionId !== 'string' || lockedSessionId === '' || lockedName === '') {
+          if (mountedRef.current) setState({ recording: false, busy: false, error: undefined, bytes: bytesRef.current })
           return undefined
         }
         try {
-          const result = await apiPost(`sessions/${sessionId}/recording/finish`, { name })
+          const result = await apiPost(`sessions/${lockedSessionId}/recording/finish`, { name: lockedName })
           const bytes = Number(result?.bytes ?? bytesRef.current)
-          setState({ recording: false, busy: false, error: undefined, bytes })
-          return { name, bytes, empty: bytes === 0 }
+          if (mountedRef.current) setState({ recording: false, busy: false, error: undefined, bytes })
+          return { name: lockedName, bytes, empty: bytes === 0 }
         } catch (error) {
-          setState(previous => ({
-            ...previous,
-            recording: false,
-            busy: false,
-            error: error instanceof Error ? error.message : String(error),
-          }))
-          return { name, bytes: bytesRef.current }
+          if (mountedRef.current) {
+            setState(previous => ({
+              ...previous,
+              recording: false,
+              busy: false,
+              error: error instanceof Error ? error.message : String(error),
+            }))
+          }
+          return { name: lockedName, bytes: bytesRef.current }
         }
       }, [])
 
-      useEffect(() => () => {
-        // 卸载：能停就停（上传的块已经落盘，收尾请求来不及也没关系）。
-        const recorder = recorderRef.current
-        if (recorder !== undefined && !stoppedRef.current) {
-          try { recorder.stop() } catch { /* 已停 */ }
+      useEffect(() => {
+        mountedRef.current = true
+        return () => {
+          // 移除无序卸载抢停，统一由 LiveView.leaveRuntime 按顺序等待尾块上传并调 finish。
+          mountedRef.current = false
         }
       }, [])
 
@@ -2265,13 +2479,100 @@ window.__ModuleLoader__.load({
       return new Blob([bytes], { type: mimeType || 'audio/mpeg' })
     }
 
-    /** 按句切分，浏览器音色逐句播报会更自然。 */
+    /**
+     * 按句切分，供逐句流水播报与浏览器音色分段使用。
+     *
+     * 先保留 `\n` 按句末标点串（`[。！？!?；;…]+`、`\n+` 以及英文句号
+     * `(?<=[A-Za-z0-9)"'])\.(?=\s+[A-Z\u4e00-\u9fff])`）切分，同时避开行内反引号与
+     * 括号/HTML 实体内的代码分号，最后规整空白并过滤纯标点无文字碎片。
+     */
     function splitSentences(text) {
-      return String(text)
-        .replace(/\s+/g, ' ')
-        .split(/(?<=[。！？!?；;…\n])/)
-        .map(item => item.trim())
-        .filter(item => item !== '')
+      const raw = String(text ?? '').replace(/\r\n?/g, '\n')
+      if (raw.trim() === '') return []
+      const lines = raw.split(/\n+/)
+      const out = []
+      const END_PUNCT = /[。！？!?；…]/
+      const CLOSERS = /[”’"'）)\]}》】]/
+      const HAS_CONTENT = /[A-Za-z0-9\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim()
+        if (line === '') continue
+        const backtickCount = (line.match(/`/g) ?? []).length
+        const trackBackticks = backtickCount >= 2 && backtickCount % 2 === 0
+        let inCode = false
+        let parenDepth = 0
+        let braceDepth = 0
+        let start = 0
+        let index = 0
+
+        while (index < line.length) {
+          const ch = line[index]
+          if (trackBackticks && ch === '`') {
+            inCode = !inCode
+            index += 1
+            continue
+          }
+          if (!inCode) {
+            if (ch === '(') parenDepth += 1
+            else if (ch === ')' && parenDepth > 0) parenDepth -= 1
+            else if (ch === '{') braceDepth += 1
+            else if (ch === '}' && braceDepth > 0) braceDepth -= 1
+
+            if (END_PUNCT.test(ch) && !(ch === '!' && line[index + 1] === '=')) {
+              index += 1
+              while (index < line.length && (END_PUNCT.test(line[index]) || line[index] === ';')) index += 1
+              while (index < line.length && CLOSERS.test(line[index])) index += 1
+              out.push(line.slice(start, index))
+              start = index
+              continue
+            }
+
+            if (ch === ';' && parenDepth === 0 && braceDepth === 0) {
+              const before = line.slice(Math.max(0, index - 10), index)
+              const isEntity = /&[A-Za-z0-9#]+$/.test(before)
+              const next = line[index + 1]
+              if (!isEntity && (next === undefined || /[\s\u4e00-\u9fff]/.test(next))) {
+                index += 1
+                while (index < line.length && line[index] === ';') index += 1
+                while (index < line.length && CLOSERS.test(line[index])) index += 1
+                out.push(line.slice(start, index))
+                start = index
+                continue
+              }
+            }
+
+            if (ch === '.') {
+              if (line[index + 1] === '.' && line[index + 2] === '.') {
+                let end = index + 3
+                while (end < line.length && line[end] === '.') end += 1
+                if (end >= line.length || /^\s+[A-Z\u4e00-\u9fff]/.test(line.slice(end))) {
+                  index = end
+                  while (index < line.length && CLOSERS.test(line[index])) index += 1
+                  out.push(line.slice(start, index))
+                  start = index
+                  continue
+                }
+              } else if (
+                index > 0
+                && /[A-Za-z0-9)"']/.test(line[index - 1])
+                && /^\s+[A-Z\u4e00-\u9fff]/.test(line.slice(index + 1))
+              ) {
+                index += 1
+                out.push(line.slice(start, index))
+                start = index
+                continue
+              }
+            }
+          }
+          index += 1
+        }
+        if (start < line.length) out.push(line.slice(start))
+      }
+
+      return out
+        .map(item => item.replace(/\s+/g, ' ').trim())
+        .filter(item => item !== '' && HAS_CONTENT.test(item))
     }
 
     /** 按名称挑一个尽量不"机器"的中文音色。 */
@@ -2331,12 +2632,19 @@ window.__ModuleLoader__.load({
     let audioUnlocked = false
     function unlockAudio() {
       if (audioUnlocked || typeof window === 'undefined') return
-      audioUnlocked = true
       try {
         // 共用同一个上下文：解锁掉的那一个，就是之后量音量用的那一个。
+        // 仅在 context.state === 'running' 后才置成功标记，避免无手势早调导致永久放弃重试。
         const context = audioGraphContext()
         if (context !== undefined) {
-          context.resume?.()
+          const markIfRunning = () => {
+            if (context.state === 'running') audioUnlocked = true
+          }
+          if (context.state === 'running') {
+            audioUnlocked = true
+          } else if (typeof context.resume === 'function') {
+            Promise.resolve(context.resume()).then(markIfRunning).catch(() => {})
+          }
           const oscillator = context.createOscillator()
           const gain = context.createGain()
           gain.gain.value = 0
@@ -2344,53 +2652,55 @@ window.__ModuleLoader__.load({
           gain.connect(context.destination)
           oscillator.start()
           oscillator.stop(context.currentTime + 0.01)
+          markIfRunning()
         }
       } catch {
-        // 解锁失败不影响功能：播放时会再试一次，失败就回落浏览器音色。
+        // 解锁失败不置成功标记：下次用户手势继续尝试。
       }
     }
 
     /**
      * 语音播报：**服务端模型优先，浏览器音色兜底**。
      *
-     * 三条纪律：
-     *  1. 同一句话只合成一次（按 文本+语速 缓存，容量封顶，不常驻大对象）；
-     *  2. 服务端不可用/被拦播放 → 静默回落浏览器音色，**但要说明原因**；
-     *  3. 失败不是错误状态：面试继续，问题本来就以文字显示。
-     *
      * @param {object|undefined} status `GET /voice` 的 tts 段
      * @param {object|undefined} config 面板配置
      */
     function useSpeech(status, config) {
       const [speaking, setSpeaking] = useState(false)
+      const [loading, setLoading] = useState(false)
       const [notice, setNotice] = useState(undefined)
       const cacheRef = useRef(new Map())
       const audioRef = useRef(undefined)
       /** 每次新的朗读 +1；旧的请求回来时看到代际不对就丢弃。 */
       const generationRef = useRef(0)
+      /** 持有活跃的 SpeechSynthesisUtterance 引用，防止 Chromium GC 提前回收导致 onend 丢失。 */
+      const utterancesRef = useRef([])
+      /** 跟踪当前未回收的 blob: ObjectURL，stop/回落时全量回收防泄漏。 */
+      const activeUrlsRef = useRef(new Set())
+      /** 悬挂中的单句播放 Promise 结算器，stop() 时主动唤醒防止协程悬挂。 */
+      const pendingResolveRef = useRef(undefined)
 
-      // ── 播报音量通道（给口型用）───────────────────────────────────────
-      //
-      // **为什么不放 state。** 口型每帧都在变；放进 useState 就是每帧重渲染整个
-      // 面板，直接踩穿 AGENTS §11 的红线（「空闲轮询引发的重渲染 = 0 次」）。
-      // 所以：值只活在 ref 里，读取函数用 useCallback 固定身份，形象层的 rAF
-      // 循环直接读——全程不触发任何 React 更新。
-      //
-      // 两条硬约束（错了不报错，只是「没声音」，最难查）：
-      //   1. `createMediaElementSource` 对同一个元素**只能调一次**；
-      //   2. 接管之后**必须**再接回 `destination`，否则声音直接消失。
       const levelRef = useRef(0)
       const analyserRef = useRef(undefined)
 
-      /** 把播报用的 `<audio>` 接进音频图，用来量音量。失败返回 undefined（降级无口型）。 */
-      const attachAnalyser = useCallback(audio => {
-        if (analyserRef.current !== undefined) return analyserRef.current
+      useEffect(() => {
+        cacheRef.current.clear()
+      }, [status?.provider, status?.model, status?.voice])
+
+      /** 把播报用的 `<audio>` 接进音频图，且每次播放前确保 suspended 的上下文被唤醒。 */
+      const attachAnalyser = useCallback(async audio => {
         const context = audioGraphContext()
         if (context === undefined) return undefined
-        // 上下文必须已经在跑（= 用户手势后 unlockAudio 建的那一个）。
-        // 不 running 就**不接**：接了却没跑，面试官会没有声音。
+        if (context.state === 'suspended') {
+          try { await context.resume() } catch { /* 唤醒失败则不接管或保持现状 */ }
+        }
+        if (analyserRef.current !== undefined) {
+          if (analyserRef.current.context.state === 'suspended') {
+            try { await analyserRef.current.context.resume() } catch { /* ignore */ }
+          }
+          return analyserRef.current
+        }
         if (context.state !== 'running') {
-          try { void context.resume() } catch { /* 还是静音，那就放弃口型 */ }
           return undefined
         }
         try {
@@ -2404,17 +2714,12 @@ window.__ModuleLoader__.load({
           analyserRef.current = { context, source, analyser, buffer: new Float32Array(analyser.fftSize) }
           return analyserRef.current
         } catch {
-          // 同一个元素只能接一次：第二次调用抛错 → 放弃分析，播放照旧。
           return undefined
         }
       }, [])
 
       /**
        * 当前播报音量 0..1。**恒定身份**，调用方可以直接放进 rAF 循环。
-       *
-       * 口径：与 ASR 侧同一条静音线（0.012），但**满刻度更宽**（0.18 而不是
-       * 0.08）—— 口型要的是"张合有层次"，不是"过阈值就是 1"。平方根做感知
-       * 校正：小声也要看得见嘴动。
        */
       const readLevel = useCallback(() => {
         const entry = analyserRef.current
@@ -2434,27 +2739,59 @@ window.__ModuleLoader__.load({
         levelRef.current = 0
       }, [])
 
+      const revokeOneUrl = useCallback(url => {
+        if (typeof url !== 'string' || !url.startsWith('blob:')) return
+        activeUrlsRef.current.delete(url)
+        try { URL.revokeObjectURL(url) } catch { /* 已回收 */ }
+      }, [])
+
+      const revokeAllUrls = useCallback(parts => {
+        if (Array.isArray(parts)) {
+          for (let index = 0; index < parts.length; index += 1) {
+            const url = parts[index]
+            if (typeof url === 'string') {
+              parts[index] = null
+              revokeOneUrl(url)
+            }
+          }
+        }
+        for (const url of [...activeUrlsRef.current]) {
+          revokeOneUrl(url)
+        }
+        activeUrlsRef.current.clear()
+      }, [revokeOneUrl])
+
       const stop = useCallback(() => {
         generationRef.current += 1
         quieten()
+        revokeAllUrls()
+        const settle = pendingResolveRef.current
+        pendingResolveRef.current = undefined
+        if (typeof settle === 'function') {
+          try { settle() } catch { /* ignore */ }
+        }
         const audio = audioRef.current
         if (audio !== undefined) {
+          audio.onended = null
+          audio.onerror = null
           try {
             audio.pause()
             audio.currentTime = 0
           } catch { /* 已经停了 */ }
         }
+        utterancesRef.current = []
         if (typeof window !== 'undefined' && window.speechSynthesis !== undefined) {
           try { window.speechSynthesis.cancel() } catch { /* 没有在播 */ }
         }
+        setLoading(false)
         setSpeaking(false)
-      }, [quieten])
+      }, [quieten, revokeAllUrls])
 
       useEffect(() => () => stop(), [stop])
 
       /** 取一句的音频（命中缓存就不请求）；失败返回 undefined。 */
       const fetchClip = useCallback(async (sentence, rate) => {
-        const key = `${rate}|${sentence}`
+        const key = `${status?.provider}|${config?.ttsModel}|${config?.ttsVoice}|${config?.ttsStyle}|${config?.ttsFormat}|${rate}|${sentence}`
         const cached = cacheRef.current.get(key)
         if (cached !== undefined) return cached
         try {
@@ -2471,42 +2808,98 @@ window.__ModuleLoader__.load({
           setNotice(`模型播报失败：${failure instanceof Error ? failure.message : String(failure)}`)
         }
         return undefined
-      }, [])
+      }, [status?.provider, config?.ttsModel, config?.ttsVoice, config?.ttsStyle, config?.ttsFormat])
 
-      /** 浏览器音色（最后一步）：中文优先、按名称挑最自然的。 */
+      /** 浏览器音色整段兜底：utterances 存入 ref 防 GC，仅在最后一句结束或报错取消时才解除 speaking。 */
       const speakBrowser = useCallback((text, rate) => {
-        if (typeof window === 'undefined' || window.speechSynthesis === undefined) return false
-        // 系统音色进不了音频图 → 这一段没有口型，音量通道归零。
+        if (typeof window === 'undefined' || window.speechSynthesis === undefined) {
+          setLoading(false)
+          setSpeaking(false)
+          return false
+        }
         quieten()
+        setLoading(false)
         const sentences = splitSentences(text)
-        if (sentences.length === 0) return false
+        if (sentences.length === 0) {
+          setSpeaking(false)
+          return false
+        }
+        const gen = generationRef.current
         try {
           window.speechSynthesis.cancel()
         } catch { /* 没有在播 */ }
         const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
-        for (const sentence of sentences) {
+        const utterances = sentences.map((sentence, index) => {
           const utterance = new window.SpeechSynthesisUtterance(sentence)
           utterance.lang = 'zh-CN'
           utterance.rate = rate
           if (voice !== undefined) utterance.voice = voice
-          utterance.onend = () => setSpeaking(false)
-          utterance.onerror = () => setSpeaking(false)
+          const isLast = index === sentences.length - 1
+          utterance.onend = () => {
+            if (gen !== generationRef.current) return
+            if (isLast) {
+              utterancesRef.current = []
+              setSpeaking(false)
+            }
+          }
+          utterance.onerror = () => {
+            if (gen !== generationRef.current) return
+            utterancesRef.current = []
+            try { window.speechSynthesis.cancel() } catch { /* ignore */ }
+            setSpeaking(false)
+          }
+          return utterance
+        })
+        utterancesRef.current = utterances
+        setSpeaking(true)
+        for (const utterance of utterances) {
           window.speechSynthesis.speak(utterance)
         }
-        setSpeaking(true)
         return true
       }, [quieten])
 
+      /** 云端首句已播出后，中间某单句合成或解码失败时的单句浏览器音色兜底（不改整队 speaking 生命周期）。 */
+      const speakBrowserSingle = useCallback((sentence, rate) => {
+        if (typeof window === 'undefined' || window.speechSynthesis === undefined) return Promise.resolve(false)
+        const text = String(sentence ?? '').trim()
+        if (text === '') return Promise.resolve(false)
+        quieten()
+        const gen = generationRef.current
+        return new Promise(resolve => {
+          let settled = false
+          let safetyTimer
+          const finish = ok => {
+            if (settled) return
+            settled = true
+            if (safetyTimer !== undefined) clearTimeout(safetyTimer)
+            if (pendingResolveRef.current === cancelSingle) pendingResolveRef.current = undefined
+            if (gen === generationRef.current) utterancesRef.current = []
+            resolve(ok)
+          }
+          const cancelSingle = () => finish(false)
+          pendingResolveRef.current = cancelSingle
+          try {
+            window.speechSynthesis.cancel()
+          } catch { /* ignore */ }
+          const voice = pickBrowserVoice(window.speechSynthesis.getVoices?.() ?? [])
+          const utterance = new window.SpeechSynthesisUtterance(text)
+          utterance.lang = 'zh-CN'
+          utterance.rate = rate
+          if (voice !== undefined) utterance.voice = voice
+          utterance.onend = () => finish(true)
+          utterance.onerror = () => finish(false)
+          utterancesRef.current = [utterance]
+          safetyTimer = setTimeout(() => finish(false), Math.max(8000, text.length * 600))
+          try {
+            window.speechSynthesis.speak(utterance)
+          } catch {
+            finish(false)
+          }
+        })
+      }, [quieten])
+
       /**
-       * 播报：**逐句流水线**。
-       *
-       * **为什么按句流水。** 整段合成要等所有句子都合成完才出声；而面谈里
-       * 「面试官什么时候开口」几乎等于「这像不像真的」。按句拆开后，第一句
-       * 一到就播，后面的句子在播放期间继续合成——首音延迟从「整段」降到
-       * 「一句」。
-       *
-       * 注意：这是**请求级流水**，不是音频流式；真正的 SSE/流式要等 provider
-       * 支持（MiMo 的 stream 是"整段音频出流式文字/音频"，不是麦克风实时）。
+       * 播报：**受控并发（≤2 句预取）的逐句流水线**。
        */
       const speak = useCallback(async (text, options = {}) => {
         const line = String(text ?? '').trim()
@@ -2519,70 +2912,119 @@ window.__ModuleLoader__.load({
 
         const sentences = splitSentences(line)
         const chunks = sentences.length === 0 ? [line] : sentences
-        /** 按句序存放 objectURL；undefined = 还没好，null = 这句失败。 */
+        /** 按句序存放 objectURL；undefined = 还没好，null = 这句合成失败。 */
         const parts = new Array(chunks.length)
         const audio = audioRef.current ?? (audioRef.current = new Audio())
-        // 接一次就够（同一个元素只能接一次）；接不上就只是没有口型。
-        attachAnalyser(audio)
+        setLoading(true)
         let cursor = 0
         let pumping = false
 
         const pump = async () => {
           if (pumping) return
           pumping = true
-          while (generation === generationRef.current) {
-            const part = parts[cursor]
-            if (part === undefined) break
-            cursor += 1
-            if (part === null) continue
-            setSpeaking(true)
-            audio.src = part
-            try {
-              await audio.play()
-            } catch {
-              // 播放被拦：把整段交给浏览器音色，并说明原因。
-              if (generation === generationRef.current) {
-                setNotice('浏览器拦下了自动播放，已改用系统音色。')
-                speakBrowser(line, rate)
+          try {
+            while (generation === generationRef.current && cursor < chunks.length) {
+              const part = parts[cursor]
+              if (part === undefined) break
+              const sentence = chunks[cursor]
+              parts[cursor] = null
+              cursor += 1
+              setLoading(false)
+              setSpeaking(true)
+              if (part === null) {
+                await speakBrowserSingle(sentence, rate)
+                continue
               }
-              pumping = false
-              return
+              await attachAnalyser(audio)
+              if (generation !== generationRef.current) {
+                revokeOneUrl(part)
+                break
+              }
+              audio.src = part
+              let playBlocked = false
+              try {
+                await audio.play()
+              } catch {
+                playBlocked = true
+              }
+              if (playBlocked) {
+                revokeOneUrl(part)
+                if (generation === generationRef.current) {
+                  const remainingText = chunks.slice(cursor - 1).join(' ')
+                  generationRef.current += 1
+                  revokeAllUrls(parts)
+                  setNotice('浏览器拦下了自动播放，已改用系统音色。')
+                  speakBrowser(remainingText, rate)
+                }
+                return
+              }
+              const decodeFailed = await new Promise(resolve => {
+                let done = false
+                const finish = failed => {
+                  if (done) return
+                  done = true
+                  audio.onended = null
+                  audio.onerror = null
+                  if (pendingResolveRef.current === cancelAudio) pendingResolveRef.current = undefined
+                  resolve(failed)
+                }
+                const cancelAudio = () => finish(false)
+                pendingResolveRef.current = cancelAudio
+                audio.onended = () => finish(false)
+                audio.onerror = () => finish(true)
+              })
+              revokeOneUrl(part)
+              if (decodeFailed && generation === generationRef.current) {
+                setNotice('音频解码失败，这一句已改用浏览器音色播报。')
+                await speakBrowserSingle(sentence, rate)
+              }
             }
-            await new Promise(resolve => {
-              audio.onended = resolve
-              audio.onerror = resolve
-            })
-            try { URL.revokeObjectURL(part) } catch { /* 已回收 */ }
+          } finally {
+            pumping = false
           }
-          pumping = false
           if (generation === generationRef.current && cursor >= chunks.length) {
-            // 播完立刻闭嘴：口型读的是音量，残余包络会让嘴继续动一下。
             quieten()
+            setLoading(false)
             setSpeaking(false)
           }
         }
 
-        for (let index = 0; index < chunks.length; index += 1) {
-          const sentence = chunks[index]
-          void fetchClip(sentence, rate).then(clip => {
+        let nextFetchIndex = 0
+        const prefetchWorker = async () => {
+          while (generation === generationRef.current) {
+            const index = nextFetchIndex
+            if (index >= chunks.length) return
+            nextFetchIndex += 1
+            const clip = await fetchClip(chunks[index], rate)
             if (generation !== generationRef.current) return
             if (clip === undefined) {
               parts[index] = null
-              // 第一句就没有音频：整段回落浏览器音色，别让用户干等。
-              if (index === 0) speakBrowser(line, rate)
+              // 首句失败回落 speakBrowser 前：先递增 generationRef 并回收已生成的 ObjectURL，彻底杜绝双音齐唱！
+              if (index === 0) {
+                generationRef.current += 1
+                revokeAllUrls(parts)
+                setLoading(false)
+                speakBrowser(line, rate)
+                return
+              }
               void pump()
-              return
+              continue
             }
-            parts[index] = URL.createObjectURL(base64ToBlob(clip.base64, clip.mimeType))
+            const url = URL.createObjectURL(base64ToBlob(clip.base64, clip.mimeType))
+            activeUrlsRef.current.add(url)
+            parts[index] = url
             void pump()
-          })
+          }
+        }
+
+        const concurrency = Math.min(2, chunks.length)
+        for (let worker = 0; worker < concurrency; worker += 1) {
+          void prefetchWorker()
         }
         return true
-      }, [status?.mode, config?.ttsRate, fetchClip, speakBrowser, stop, attachAnalyser, quieten])
+      }, [status?.mode, config?.ttsRate, fetchClip, speakBrowser, speakBrowserSingle, stop, attachAnalyser, quieten, revokeOneUrl, revokeAllUrls])
 
-      // 浏览器音色兜底：`speechSynthesis` 的输出**进不了音频图**（拿不到波形），
-      // 所以这条路径没有口型——只可能有说话姿态。如实降级，不假装同步。
-      return { speak, stop, speaking, notice, readLevel, supported: typeof window !== 'undefined' }
+      return { speak, stop, speaking, loading, notice, readLevel, supported: typeof window !== 'undefined' }
     }
 
     /**
@@ -2637,24 +3079,29 @@ window.__ModuleLoader__.load({
       return merged
     }
 
-    /** 线性重采样到 16 kHz（宿主与端点都要求 16 kHz 单声道 WAV）。 */
+    /** 抗混叠重采样到 16 kHz（盒式均值低通 + 线性插值，宿主与端点都要求 16 kHz 单声道 WAV）。 */
     function resampleTo16k(samples, sampleRate) {
-      if (sampleRate === 16000 || samples.length === 0) return samples
-      const ratio = sampleRate / 16000
-      const length = Math.max(1, Math.floor(samples.length / ratio))
-      const output = new Float32Array(length)
-      for (let index = 0; index < length; index += 1) {
-        const source = Math.min(samples.length - 1, Math.floor(index * ratio))
-        output[index] = samples[source]
-      }
-      return output
+      return resampleFloat32(samples, sampleRate, 16000)
+    }
+
+    /** 清空 VAD 分段缓冲区中的扬声器回声尾巴与跨轮停顿基线。 */
+    function purgeAsrEchoState(state) {
+      state.chunks = []
+      state.speech = false
+      state.speechMs = 0
+      state.silenceMs = 0
+      state.pendingGapMs = 0
+      state.lastEndAt = undefined
+      state.energySum = 0
+      state.energySq = 0
+      state.energyCount = 0
     }
 
     /**
      * 麦克风分段识别。
      *
      * @param {(text: string, meta: {mode: string}) => void} onText
-     * @param {{language?: string}} [options]
+     * @param {{language?: string, stream?: MediaStream, sessionId?: string, turnEnd?: object}} [options]
      */
     function useSegmentAsr(onText, options = {}) {
       const language = options.language ?? 'zh'
@@ -2664,35 +3111,57 @@ window.__ModuleLoader__.load({
       /** 上一段的「音频秒数 / 推理秒数」：准实时够不够，看这个数字。 */
       const [timing, setTiming] = useState(undefined)
       const sessionRef = useRef(undefined)
+      const startingRef = useRef(false)
+      const startEpochRef = useRef(0)
       const onTextRef = useRef(onText)
       onTextRef.current = onText
-      // 话轮判定配置与回调走 ref：音频帧回调（每 ~256ms 一次）读最新值，
-      // 不进 useCallback 依赖——否则每次渲染都会重建整条音频管线。
       const turnOptionsRef = useRef(options)
       turnOptionsRef.current = options
       /** `pending` 的 ref 镜像：帧回调里要同步读，state 读不到最新值。 */
       const pendingRef = useRef(0)
+      /** 转写严格保序队列：按切段分配递增 seq，严格按 seq 顺序触发 onTextRef 上屏。 */
+      const orderRef = useRef({ nextSeq: 0, commitSeq: 0, ready: new Map() })
 
       const supported = typeof window !== 'undefined'
         && typeof navigator !== 'undefined'
         && navigator.mediaDevices !== undefined
         && (window.AudioContext ?? window.webkitAudioContext) !== undefined
 
+      // 当 echoGuard 从 true 切为 false（面试官刚念完问题进入 listening）时，
+      // 立即丢弃 state.chunks 中残留的扬声器回声尾巴并重置 state.speech / state.lastEndAt！
+      const echoGuardNow = options?.turnEnd?.echoGuard === true
+      const prevEchoGuardRef = useRef(echoGuardNow)
+      useEffect(() => {
+        if (prevEchoGuardRef.current === true && !echoGuardNow) {
+          const current = sessionRef.current
+          if (current !== undefined) {
+            purgeAsrEchoState(current.state)
+            current.state.wasEchoGuard = false
+          }
+        }
+        prevEchoGuardRef.current = echoGuardNow
+      }, [echoGuardNow])
+
       /**
-       * 转写一段；失败只记原因，不打断面试。
-       *
-       * 同时把这一段的**语流原始测量**（说话/静音/段前停顿/能量波动）交给
-       * 调用方——它随这一轮回答一起上报，Host 端算指标。
+       * 转写一段；按切段序号严格保序上屏，失败只记原因且不阻塞后续段出队。
        */
       const flush = useCallback(async (samples, sampleRate, stats) => {
+        const seq = orderRef.current.nextSeq
+        orderRef.current.nextSeq += 1
+        const capturedSessionId = turnOptionsRef.current?.sessionId
         const wav = encodeWav(resampleTo16k(samples, sampleRate), 16000)
         const dataBase64 = bufferToBase64(wav)
         pendingRef.current += 1
         setPending(count => count + 1)
+        let entry = null
         try {
           const result = await apiPost('asr/transcribe', { dataBase64, mimeType: 'audio/wav', language })
           if (result?.ok === true && typeof result.text === 'string' && result.text.trim() !== '') {
-            onTextRef.current?.(result.text.trim(), { mode: result.mode ?? 'server', segment: stats })
+            entry = {
+              text: result.text.trim(),
+              meta: { mode: result.mode ?? 'server', segment: stats },
+              sessionId: capturedSessionId,
+            }
             if (result.timing !== undefined) setTiming(result.timing)
             setError(undefined)
           } else if (result?.ok !== true) {
@@ -2701,6 +3170,20 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           setError(`识别请求失败：${failure instanceof Error ? failure.message : String(failure)}`)
         } finally {
+          const order = orderRef.current
+          order.ready.set(seq, entry)
+          while (order.ready.has(order.commitSeq)) {
+            const committed = order.ready.get(order.commitSeq)
+            order.ready.delete(order.commitSeq)
+            order.commitSeq += 1
+            if (
+              committed !== null
+              && committed !== undefined
+              && committed.sessionId === turnOptionsRef.current?.sessionId
+            ) {
+              onTextRef.current?.(committed.text, committed.meta)
+            }
+          }
           pendingRef.current = Math.max(0, pendingRef.current - 1)
           setPending(count => Math.max(0, count - 1))
         }
@@ -2723,6 +3206,9 @@ window.__ModuleLoader__.load({
       }
 
       const stop = useCallback(() => {
+        // 递增 startEpochRef 以取消仍在等待 getUserMedia 的并发 start()。
+        startEpochRef.current += 1
+        startingRef.current = false
         const session = sessionRef.current
         if (session === undefined) {
           setActive(false)
@@ -2731,33 +3217,61 @@ window.__ModuleLoader__.load({
         try { session.processor.disconnect() } catch { /* 已断开 */ }
         try { session.source.disconnect() } catch { /* 已断开 */ }
         try { session.sink.disconnect() } catch { /* 已断开 */ }
-        try { session.stream.getTracks().forEach(track => track.stop()) } catch { /* 已停止 */ }
+        if (session.ownsStream) {
+          try { session.stream.getTracks().forEach(track => track.stop()) } catch { /* 已停止 */ }
+          mediaRegistry.streams.delete(session.stream)
+        }
         const rate = session.context.sampleRate
         try { session.context.close() } catch { /* 已关闭 */ }
-        // 停止时把最后一段说完的话也送去转写，不丢尾句。
-        if (session.state.chunks.length > 0) {
+        // 停止时仅在非 echoGuard 期间把最后一段说完的话送去转写，不丢尾句且不漏回声。
+        const echoGuard = session.state.wasEchoGuard === true || turnOptionsRef.current?.turnEnd?.echoGuard === true
+        if (!echoGuard && session.state.chunks.length > 0) {
           const tail = mergeChunks(session.state.chunks)
           session.state.chunks = []
           if ((tail.length / rate) * 1000 >= ASR_MIN_SEGMENT_MS) void flush(tail, rate, statsOf(session.state))
+        } else {
+          session.state.chunks = []
         }
         sessionRef.current = undefined
         setActive(false)
       }, [flush])
 
-      const start = useCallback(async () => {
-        if (sessionRef.current !== undefined) return false
+      const start = useCallback(async externalStream => {
+        if (sessionRef.current !== undefined || startingRef.current) return false
         if (!supported) {
           setError('这个环境没有麦克风或 Web Audio，识别不可用。请用键盘输入——面试照常进行。')
           return false
         }
+        const epoch = ++startEpochRef.current
+        startingRef.current = true
+        let acquiredOwnStream
         try {
-          // **回声消除必须开。** 面试官是外放的：他的声音从扬声器出来会被
-          // 麦克风收进去，RMS 判定"有人在说话"，然后被转写成候选人的回答。
-          // 摄像头那条路早就开了（50-hooks.js），这里以前漏了——装上虚拟面试官
-          // 之后这条缝会被放大（每轮都在说、还更响）。与摄像头路径对齐。
-          const stream = await navigator.mediaDevices.getUserMedia({
-            audio: { echoCancellation: true, noiseSuppression: true },
-          })
+          const candidateStream = (typeof MediaStream !== 'undefined' && externalStream instanceof MediaStream)
+            ? externalStream
+            : turnOptionsRef.current?.stream
+          const hasLiveExternalAudio = candidateStream !== undefined
+            && typeof candidateStream.getAudioTracks === 'function'
+            && candidateStream.getAudioTracks().some(track => track.readyState === 'live')
+
+          let stream
+          let ownsStream = false
+          if (hasLiveExternalAudio) {
+            stream = candidateStream
+          } else {
+            // 无外部已登记流时自行申请，并立即登记进 mediaRegistry 支持离开守卫与并发/卸载取消释放。
+            stream = await navigator.mediaDevices.getUserMedia({
+              audio: { echoCancellation: true, noiseSuppression: true },
+            })
+            ownsStream = true
+            acquiredOwnStream = stream
+            mediaRegistry.streams.add(stream)
+            if (epoch !== startEpochRef.current) {
+              try { stream.getTracks().forEach(track => track.stop()) } catch { /* ignore */ }
+              mediaRegistry.streams.delete(stream)
+              return false
+            }
+          }
+
           const Ctor = window.AudioContext ?? window.webkitAudioContext
           let context
           try {
@@ -2774,13 +3288,14 @@ window.__ModuleLoader__.load({
             chunks: [], speech: false,
             speechMs: 0, silenceMs: 0, pendingGapMs: 0, lastEndAt: undefined,
             energySum: 0, energySq: 0, energyCount: 0,
+            wasEchoGuard: turnOptionsRef.current?.turnEnd?.echoGuard === true,
             // ── 话轮结束判定（第二层静音，与分段共用这条帧时间线）──
-            lastVoiceAt: 0,        // 最近一个「有声帧」的时刻（全局，不分窗口）
-            armed: false,          // 上一个武装窗口（false→true 沿=窗口开启）
-            armedAt: 0,            // 本次窗口开启时刻
-            voiceNow: false,       // 窗口内的有声/无声沿检测
-            sawVoice: false,       // 本次窗口内开过口（没开过口≠答完）
-            turnEndFired: false,   // 本次窗口已判定过答完（一次回答只判一次）
+            lastVoiceAt: 0,
+            armed: false,
+            armedAt: 0,
+            voiceNow: false,
+            sawVoice: false,
+            turnEndFired: false,
             longSilenceFired: false,
           }
 
@@ -2792,56 +3307,46 @@ window.__ModuleLoader__.load({
             const frameMs = (input.length / context.sampleRate) * 1000
             const speaking = rms >= ASR_RMS_THRESHOLD
 
-            // ── 第二层：话轮结束判定 ────────────────────────────────
-            //
-            // 三条硬规则（TURN-TAKING §3）：
-            //  1. 半双工门控：`judge` 只在 listening 相态为真——questioning
-            //     期间扬声器回声会被 RMS 误判为说话，判定必须挂起（分段
-            //     照跑，字幕/语流不丢）；
-            //  2. `pending === 0` 才判：所有段都转写完，不丢尾句；
-            //  3. 窗口内没开过口不判「答完」：一直没说话是**长沉默**，
-            //     报告事实让助手换小切口，而不是提交一个空回答。
             const turn = turnOptionsRef.current?.turnEnd
+            const echoGuard = turn?.echoGuard === true
+            if (state.wasEchoGuard && !echoGuard) {
+              // echoGuard 从 true → false：立刻丢弃残余扬声器回声尾巴并重置停顿基线！
+              purgeAsrEchoState(state)
+            }
+            state.wasEchoGuard = echoGuard
+
             const now = performance.now()
-            if (speaking) state.lastVoiceAt = now
+            if (speaking && !echoGuard) state.lastVoiceAt = now
             const armed = turn?.armed === true
             if (armed && !state.armed) {
-              // 窗口开启：以开启时刻为基线，窗口前的静音不算数。
               state.armed = true
               state.armedAt = now
-              state.voiceNow = speaking
-              // 开窗那一刻正在说话（抢话/重叠回答）也算「窗口内开过口」——
-              // 否则这段语音没有 false→true 沿，答完判定永远不武装。
-              state.sawVoice = speaking
+              state.voiceNow = !echoGuard && speaking
+              state.sawVoice = !echoGuard && speaking
               state.turnEndFired = false
               state.longSilenceFired = false
             } else if (!armed && state.armed) {
               state.armed = false
             }
             if (armed) {
-              if (speaking && !state.voiceNow) {
+              if (!echoGuard && speaking && !state.voiceNow) {
                 state.voiceNow = true
-                // 重新开口：本轮判定重新武装（「说完又补一句」必须支持），
-                // 并通知上层取消倒计时（反悔窗口，§3.2）。
                 state.sawVoice = true
                 state.turnEndFired = false
                 turnOptionsRef.current?.onVoiceStart?.()
-              } else if (!speaking && state.voiceNow) {
+              } else if ((!speaking || echoGuard) && state.voiceNow) {
                 state.voiceNow = false
               }
               const silenceStart = Math.max(state.armedAt, state.lastVoiceAt > state.armedAt ? state.lastVoiceAt : 0)
               const silentFor = now - silenceStart
               const silenceMs = Number.isFinite(turn?.silenceMs) ? turn.silenceMs : TURN_END_SILENCE_MS
               const longSilenceMs = Number.isFinite(turn?.longSilenceMs) ? turn.longSilenceMs : LONG_SILENCE_MS
-              // 判定答完：仅 auto（judge），且要等转写落定、窗口内开过口。
               if (turn?.judge === true) {
                 if (!state.turnEndFired && state.sawVoice && pendingRef.current === 0 && silentFor >= silenceMs) {
                   state.turnEndFired = true
                   turnOptionsRef.current?.onTurnEnd?.({ silentFor: Math.round(silentFor) })
                 }
               }
-              // 长沉默观察与模式无关（listen）：auto 派事实、manual 只提示，
-              // 由上层回调决定（§3.3）。
               if (turn?.listen === true) {
                 if (!state.longSilenceFired && !state.sawVoice && silentFor >= longSilenceMs) {
                   state.longSilenceFired = true
@@ -2850,8 +3355,13 @@ window.__ModuleLoader__.load({
               }
             }
 
+            // echoGuard 期间严禁积攒扬声器回声帧或污染跨轮停顿基线 lastEndAt。
+            if (echoGuard) {
+              if (state.chunks.length > 0 || state.speech) purgeAsrEchoState(state)
+              return
+            }
+
             if (speaking && !state.speech) {
-              // 新的一段开始。与上一段结束之间的空档 = 一次真实的"停住"。
               state.speech = true
               state.pendingGapMs = state.lastEndAt === undefined ? 0 : Math.max(0, performance.now() - state.lastEndAt)
               state.speechMs = 0
@@ -2881,14 +3391,7 @@ window.__ModuleLoader__.load({
             state.chunks = []
             state.speech = false
             state.lastEndAt = performance.now()
-            // **面试官说话期间（echoGuard）不送转写。** 半双工门控只挡住了
-            // 「判定答完」（judge 只在 listening 为真），分段**照跑**——于是
-            // 扬声器的回声会被转写成"候选人的回答"。
-            //
-            // 这里只丢**这一段的字节**，不动 VAD/时间线：能量统计、静音账本、
-            // 长沉默观察全都照旧（那条逻辑已经是对的，不要顺手改它）。
-            const echoGuard = turnOptionsRef.current?.turnEnd?.echoGuard === true
-            if (!echoGuard && stats.speechMs >= ASR_MIN_SEGMENT_MS) {
+            if (stats.speechMs >= ASR_MIN_SEGMENT_MS) {
               void flush(merged, context.sampleRate, stats)
             }
           }
@@ -2896,13 +3399,19 @@ window.__ModuleLoader__.load({
           source.connect(processor)
           processor.connect(sink)
           sink.connect(context.destination)
-          sessionRef.current = { context, source, processor, sink, stream, state }
+          sessionRef.current = { context, source, processor, sink, stream, ownsStream, state }
           setActive(true)
           setError(undefined)
           return true
         } catch (failure) {
+          if (acquiredOwnStream !== undefined) {
+            try { acquiredOwnStream.getTracks().forEach(track => track.stop()) } catch { /* ignore */ }
+            mediaRegistry.streams.delete(acquiredOwnStream)
+          }
           setError(`麦克风打不开：${failure instanceof Error ? failure.message : String(failure)}`)
           return false
+        } finally {
+          startingRef.current = false
         }
       }, [flush, supported])
 
@@ -2965,8 +3474,16 @@ window.__ModuleLoader__.load({
         const script = document.createElement('script')
         script.src = AVATAR_RUNTIME_URL
         script.async = true
+        const removeScript = () => {
+          if (typeof script.remove === 'function') script.remove()
+          else if (script.parentNode !== null && script.parentNode !== undefined
+            && typeof script.parentNode.removeChild === 'function') {
+            script.parentNode.removeChild(script)
+          }
+        }
         script.onload = () => {
           if (window.MeshAvatar === undefined) {
+            removeScript()
             avatarRuntimePromise = undefined
             settle(undefined)
             return
@@ -2974,7 +3491,8 @@ window.__ModuleLoader__.load({
           settle(window.MeshAvatar)
         }
         script.onerror = () => {
-          // 不缓存失败：Host 刚起来、包刚换过版本时，下一次还能成。
+          // 不缓存失败：Host 刚起来、包刚换过版本时，下一次还能成；移除失败节点防 head 堆积。
+          removeScript()
           avatarRuntimePromise = undefined
           settle(undefined)
         }
@@ -3037,11 +3555,25 @@ window.__ModuleLoader__.load({
      * @param {boolean} reduced 减少动效
      */
     function avatarPose(phase, clock, gaze, blink, reduced) {
+      if (reduced) {
+        // prefers-reduced-motion：停掉头部俯仰/摇摆、视线漫游、呼吸与眨眼高频微动，
+        // 仅保留静态正视姿态（说话口型由外部 setSpeaking / setVoiceLevel 驱动）。
+        return {
+          angleX: 0, angleY: 0, angleZ: 0,
+          bodyAngleX: 0, bodyAngleZ: 0,
+          breath: 0.32,
+          eyeLOpen: 1, eyeROpen: 1,
+          eyeSmile: 0, eyeSmileL: 0,
+          gazeX: 0, gazeY: 0,
+          browY: 0, browAngle: 0,
+          mouthOpen: 0, mouthForm: 0,
+        }
+      }
       const pose = {
         // mesh-avatar 的参数表（PARAMS）：头/身体/眼/视线/嘴/呼吸。
         angleX: 0, angleY: 0, angleZ: 0,
         bodyAngleX: 0, bodyAngleZ: 0,
-        breath: 0.32,
+        breath: 0.3 + Math.sin(clock * 1.45) * 0.14,
         eyeLOpen: blink, eyeROpen: blink,
         eyeSmile: 0, eyeSmileL: 0,
         // ★ 运行时里这一对叫 gazeX / gazeY（不是 eyeBallX / eyeBallY）。
@@ -3071,10 +3603,7 @@ window.__ModuleLoader__.load({
         pose.angleY = Math.sin(clock * 0.55) * 0.9
         pose.angleZ = Math.sin(clock * 0.42) * 0.8
       }
-      if (!reduced) {
-        pose.breath = 0.3 + Math.sin(clock * 1.45) * 0.14
-        pose.bodyAngleZ = Math.sin(clock * 0.7) * 0.5
-      }
+      pose.bodyAngleZ = Math.sin(clock * 0.7) * 0.5
       return pose
     }
 
@@ -3125,7 +3654,28 @@ window.__ModuleLoader__.load({
         const gaze = { x: 0, y: 0 }
         const blink = { at: -1, next: 1.6 }
         let avatar
-        const reduced = avatarReducedMotion()
+        let reduced = avatarReducedMotion()
+        let mediaQuery
+        const onMotionChange = event => {
+          reduced = typeof event?.matches === 'boolean' ? event.matches : avatarReducedMotion()
+          if (reduced) {
+            pointer = undefined
+            gaze.x = 0
+            gaze.y = 0
+          }
+        }
+        if (typeof window.matchMedia === 'function') {
+          try {
+            mediaQuery = window.matchMedia('(prefers-reduced-motion: reduce)')
+            if (mediaQuery !== undefined && mediaQuery !== null) {
+              if (typeof mediaQuery.addEventListener === 'function') {
+                mediaQuery.addEventListener('change', onMotionChange)
+              } else if (typeof mediaQuery.addListener === 'function') {
+                mediaQuery.addListener(onMotionChange)
+              }
+            }
+          } catch { /* 某些沙箱没有 matchMedia */ }
+        }
 
         /** 眨眼节奏：3.4–6.6 秒一次，闭合 170ms。比机器更像人。 */
         const blinkValue = now => {
@@ -3153,6 +3703,7 @@ window.__ModuleLoader__.load({
           ? (canvas.closest('[data-iv-stage]') ?? canvas.parentElement)
           : canvas.parentElement
         const onPointerMove = event => {
+          if (reduced) return
           const rect = stage.getBoundingClientRect()
           if (rect.width <= 0 || rect.height <= 0) return
           pointer = {
@@ -3167,17 +3718,31 @@ window.__ModuleLoader__.load({
           stage.addEventListener('pointerleave', onPointerLeave, { passive: true })
         }
 
+        const onContextLost = event => {
+          if (typeof event?.preventDefault === 'function') event.preventDefault()
+          if (disposed) return
+          stop()
+          setState({ status: 'failed', error: 'WebGL 上下文丢失' })
+        }
+        if (typeof canvas.addEventListener === 'function') {
+          canvas.addEventListener('webglcontextlost', onContextLost)
+        }
+
         const tick = now => {
           if (disposed) return
-          const seconds = now / 1000
           const dt = lastFrame === 0 ? 0.016 : Math.min(0.05, (now - lastFrame) / 1000)
           lastFrame = now
           clock += dt
           if (avatar !== undefined) {
-            const target = gazeTarget(clock)
-            // 平滑趋近：眼睛不会瞬移（0.18/帧 的量级，60fps 下 ~80ms 跟上）。
-            gaze.x += (target.x - gaze.x) * 0.18
-            gaze.y += (target.y - gaze.y) * 0.18
+            if (reduced) {
+              gaze.x = 0
+              gaze.y = 0
+            } else {
+              const target = gazeTarget(clock)
+              // 平滑趋近：眼睛不会瞬移（0.18/帧 的量级，60fps 下 ~80ms 跟上）。
+              gaze.x += (target.x - gaze.x) * 0.18
+              gaze.y += (target.y - gaze.y) * 0.18
+            }
             const level = Math.min(1, Math.max(0, Number(readLevelRef.current?.()) || 0))
             // **嘴跟着自己的音频动，不跟着状态机的意见动。**
             // 相态是"这一轮进行到哪"（提问 / 听 / 想），而播放可能发生在别的
@@ -3186,7 +3751,8 @@ window.__ModuleLoader__.load({
             const talking = speakingRef.current === true && level > 0.02
             avatar.setSpeaking(talking)
             avatar.setVoiceLevel(talking ? level : 0)
-            avatar.setParameters(avatarPose(phaseRef.current, clock, gaze, blinkValue(clock), reduced))
+            const currentBlink = reduced ? 1 : blinkValue(clock)
+            avatar.setParameters(avatarPose(phaseRef.current, clock, gaze, currentBlink, reduced))
             avatar.advance(dt, 60)
           }
           frameHandle = typeof requestAnimationFrame === 'function'
@@ -3202,6 +3768,19 @@ window.__ModuleLoader__.load({
             cancelAnimationFrame(frameHandle)
           }
           frameHandle = undefined
+          if (typeof canvas.removeEventListener === 'function') {
+            canvas.removeEventListener('webglcontextlost', onContextLost)
+          }
+          if (mediaQuery !== undefined && mediaQuery !== null) {
+            try {
+              if (typeof mediaQuery.removeEventListener === 'function') {
+                mediaQuery.removeEventListener('change', onMotionChange)
+              } else if (typeof mediaQuery.removeListener === 'function') {
+                mediaQuery.removeListener(onMotionChange)
+              }
+            } catch { /* 忽略 */ }
+            mediaQuery = undefined
+          }
           if (stage !== null && stage !== undefined && typeof stage.removeEventListener === 'function') {
             stage.removeEventListener('pointermove', onPointerMove)
             stage.removeEventListener('pointerleave', onPointerLeave)
@@ -3394,7 +3973,7 @@ window.__ModuleLoader__.load({
               : C.boneFaint
       return h('span', {
         title: props.title,
-        className: 'iv-nums',
+        className: props.className === undefined ? 'iv-nums' : `iv-nums ${props.className}`,
         style: {
           fontFamily: F.mono, ...TYPE.meta, letterSpacing: '0.14em',
           color, whiteSpace: 'nowrap', ...(props.style ?? {}),
@@ -3511,7 +4090,7 @@ window.__ModuleLoader__.load({
         h('div', {
           key: 'v',
           className: 'iv-nums',
-          style: { fontFamily: F.mono, fontSize: 18, lineHeight: 1.25, color, letterSpacing: '0.02em' },
+          style: { fontFamily: F.mono, fontSize: TYPE.title.fontSize, fontWeight: 600, lineHeight: 1.25, color, letterSpacing: '0.02em' },
         }, [
           String(props.value ?? ''),
           props.unit === undefined
@@ -3667,9 +4246,10 @@ window.__ModuleLoader__.load({
           'aria-haspopup': inline ? undefined : 'dialog',
           title: props.title ?? '说明',
           style: {
-            flex: '0 0 auto', width: 16, height: 16, borderRadius: RADIUS.pill, cursor: 'pointer',
+            flex: '0 0 auto', width: 24, height: 24, minWidth: 24, minHeight: 24,
+            borderRadius: RADIUS.pill, cursor: 'pointer',
             border: `1px solid ${C.rule}`, background: open ? C.ink700 : 'transparent',
-            color: open ? C.bone : C.boneFaint, fontFamily: F.mono, fontSize: 9.5, lineHeight: 1,
+            color: open ? C.bone : C.boneFaint, fontFamily: F.mono, fontSize: TYPE.nano.fontSize, lineHeight: 1,
             display: 'inline-flex', alignItems: 'center', justifyContent: 'center', padding: 0,
           },
           onClick: toggle,
@@ -3895,7 +4475,7 @@ window.__ModuleLoader__.load({
           boxShadow: `inset 0 1px 0 ${C.hiSoft}, 0 1px 3px rgba(0,0,0,0.45), 0 8px 20px -14px ${C.shadow}`,
         },
       }, [
-        h(Meta, { key: 't', tone: 'bone', style: { letterSpacing: '0.08em', fontSize: 12 } },
+        h(Meta, { key: 't', tone: 'bone', style: { letterSpacing: '0.08em', fontSize: TYPE.sub.fontSize } },
           formatClock(props.durationMs ?? 0)),
         h(Tally, { key: 'r', on: props.recording === true }),
       ])
@@ -3947,78 +4527,232 @@ window.__ModuleLoader__.load({
         ]))
     }
 
-    /** A minimal markdown renderer (headings, lists, bold, code, quotes, tables). */
+    /** A minimal markdown renderer (fenced code, headings, ul/ol, hr, bold, code, quotes, aligned tables). */
     function Markdown(props) {
       const text = String(props.text ?? '')
       const blocks = text.split('\n')
       const rendered = []
       let listItems = []
+      let listKind = undefined
+      let listStart = 1
+      let tableRows = []
+      let tableHasHeader = false
+      let tableAligns = []
+      let codeFence = undefined
+
       const flushList = () => {
         if (listItems.length === 0) return
-        rendered.push(h('ul', {
-          key: `ul${rendered.length}`,
+        const tag = listKind === 'ol' ? 'ol' : 'ul'
+        rendered.push(h(tag, {
+          key: `${tag}${rendered.length}`,
+          ...(tag === 'ol' && listStart !== 1 ? { start: listStart } : {}),
           style: { margin: '6px 0 14px', paddingLeft: 20, lineHeight: 1.85 },
         }, listItems.map((item, index) => h('li', {
           key: `li${index}`,
           style: { fontSize: TYPE.body.fontSize, color: C.boneDim, marginBottom: 4 },
         }, inline(item)))))
         listItems = []
+        listKind = undefined
+        listStart = 1
       }
-      for (const line of blocks) {
+
+      const flushTable = () => {
+        if (tableRows.length === 0) return
+        const colCount = tableRows.reduce((max, row) => Math.max(max, row.length), 0)
+        const headRow = tableHasHeader ? tableRows[0] : undefined
+        const bodyRows = tableHasHeader ? tableRows.slice(1) : tableRows
+        const aligns = tableAligns
+        rendered.push(h('div', {
+          key: `tblw${rendered.length}`,
+          style: { overflowX: 'auto', margin: '8px 0 16px' },
+        }, h('table', {
+          key: 'tbl',
+          style: {
+            width: '100%', borderCollapse: 'collapse',
+            fontSize: TYPE.sub.fontSize, lineHeight: 1.65,
+          },
+        }, [
+          headRow === undefined
+            ? null
+            : h('thead', { key: 'th' }, h('tr', {
+              style: { borderBottom: `1px solid ${C.rule}` },
+            }, Array.from({ length: colCount }, (_, ci) => h('th', {
+              key: `h${ci}`,
+              style: {
+                padding: '8px 12px 8px 0',
+                textAlign: aligns[ci] ?? 'left',
+                fontFamily: F.mono, fontSize: TYPE.meta.fontSize, fontWeight: 600,
+                letterSpacing: '0.1em', color: C.boneFaint, whiteSpace: 'nowrap',
+              },
+            }, inline(headRow[ci] ?? ''))))),
+          bodyRows.length === 0
+            ? null
+            : h('tbody', { key: 'tb' }, bodyRows.map((row, ri) => h('tr', {
+              key: `r${ri}`,
+              style: { borderBottom: `1px solid ${C.ruleSoft}` },
+            }, Array.from({ length: colCount }, (_, ci) => h('td', {
+              key: `c${ci}`,
+              style: {
+                padding: '8px 12px 8px 0',
+                textAlign: aligns[ci] ?? 'left',
+                color: ci === 0 ? C.bone : C.boneDim,
+                verticalAlign: 'top',
+              },
+            }, inline(row[ci] ?? '')))))),
+        ])))
+        tableRows = []
+        tableHasHeader = false
+        tableAligns = []
+      }
+
+      const flushCodeFence = () => {
+        if (codeFence === undefined) return
+        const { lang, lines } = codeFence
+        codeFence = undefined
+        rendered.push(h('div', {
+          key: `code${rendered.length}`,
+          className: 'iv-well',
+          style: {
+            margin: '10px 0 14px', padding: '12px 14px',
+            borderRadius: RADIUS.md, overflowX: 'auto',
+          },
+        }, [
+          lang !== ''
+            ? h(Meta, { key: 'lang', style: { display: 'block', marginBottom: 6 } }, lang)
+            : null,
+          h('pre', {
+            key: 'pre',
+            style: {
+              margin: 0, fontFamily: F.mono, fontSize: TYPE.sub.fontSize,
+              lineHeight: 1.72, color: C.bone, whiteSpace: 'pre', tabSize: 2,
+            },
+          }, h('code', { style: { fontFamily: F.mono } }, lines.join('\n'))),
+        ]))
+      }
+
+      for (const rawLine of blocks) {
+        const line = rawLine.replace(/\r$/, '')
         const trimmed = line.trim()
-        // **列表项的折行。** 简历里一条 bullet 经常被手工折成两行
-        // （第二行缩进两个空格）。不接上的话，它会被渲染成一段独立的
-        // 段落，读起来像"这条 bullet 后面跟了一句无关的话"。
-        if (listItems.length > 0 && /^\s{2,}\S/.test(line)) {
+
+        // ① 围栏代码块：保留原始缩进，绝不把代码里的 # / - / * 解析成标题或列表。
+        if (codeFence !== undefined) {
+          const closeRe = new RegExp(`^${codeFence.marker}{${codeFence.len},}\\s*$`)
+          if (closeRe.test(trimmed)) {
+            flushCodeFence()
+          } else {
+            codeFence.lines.push(line)
+          }
+          continue
+        }
+        const openFence = /^(`{3,}|~{3,})\s*([^\s`~]*).*$/.exec(trimmed)
+        if (openFence !== null) {
+          flushList()
+          flushTable()
+          codeFence = {
+            marker: openFence[1][0],
+            len: openFence[1].length,
+            lang: openFence[2] ?? '',
+            lines: [],
+          }
+          continue
+        }
+
+        // ④ 多列表格：连续行聚合为原生 <table>，保证列宽对齐。
+        if (trimmed.startsWith('|') && trimmed.endsWith('|') && trimmed.length >= 2) {
+          flushList()
+          const cells = trimmed.slice(1, -1).split('|').map(cell => cell.trim())
+          const isSeparator = cells.length > 0 && cells.every(cell => cell === '' || /^:?-{2,}:?$/.test(cell))
+          if (isSeparator) {
+            if (tableRows.length > 0) tableHasHeader = true
+            tableAligns = cells.map(cell => {
+              if (cell.startsWith(':') && cell.endsWith(':')) return 'center'
+              if (cell.endsWith(':')) return 'right'
+              return 'left'
+            })
+          } else {
+            tableRows.push(cells)
+          }
+          continue
+        }
+        flushTable()
+
+        // ③ 水平分割线（--- / *** / ___，须在列表前判定）。
+        if (/^(?:-\s*){3,}$|^(?:\*\s*){3,}$|^(?:_\s*){3,}$/.test(trimmed)) {
+          flushList()
+          rendered.push(h('hr', {
+            key: `hr${rendered.length}`,
+            style: { border: 'none', borderTop: `1px solid ${C.ruleSoft}`, margin: '16px 0' },
+          }))
+          continue
+        }
+
+        // **列表项的折行。** 简历里一条 bullet 经常被手工折成两行（第二行缩进两个空格）。
+        if (listItems.length > 0 && /^\s{2,}\S/.test(line)
+          && !/^[-*+]\s+/.test(trimmed) && !/^\d+\.\s+/.test(trimmed)) {
           listItems[listItems.length - 1] = `${listItems[listItems.length - 1]} ${trimmed}`
           continue
         }
-        if (trimmed.startsWith('- ') || trimmed.startsWith('* ')) {
-          listItems.push(trimmed.slice(2))
+        const unordered = /^[-*+]\s+(.*)$/.exec(trimmed)
+        if (unordered !== null) {
+          if (listKind !== 'ul') {
+            flushList()
+            listKind = 'ul'
+          }
+          listItems.push(unordered[1])
           continue
         }
-        if (trimmed.startsWith('|') && trimmed.endsWith('|')) {
-          flushList()
-          const cells = trimmed.slice(1, -1).split('|').map(cell => cell.trim())
-          const isHead = cells.every(cell => cell === '' || /^:?-{2,}:?$/.test(cell))
-          if (isHead) continue
-          rendered.push(h('div', {
-            key: `tr${rendered.length}`,
-            style: {
-              display: 'flex', gap: 14, padding: '8px 0',
-              borderBottom: `1px solid ${C.ruleSoft}`, fontSize: TYPE.sub.fontSize,
-            },
-          }, cells.map((cell, index) => h('div', {
-            key: `td${index}`,
-            style: { flex: index === 0 ? '0 0 26%' : '1 1 auto', color: index === 0 ? C.bone : C.boneDim, lineHeight: 1.6 },
-          }, inline(cell)))))
+        // ② 有序列表（1. 2. 3.）。
+        const ordered = /^(\d+)\.\s+(.*)$/.exec(trimmed)
+        if (ordered !== null) {
+          if (listKind !== 'ol') {
+            flushList()
+            listKind = 'ol'
+            listStart = Number(ordered[1]) || 1
+          }
+          listItems.push(ordered[2])
           continue
         }
+
         flushList()
         if (trimmed === '') continue
-        const heading = /^(#{1,4})\s+(.*)$/.exec(trimmed)
+
+        // ③ 标题（# ~ ######），收敛至 DESIGN.md §2 六档标准字号。
+        const heading = /^(#{1,6})\s+(.*)$/.exec(trimmed)
         if (heading !== null) {
-          const size = [21, 17.5, 15.5, 14][heading[1].length - 1]
+          const level = heading[1].length
+          const sizes = [
+            TYPE.display.fontSize,
+            TYPE.title.fontSize,
+            TYPE.title.fontSize,
+            TYPE.body.fontSize,
+            TYPE.sub.fontSize,
+            TYPE.meta.fontSize,
+          ]
           rendered.push(h('div', {
             key: `h${rendered.length}`,
             style: {
-              fontFamily: F.display, fontSize: size, fontWeight: 600,
-              marginTop: heading[1].length === 1 ? 8 : 22, marginBottom: 9, color: C.bone,
-              letterSpacing: '0.012em', lineHeight: 1.35,
-              paddingBottom: heading[1].length <= 2 ? 8 : 0,
-              borderBottom: heading[1].length <= 2 ? `1px solid ${C.ruleSoft}` : 'none',
+              fontFamily: level <= 3 ? F.display : level === 6 ? F.mono : F.ui,
+              fontSize: sizes[level - 1],
+              fontWeight: 600,
+              marginTop: level === 1 ? 8 : level <= 3 ? 20 : 14,
+              marginBottom: level <= 3 ? 8 : 6,
+              color: level <= 4 ? C.bone : level === 5 ? C.boneDim : C.boneFaint,
+              letterSpacing: level === 6 ? '0.14em' : '0.012em',
+              lineHeight: 1.35,
+              paddingBottom: level <= 2 ? 8 : 0,
+              borderBottom: level <= 2 ? `1px solid ${C.ruleSoft}` : 'none',
             },
           }, inline(heading[2])))
           continue
         }
-        if (trimmed.startsWith('> ')) {
+        if (trimmed.startsWith('> ') || trimmed === '>') {
           rendered.push(h('div', {
             key: `q${rendered.length}`,
             style: {
               borderLeft: `2px solid ${C.amber}`, paddingLeft: 14, margin: '12px 0',
-              color: C.boneDim, fontFamily: F.display, fontSize: 14.5, lineHeight: 1.75,
+              color: C.boneDim, fontFamily: F.display, fontSize: TYPE.body.fontSize, lineHeight: 1.75,
             },
-          }, inline(trimmed.slice(2))))
+          }, inline(trimmed.slice(1).trim())))
           continue
         }
         rendered.push(h('div', {
@@ -4026,32 +4760,41 @@ window.__ModuleLoader__.load({
           style: { fontSize: TYPE.body.fontSize, color: C.boneDim, lineHeight: 1.85, marginBottom: 11 },
         }, inline(trimmed)))
       }
+      flushCodeFence()
       flushList()
+      flushTable()
       return h('div', { style: { lineHeight: 1.7 } }, rendered)
     }
 
-    /** Inline markdown: `code`, **bold**, *italic*. */
-    function inline(text) {
+    /** Inline markdown: `code`, **bold** (including inner * like **O(N * M)**), *italic*. */
+    function inline(text, prefix = 'i') {
       const pieces = []
-      const pattern = /(`[^`]+`|\*\*[^*]+\*\*|\*[^*]+\*)/g
+      const pattern = /(`[^`]+`|\*\*\S(?:.*?\S)?\*\*|\*[^\s*](?:[^*]*?[^\s*])?\*)/g
       let last = 0
       let match
       let key = 0
       while ((match = pattern.exec(text)) !== null) {
         if (match.index > last) pieces.push(text.slice(last, match.index))
         const token = match[0]
+        const itemKey = `${prefix}${key++}`
         if (token.startsWith('`')) {
           pieces.push(h('code', {
-            key: `i${key++}`,
+            key: itemKey,
             style: {
               ...S.mono, background: C.field, padding: '2px 6px', borderRadius: 5,
               fontSize: TYPE.sub.fontSize, color: C.amber, border: `1px solid ${C.ruleSoft}`,
             },
           }, token.slice(1, -1)))
         } else if (token.startsWith('**')) {
-          pieces.push(h('strong', { key: `i${key++}`, style: { color: C.bone, fontWeight: 600 } }, token.slice(2, -2)))
+          pieces.push(h('strong', {
+            key: itemKey,
+            style: { color: C.bone, fontWeight: 600 },
+          }, inline(token.slice(2, -2), `${itemKey}_`)))
         } else {
-          pieces.push(h('em', { key: `i${key++}`, style: { color: C.boneFaint } }, token.slice(1, -1)))
+          pieces.push(h('em', {
+            key: itemKey,
+            style: { color: C.boneFaint },
+          }, inline(token.slice(1, -1), `${itemKey}_`)))
         }
         last = match.index + token.length
       }
@@ -4082,7 +4825,24 @@ window.__ModuleLoader__.load({
     function GuardDialog(props) {
       const { guard, onCancel, onToggleRemember, onConfirm } = props
       const danger = guard.inInterview === true
-      return h('div', { style: S.overlay, role: 'dialog', 'aria-modal': 'true' }, [
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const handler = event => {
+          if (event.key === 'Escape') {
+            event.stopPropagation()
+            onCancel?.()
+          }
+        }
+        window.addEventListener('keydown', handler)
+        return () => window.removeEventListener('keydown', handler)
+      }, [onCancel])
+      return h('div', {
+        style: S.overlay,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': danger ? '正在面试中，确定要离开？' : '离开面试间？',
+        onClick: event => { if (event.target === event.currentTarget) onCancel?.() },
+      }, [
         h('div', { key: 'm', style: S.modal }, [
           h('div', { key: 't', style: { ...S.cardTitle, marginBottom: 8 } },
             danger ? '正在面试中，确定要离开？' : '离开面试间？'),
@@ -4196,7 +4956,7 @@ window.__ModuleLoader__.load({
               width: 20, height: 20, borderRadius: RADIUS.pill,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               background: C.glass, border: `1px solid ${C.ruleSoft}`,
-              color: C.boneFaint, fontSize: 11, lineHeight: 1, pointerEvents: 'none',
+              color: C.boneFaint, fontSize: TYPE.meta.fontSize, lineHeight: 1, pointerEvents: 'none',
             },
           }, '⤢'),
       ])
@@ -4808,6 +5568,16 @@ window.__ModuleLoader__.load({
       const [picked, setPicked] = useState({})
       const [armed, setArmed] = useState(false)
       const [busy, setBusy] = useState(false)
+      const armTimerRef = useRef(undefined)
+
+      const clearArmTimer = useCallback(() => {
+        if (armTimerRef.current !== undefined) {
+          clearTimeout(armTimerRef.current)
+          armTimerRef.current = undefined
+        }
+      }, [])
+
+      useEffect(() => () => { clearArmTimer() }, [clearArmTimer])
 
       const load = useCallback(async () => {
         setLoading(true)
@@ -4838,7 +5608,11 @@ window.__ModuleLoader__.load({
 
       // 选中的场次一变，两步确认就作废——否则「上膛」会跨选择生效。
       const ids = Object.keys(picked).filter(id => picked[id] === true)
-      useEffect(() => { setArmed(false) }, [ids.length])
+      const idsKey = ids.join(',')
+      useEffect(() => {
+        clearArmTimer()
+        setArmed(false)
+      }, [idsKey, clearArmTimer])
 
       const toggle = id => setPicked(previous => {
         const next = { ...previous }
@@ -4850,9 +5624,15 @@ window.__ModuleLoader__.load({
       const removeSelected = async () => {
         if (ids.length === 0) return
         if (!armed) {
+          clearArmTimer()
           setArmed(true)
+          armTimerRef.current = setTimeout(() => {
+            armTimerRef.current = undefined
+            setArmed(false)
+          }, 5000)
           return
         }
+        clearArmTimer()
         setBusy(true)
         try {
           const result = await apiPost('sessions/delete-batch', { ids })
@@ -5097,10 +5877,33 @@ window.__ModuleLoader__.load({
       const [naming, setNaming] = useState(undefined)
       // 重新生成底稿是破坏性操作：第一次点只是"上膛"。
       const [regenArm, setRegenArm] = useState(false)
+      const regenArmTimerRef = useRef(undefined)
       // 简历库默认收起：常驻版面只留计数与按钮。
       const [libraryOpen, setLibraryOpen] = useState(false)
+      // 简历库删除两步确认（「点第二次删」）。
+      const [deleteArmId, setDeleteArmId] = useState(undefined)
+      const deleteArmTimerRef = useRef(undefined)
       // 这场面试叫什么、在哪家、什么岗位——用户可以直接改。
       const [identity, setIdentity] = useState({ title: '', company: '', position: '' })
+
+      const clearRegenArmTimer = useCallback(() => {
+        if (regenArmTimerRef.current !== undefined) {
+          clearTimeout(regenArmTimerRef.current)
+          regenArmTimerRef.current = undefined
+        }
+      }, [])
+
+      const clearDeleteArmTimer = useCallback(() => {
+        if (deleteArmTimerRef.current !== undefined) {
+          clearTimeout(deleteArmTimerRef.current)
+          deleteArmTimerRef.current = undefined
+        }
+      }, [])
+
+      useEffect(() => () => {
+        clearRegenArmTimer()
+        clearDeleteArmTimer()
+      }, [clearRegenArmTimer, clearDeleteArmTimer])
       const profilesPoll = usePoll(
         () => apiGet('profiles'),
         10000,
@@ -5122,7 +5925,13 @@ window.__ModuleLoader__.load({
       // 「面试 2026-11-17」）等于「还没填」，所以输入框里显示为空——让用户
       // 看到例子，而不是看到一串假的日期名字。
       const identityTouched = useRef(false)
-      useEffect(() => { identityTouched.current = false }, [session?.session?.id])
+      useEffect(() => {
+        identityTouched.current = false
+        clearRegenArmTimer()
+        setRegenArm(false)
+        clearDeleteArmTimer()
+        setDeleteArmId(undefined)
+      }, [session?.session?.id, clearRegenArmTimer, clearDeleteArmTimer])
       useEffect(() => {
         const meta = session?.session
         if (meta === undefined) return
@@ -5488,6 +6297,44 @@ window.__ModuleLoader__.load({
         agentChipOf('agent-live', '面试', agentRoles.live),
       ]
 
+      const currentSavedIdentity = useMemo(() => {
+        const meta = session?.session
+        if (meta === undefined) return { title: '', company: '', position: '' }
+        const title = String(meta.title ?? '')
+        const company = String(meta.company ?? '')
+        const position = String(meta.position ?? '')
+        return {
+          title: isPlaceholderTitle(title) ? '' : title,
+          company: isPlaceholderCompany(company) ? '' : company,
+          position: isPlaceholderPosition(position) ? '' : position,
+        }
+      }, [session?.session?.title, session?.session?.company, session?.session?.position])
+
+      /** 用户在公司/岗位/标题改了字未点「保存」就直接出底稿或去面试时，自动先落盘。 */
+      const flushIdentityIfDirty = useCallback(async () => {
+        if (!identityTouched.current || sessionId === undefined) return true
+        const dirty = identity.title.trim() !== currentSavedIdentity.title.trim()
+          || identity.company.trim() !== currentSavedIdentity.company.trim()
+          || identity.position.trim() !== currentSavedIdentity.position.trim()
+        if (!dirty) {
+          identityTouched.current = false
+          return true
+        }
+        try {
+          await apiPost(`sessions/${sessionId}`, {
+            title: identity.title.trim(),
+            company: identity.company.trim(),
+            position: identity.position.trim(),
+          })
+          identityTouched.current = false
+          onChanged()
+          return true
+        } catch (failure) {
+          notify('元信息没存上', failure instanceof Error ? failure.message : String(failure), 'error')
+          return false
+        }
+      }, [sessionId, identity, currentSavedIdentity, onChanged, notify])
+
       const saveIdentity = useCallback(async () => {
         setBusy(true)
         try {
@@ -5521,6 +6368,8 @@ window.__ModuleLoader__.load({
         }
         setBusy(true)
         try {
+          const identitySaved = await flushIdentityIfDirty()
+          if (!identitySaved) return
           const result = await apiPost('jd/request-agent', { sessionId, url: target })
           setJdUrl(previous => (previous.trim() === '' ? target : previous))
           // 成功不写常驻提示：下面那条 AgentTaskRow 才是「还在等」的真状态。
@@ -5537,7 +6386,7 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false)
         }
-      }, [jdUrl, session?.documents?.jdUrl, sessionId, notify, onChanged])
+      }, [jdUrl, session?.documents?.jdUrl, sessionId, flushIdentityIfDirty, notify, onChanged])
 
       // ── 让助手出底稿 ──────────────────────────────────────────────
       //
@@ -5546,6 +6395,8 @@ window.__ModuleLoader__.load({
       const askChecklist = useCallback(async () => {
         setBusy(true)
         try {
+          const identitySaved = await flushIdentityIfDirty()
+          if (!identitySaved) return
           const result = await apiPost('agent/checklist', { sessionId })
           notify(
             '已让助手出底稿',
@@ -5558,7 +6409,22 @@ window.__ModuleLoader__.load({
         } finally {
           setBusy(false)
         }
-      }, [sessionId, notify, onChanged])
+      }, [sessionId, flushIdentityIfDirty, notify, onChanged])
+
+      const goLive = useCallback(async () => {
+        if (!identityTouched.current) {
+          props.onGoLive?.()
+          return
+        }
+        setBusy(true)
+        let saved = false
+        try {
+          saved = await flushIdentityIfDirty()
+        } finally {
+          setBusy(false)
+        }
+        if (saved) props.onGoLive?.()
+      }, [flushIdentityIfDirty, props.onGoLive])
 
       /** 清掉一条「等助手」的提示（助手那边照常跑，只是不再占版面）。 */
       const dismissTask = useCallback(async kind => {
@@ -5623,7 +6489,11 @@ window.__ModuleLoader__.load({
       // **简历库：存一次，之后每场直接选。**
       // 常驻版面只有一个计数 + 一个按钮；列表点开才出现，点别处收起。
       useEffect(() => {
-        if (!libraryOpen) return undefined
+        if (!libraryOpen) {
+          clearDeleteArmTimer()
+          setDeleteArmId(undefined)
+          return undefined
+        }
         const close = event => {
           const target = event.target
           if (target !== null && target !== undefined && typeof target.closest === 'function'
@@ -5641,7 +6511,7 @@ window.__ModuleLoader__.load({
             document.removeEventListener('keydown', onKey)
           }
         }
-      }, [libraryOpen])
+      }, [libraryOpen, clearDeleteArmTimer])
 
       const libraryToggle = h('button', {
         key: 'lib',
@@ -5711,12 +6581,33 @@ window.__ModuleLoader__.load({
             ]),
             h(IconBtn, {
               key: 'del',
-              label: '从简历库删掉',
-              title: '从简历库删掉（已经用过的面试里存的快照不受影响）',
+              wide: deleteArmId === item.id,
+              label: deleteArmId === item.id ? '点第二次删' : '从简历库删掉',
+              title: deleteArmId === item.id
+                ? '再点一次确认从简历库删掉（已用过的面试快照不受影响）'
+                : '从简历库删掉（点第二次删；已经用过的面试里存的快照不受影响）',
               tone: 'tally',
-              style: { flex: '0 0 auto' },
-              onClick: () => { void deleteResume(item.id) },
-            }, '×'),
+              style: {
+                flex: '0 0 auto',
+                ...(deleteArmId === item.id
+                  ? { background: TONES.tally.wash, borderColor: TONES.tally.edge, padding: '4px 8px' }
+                  : {}),
+              },
+              onClick: () => {
+                if (deleteArmId !== item.id) {
+                  clearDeleteArmTimer()
+                  setDeleteArmId(item.id)
+                  deleteArmTimerRef.current = setTimeout(() => {
+                    deleteArmTimerRef.current = undefined
+                    setDeleteArmId(current => (current === item.id ? undefined : current))
+                  }, 4000)
+                  return
+                }
+                clearDeleteArmTimer()
+                setDeleteArmId(undefined)
+                void deleteResume(item.id)
+              },
+            }, deleteArmId === item.id ? '点第二次删' : '×'),
           ])),
           // 这场已经有一份简历、但还没进库时的补录入口。
           // 放在库的弹层里，而不是常驻卡片上——常驻按钮会把这一版又变成一排按钮。
@@ -5999,9 +6890,9 @@ window.__ModuleLoader__.load({
                 : h('div', { key: 'next', style: { ...S.row, marginTop: 14 } }, [
                   h('button', {
                     key: 'go',
-                    style: S.btn('primary', false),
+                    style: S.btn('primary', busy),
                     // 「去面试」而不是「进入面试中」：动词 + 目的地，是动作不是状态。
-                    onClick: () => props.onGoLive?.(),
+                    onClick: () => { void goLive() },
                   }, '去面试 →'),
                   h('button', {
                     key: 're',
@@ -6011,10 +6902,15 @@ window.__ModuleLoader__.load({
                     onClick: () => {
                       if (checklistWaiting) return
                       if (!regenArm) {
+                        clearRegenArmTimer()
                         setRegenArm(true)
-                        setTimeout(() => setRegenArm(false), 5000)
+                        regenArmTimerRef.current = setTimeout(() => {
+                          regenArmTimerRef.current = undefined
+                          setRegenArm(false)
+                        }, 5000)
                         return
                       }
+                      clearRegenArmTimer()
                       setRegenArm(false)
                       void askChecklist()
                     },
@@ -6075,6 +6971,95 @@ window.__ModuleLoader__.load({
     }
 
     // ── live interview view ───────────────────────────────────────────────
+
+    /**
+     * 非响应式叶子电平表：内部独立跑 rAF 直接更新 18 段 LED 与 PEAK 节点样式。
+     *
+     * 外观与 `SegmentedMeter` 完全同构，但全程 0 次 React `setState`，
+     * 彻底消灭开麦期间 `LiveView` 60–120 fps 全树重渲染风暴。
+     *
+     * @param {{readLevel?: () => number, active?: boolean}} props
+     */
+    function LiveSegmentedMeter(props) {
+      const { readLevel, active } = props
+      const segments = 18
+      const barRefs = useRef([])
+      const peakRef = useRef(null)
+      const lastLitRef = useRef(-1)
+
+      useEffect(() => {
+        const paint = lit => {
+          if (lit === lastLitRef.current) return
+          lastLitRef.current = lit
+          const hot = lit >= segments - 2
+          for (let index = 0; index < segments; index += 1) {
+            const node = barRefs.current[index]
+            if (node === null || node === undefined) continue
+            const on = index < lit
+            const color = index < segments * 0.65 ? C.jade : index < segments * 0.85 ? C.amber : C.tally
+            node.style.background = on ? color : C.ink700
+            node.style.opacity = on ? '1' : '0.55'
+            node.style.boxShadow = on ? `0 0 6px ${color}` : 'none'
+          }
+          const peakNode = peakRef.current
+          if (peakNode !== null && peakNode !== undefined) {
+            peakNode.textContent = hot ? 'PEAK' : ''
+            peakNode.style.color = hot ? C.tally : C.boneFaint
+          }
+        }
+
+        if (!active || typeof readLevel !== 'function') {
+          paint(0)
+          return undefined
+        }
+
+        let raf = 0
+        const tick = () => {
+          const level = readLevel()
+          const lit = Math.round(Math.min(1, Math.max(0, level)) * segments)
+          paint(lit)
+          raf = requestFrame(tick)
+        }
+        raf = requestFrame(tick)
+        return () => {
+          cancelFrame(raf)
+          paint(0)
+        }
+      }, [active, readLevel])
+
+      return h('div', {
+        style: {
+          display: 'flex', gap: 2, alignItems: 'flex-end',
+          padding: '4px 7px', borderRadius: 7,
+          background: C.well, boxShadow: C.inset,
+          border: `1px solid ${C.ruleSoft}`,
+        },
+      },
+        Array.from({ length: segments }, (_, index) => {
+          const height = 6 + Math.round((index / segments) * 10)
+          return h('span', {
+            key: `lms${index}`,
+            ref: node => { barRefs.current[index] = node },
+            style: {
+              width: 4, height: `${height}px`, borderRadius: 1,
+              background: C.ink700,
+              opacity: 0.55,
+              boxShadow: 'none',
+              transition: 'background 80ms linear, box-shadow 80ms linear',
+            },
+          })
+        }).concat([
+          h('span', {
+            key: 'lmpeak',
+            ref: peakRef,
+            style: {
+              marginLeft: 6, fontFamily: F.mono, ...TYPE.nano,
+              color: C.boneFaint, letterSpacing: '0.08em',
+            },
+          }, ''),
+        ]))
+    }
+
     /** The live interview view: the stage is the main event. */
     function LiveView(props) {
       const { session, config, onChanged, notify } = props
@@ -6093,8 +7078,13 @@ window.__ModuleLoader__.load({
       }, [media.stream])
       const audioRecorder = useRecorder(audioOnly)
       // 语音链路：识别走宿主 / 服务端 / 浏览器，播报走模型 / 免密钥自然音 / 浏览器。
-      // 4 秒轮询：宿主模型准备进度要跟着走，但不必抢面试轮询的 1.5 秒。
-      const voiceStatus = usePoll(() => apiGet('voice'), 4000, [])
+      // 4 秒轮询：带 signal 与指纹比对，内容不变绝不触发重渲染。
+      const voiceStatus = usePoll(
+        signal => apiGet('voice', undefined, { signal }),
+        4000,
+        [],
+        data => (data === undefined ? undefined : JSON.stringify(data)),
+      )
       const tts = useSpeech(voiceStatus.data?.tts, config)
       const videoRef = useRef(null)
       const [answer, setAnswer] = useState('')
@@ -6130,6 +7120,13 @@ window.__ModuleLoader__.load({
       const countdownTimerRef = useRef(undefined)
       // 长沉默的提示/派活结果（§3.3）。
       const [longSilence, setLongSilence] = useState(undefined)
+      // thinking 超时或宿主 live 会话已停跑但没收到新提问时的唤醒提示。
+      const [thinkingStalled, setThinkingStalled] = useState(undefined)
+      const [wakingInterviewer, setWakingInterviewer] = useState(false)
+      const thinkingStartedAtRef = useRef(0)
+      const wakeAttemptRef = useRef(0)
+      // 截断转录按需加载的全量历史缓存。
+      const [fullTranscript, setFullTranscript] = useState({ sessionId: undefined, rows: undefined, loading: false })
       const answerRef = useRef(answer)
       answerRef.current = answer
       /** 倒计时到点要调「当前这一版」submitAnswer：用 ref，避免定时器拿旧闭包。 */
@@ -6173,8 +7170,8 @@ window.__ModuleLoader__.load({
       /** 取消反悔窗口。reason='edit' = 用户动了草稿：本会话切手动（§3.2）。 */
       const cancelCountdown = useCallback(reason => {
         if (countdownRef.current === undefined) return
-        if (countdownTimerRef.current !== undefined && typeof window !== 'undefined') {
-          window.clearInterval(countdownTimerRef.current)
+        if (countdownTimerRef.current !== undefined) {
+          clearInterval(countdownTimerRef.current)
         }
         countdownTimerRef.current = undefined
         setCountdown(undefined)
@@ -6184,24 +7181,24 @@ window.__ModuleLoader__.load({
 
       /** 卸载清理：不留悬空的倒计时定时器。 */
       useEffect(() => () => {
-        if (countdownTimerRef.current !== undefined && typeof window !== 'undefined') {
-          window.clearInterval(countdownTimerRef.current)
+        if (countdownTimerRef.current !== undefined) {
+          clearInterval(countdownTimerRef.current)
         }
       }, [])
 
       /** 话轮结束判定 → 进 2 秒反悔窗口（自动提交 ≠ 静默发送，§3.2）。 */
       const scheduleCountdown = useCallback(() => {
-        if (typeof window === 'undefined') return
+        if (typeof setInterval !== 'function') return
         if (turnPhaseRef.current !== 'listening') return
         // 空草稿永远不自动提交（那是长沉默的路，不是答完）。
         if (answerRef.current.trim() === '') return
         const deadline = Date.now() + 2000
         setTurnPhase('submitting')
         setCountdown({ deadline, remaining: 2000 })
-        countdownTimerRef.current = window.setInterval(() => {
+        countdownTimerRef.current = setInterval(() => {
           const remaining = deadline - Date.now()
           if (remaining <= 0) {
-            if (countdownTimerRef.current !== undefined) window.clearInterval(countdownTimerRef.current)
+            if (countdownTimerRef.current !== undefined) clearInterval(countdownTimerRef.current)
             countdownTimerRef.current = undefined
             setCountdown(undefined)
             // 走**现有** submitAnswer 同一条路（同一个 service 方法，§6 纪律）。
@@ -6214,6 +7211,8 @@ window.__ModuleLoader__.load({
 
       const webAsr = useAsr(appendRecognized)
       const segmentAsr = useSegmentAsr(appendRecognized, {
+        stream: audioOnly,
+        sessionId,
         language: voiceStatus.data?.asr?.language ?? 'zh',
         // 双层静音（§3.1）：450ms 转写分段照旧不动；这里是第二层话轮判定，
         // 共用同一条 VAD 帧时间线。armed/judge 每帧从 ref 读最新值。
@@ -6225,10 +7224,9 @@ window.__ModuleLoader__.load({
           // （一次回答只派活一次——新问题到达前，说的话进草稿不自动提交）。
           judge: autoDetectActive && turnPhase === 'listening' && !tts.speaking,
           listen: running && !paused && turnPhase === 'listening',
-          // 回声治理：面试官正在说（questioning 相位）时，麦克风分段的字节
-          // **不送去转写**——否则扬声器里的问题会被写成"候选人的回答"。
-          // 只丢字节，不动 VAD 时间线与判定（那条已经是对的，别顺手改）。
-          echoGuard: running && !paused && turnPhase === 'questioning',
+          // 回声治理：面试官正在播报（questioning 相位或 tts.speaking）时屏蔽转写，
+          // 并在退出 echoGuard 时立刻清空残余回声尾巴与跨轮停顿基线。
+          echoGuard: running && !paused && (turnPhase === 'questioning' || tts.speaking),
           silenceMs: turnEndSilenceMs,
         },
         onVoiceStart: () => {
@@ -6279,12 +7277,60 @@ window.__ModuleLoader__.load({
         }
         return undefined
       }, [transcript])
+      const lastQuestionKey = lastQuestion === undefined ? '' : `${lastQuestion.ts}|${lastQuestion.text}`
 
       const questionIndex = useMemo(() => {
         let count = 0
         for (const row of transcript) if (row.role === 'interviewer') count += 1
         return count
       }, [transcript])
+      const displayQuestionNo = session?.stats?.asked || questionIndex
+
+      // 挂载 LiveView 或切换 sessionId（首包到达）时：同步将 lastQuestionRef 与 lastSeenQuestionRef
+      // 初始化为当前已存在问题的唯一键（`${ts}|${text}`），彻底杜绝切回页面时在 listening 态重播旧问题，
+      // 同时允许面试官在新一轮合法重复相同问句。
+      const seededSessionIdRef = useRef(undefined)
+      const lastSeenQuestionRef = useRef('')
+      if (sessionId !== undefined && seededSessionIdRef.current !== sessionId) {
+        seededSessionIdRef.current = sessionId
+        lastQuestionRef.current = lastQuestionKey
+        lastSeenQuestionRef.current = lastQuestionKey
+      }
+      if (transcript.length === 0 && lastQuestionRef.current !== '') {
+        lastQuestionRef.current = ''
+        lastSeenQuestionRef.current = ''
+      }
+
+      const fullTranscriptLoaded = fullTranscript.sessionId === sessionId && Array.isArray(fullTranscript.rows)
+      const shownTranscript = useMemo(() => {
+        if (!fullTranscriptLoaded || transcript.length === 0) return transcript
+        const history = fullTranscript.rows
+        const firstVisible = transcript[0]
+        const cutIndex = history.findIndex(row => (
+          row.seq !== undefined && firstVisible.seq !== undefined
+            ? row.seq === firstVisible.seq
+            : row.ts === firstVisible.ts && row.role === firstVisible.role && row.text === firstVisible.text
+        ))
+        if (cutIndex >= 0) return [...history.slice(0, cutIndex), ...transcript]
+        const prefix = history.filter(row => (row.ts ?? 0) < (firstVisible.ts ?? 0))
+        return [...prefix, ...transcript]
+      }, [fullTranscriptLoaded, fullTranscript.rows, transcript])
+
+      const loadFullTranscript = useCallback(async () => {
+        if (typeof sessionId !== 'string' || sessionId === '' || fullTranscript.loading) return
+        const targetId = sessionId
+        setFullTranscript(previous => ({ ...previous, sessionId: targetId, loading: true }))
+        try {
+          const result = await apiGet('transcript', { session: targetId })
+          if (sessionIdRef.current !== targetId) return
+          const rows = Array.isArray(result?.transcript) ? result.transcript : []
+          setFullTranscript({ sessionId: targetId, rows, loading: false })
+        } catch (failure) {
+          if (sessionIdRef.current !== targetId) return
+          setFullTranscript(previous => ({ ...previous, loading: false }))
+          notify('完整转录没读出来', failure instanceof Error ? failure.message : String(failure), 'error')
+        }
+      }, [sessionId, fullTranscript.loading, notify])
 
       /**
        * 最近一轮回答的语流观察。
@@ -6312,13 +7358,13 @@ window.__ModuleLoader__.load({
         setSpeaking(true)
       }, [running, paused, config?.ttsProvider])
 
-      // 新问题自动朗读（可关）。
+      // 新问题自动朗读（可关）。按 `${ts}|${text}` 判重，支持新一轮合法重复相同问句。
       const speakLine = tts.speak
       useEffect(() => {
-        if (lastQuestion === undefined) return
+        if (lastQuestion === undefined || lastQuestionKey === '') return
         if (!speaking) return
-        if (lastQuestion.text === lastQuestionRef.current) return
-        lastQuestionRef.current = lastQuestion.text
+        if (lastQuestionKey === lastQuestionRef.current) return
+        lastQuestionRef.current = lastQuestionKey
         if (config?.ttsProvider === 'none') return
         // 播不出来要说一次（自动播放被拦、宿主模型没准备好…），不能静默。
         Promise.resolve(speakLine(lastQuestion.text, { rate: config?.ttsRate ?? 1 }))
@@ -6332,7 +7378,7 @@ window.__ModuleLoader__.load({
             )
           })
           .catch(() => { /* 播报失败不该影响面试 */ })
-      }, [lastQuestion, speaking, speakLine, config?.ttsProvider, config?.ttsRate, notify, tts.notice])
+      }, [lastQuestion, lastQuestionKey, speaking, speakLine, config?.ttsProvider, config?.ttsRate, notify, tts.notice])
 
       /**
        * 提交回答 —— **手动点按钮与自动倒计时走的是这同一个函数**。
@@ -6362,6 +7408,7 @@ window.__ModuleLoader__.load({
           answerSegmentsRef.current = []
           setAnswer('')
           setLongSilence(undefined)
+          setThinkingStalled(undefined)
           // 助手正在生成下一问：进入 thinking（舞台显示状态，§3.4）。
           setTurnPhase('thinking')
           onChanged()
@@ -6460,6 +7507,9 @@ window.__ModuleLoader__.load({
       // 于是「暂停后继续」漏了录制和朗读。现在把这套生命周期收成两个函数，
       // 开始 / 继续 / 续接 / 恢复板 / 暂停 / 结束 / 重置 / 卸载全部走它们。
       const runtimeRef = useRef(false)
+      const runtimeEpochRef = useRef(0)
+      const pendingRunningRef = useRef(false)
+      if (status === 'running') pendingRunningRef.current = false
       // 用户手动关掉朗读：这一场不再自动开口（暂停/续接不重置它）。
       const readMutedRef = useRef(false)
       // 自动朗读失败已经说过一次了（不刷屏）。
@@ -6475,16 +7525,6 @@ window.__ModuleLoader__.load({
 
       /**
        * 开录像：**按「谁在出画面」决定录什么。**
-       *
-       * | 情形 | 录什么 |
-       * |---|---|
-       * | 浏览器有画面（网页版 / 桌面端放行了摄像头） | 浏览器录整条流（音+视频，一个文件） |
-       * | 宿主在出画面（桌面端） | Host 录画面（**静音**）+ 浏览器录麦克风（音频文件） |
-       * | 都没有画面 | 只录麦克风（`recordAudio` 开着的话） |
-       *
-       * 失败**不挡面试**，但要把原因说出来（AGENTS §7）。
-       *
-       * @param {MediaStream|undefined} stream 刚申请到的流
        */
       const startAutoCapture = useCallback(async stream => {
         const cfg = configRef.current
@@ -6507,24 +7547,25 @@ window.__ModuleLoader__.load({
       }, [notify])
 
       /**
-       * 收录像：把两路都停掉并落盘（暂停 / 结束 / 重置 / 卸载都会走这里）。
+       * 收录像：把两路都停掉并落盘（暂停 / 结束 / 重置 / 切会话 / 卸载都会走这里）。
        *
-       * **先同步调用 recorder.stop()**，再等上传与宿主转码——设备随后被释放，
-       * 晚一步就吐不出最后一块数据了。
+       * **先同步调用 recorder.stop() 等尾块上传**，再由上层释放设备流。
        */
-      const stopAutoCapture = useCallback(async () => {
+      const stopAutoCapture = useCallback(async targetSessionId => {
         const captured = captureRef.current
-        const sid = sessionIdRef.current
+        const sid = targetSessionId ?? sessionIdRef.current
+        const needBrowserStop = captured.browser === true || autoRecorderRef.current?.recording === true
+        const needHostStop = captured.host === true || hostCameraRef.current?.recording === true
         captureRef.current = { browser: false, host: false }
         const saved = []
-        if (captured.browser === true) {
+        if (needBrowserStop) {
           const result = await autoRecorderRef.current.stop()
           if (result?.name !== undefined) {
             if (result.empty === true) notify('这段录像没录到内容', '设备可能没接通，或者没开几秒就停了。', 'warn')
             else saved.push(`${result.name}（${formatBytes(result.bytes)}）`)
           }
         }
-        if (captured.host === true && typeof sid === 'string' && sid !== '') {
+        if (needHostStop && typeof sid === 'string' && sid !== '') {
           const result = await hostCameraRef.current?.stopRecording(sid)
           if (typeof result?.name === 'string') saved.push(`${result.name}（${formatBytes(result.bytes)}）`)
         }
@@ -6534,12 +7575,25 @@ window.__ModuleLoader__.load({
       /**
        * **进入面试运行时**：接设备 → 开录制 → 开自动朗读。
        *
-       * @param {string} reason 哪扇门进来的（start / resume / continue / resume-board）
-       * @returns {Promise<{mic: boolean, cam: boolean, host: boolean}|undefined>}
+       * 每一次 `await` 之后核对 `epoch === runtimeEpochRef.current && runtimeRef.current === true`，
+       * 若期间已被 `leaveRuntime` 取消则立即清理退出，绝不留下孤儿流或亮着的摄像头灯。
        */
       const enterRuntime = useCallback(async reason => {
         if (runtimeRef.current === true) return undefined
         runtimeRef.current = true
+        const epoch = ++runtimeEpochRef.current
+        const isCancelled = () => epoch !== runtimeEpochRef.current || runtimeRef.current !== true
+        const cleanupCancelled = async () => {
+          ttsRef.current.stop()
+          try {
+            await stopAutoCapture()
+          } finally {
+            mediaApiRef.current.stop()
+            if (hostCameraRef.current?.active === true || mediaRegistry.hostActive) {
+              await hostCameraRef.current?.stop()
+            }
+          }
+        }
         let ready
         try {
           const stream = mediaApiRef.current.stream
@@ -6547,36 +7601,55 @@ window.__ModuleLoader__.load({
           if (stream === undefined || !micOk) {
             setAcquireStage({ text: '正在准备摄像头与麦克风…' })
             ready = await acquireMediaRef.current?.()
+            if (isCancelled()) {
+              await cleanupCancelled()
+              return undefined
+            }
           } else {
+            const hasBrowserCam = (stream.getVideoTracks?.() ?? []).length > 0
+            const hasHostCam = hostCameraRef.current?.active === true
             ready = {
               mic: true,
-              cam: (stream.getVideoTracks?.() ?? []).length > 0,
-              host: hostCameraRef.current?.active === true,
+              cam: hasBrowserCam || hasHostCam,
+              host: hasHostCam,
+              stream,
             }
           }
           await startAutoCapture(ready?.stream ?? stream)
+          if (isCancelled()) {
+            await cleanupCancelled()
+            return undefined
+          }
           const ttsOff = configRef.current?.ttsProvider === 'none'
           if (!ttsOff && readMutedRef.current !== true) setSpeaking(true)
           return ready
         } catch (error) {
+          if (isCancelled()) {
+            await cleanupCancelled()
+            return undefined
+          }
           // 进不了运行时也不能挡住面试（AGENTS §6.3）：如实说，然后继续。
           notify('面试环境没准备好', error instanceof Error ? error.message : String(error), 'warn')
           return ready
         }
-      }, [notify, startAutoCapture])
+      }, [notify, startAutoCapture, stopAutoCapture])
 
       /**
-       * **退出面试运行时**：停录制 → 停设备 → 停朗读。
-       *
-       * 反向顺序很关键：先收录制（还要读流），再释放设备。
+       * **退出面试运行时**：停朗读 → 停 MediaRecorder 等尾块上传与宿主录像落盘 → 停流与宿主摄像头。
        */
-      const leaveRuntime = useCallback(async reason => {
+      const leaveRuntime = useCallback(async (reason, targetSessionId = undefined) => {
+        runtimeEpochRef.current += 1
         runtimeRef.current = false
+        pendingRunningRef.current = false
         ttsRef.current.stop()
-        await stopAutoCapture()
-        const current = mediaApiRef.current
-        if (current.stream !== undefined) current.stop()
-        if (hostCameraRef.current?.active === true) void hostCameraRef.current.stop()
+        try {
+          await stopAutoCapture(targetSessionId)
+        } finally {
+          mediaApiRef.current.stop()
+          if (hostCameraRef.current?.active === true || mediaRegistry.hostActive) {
+            await hostCameraRef.current?.stop()
+          }
+        }
       }, [stopAutoCapture])
 
       // 状态驱动的那半边走 ref：effect 的依赖里不放函数，避免每次渲染重跑。
@@ -6585,39 +7658,30 @@ window.__ModuleLoader__.load({
 
       /**
        * 开始面试：**先把设备准备好，再让面试开始。**
-       *
-       * 用户点「开始面试」时只有一个念头：开始。旧实现只 POST /start——
-       * 进到面试间却是一片「未接通板」，摄像头、麦克风一个都没申请。
-       * 顺序应该反过来：此刻正是用户手势（权限窗唯一能弹出来的时机），
-       * 先接通麦克风（桌面端再加上宿主摄像头），再置 running。
-       *
-       * **设备失败不挡面试**（AGENTS §6.3）：没有麦克风就键盘，没有摄像头
-       * 就未接通板——但**结果要如实说出来**，不能用一句「已开始」盖过去。
        */
       const startInterview = useCallback(async () => {
-        // 这是整个面试里最可靠的一次用户手势：在这里解锁音频，
-        // 第一句提问自动播报时才不会被浏览器拦掉。
         unlockAudio()
         setPreparing(true)
         try {
-          // Host 端 startSession 置 running 并**异步派活开场**（§5.1）：
-          // 点完这一下，助手自己会开口，不需要再去 DSH 对话区做任何事。
           await apiPost(`sessions/${session.session.id}/start`, {})
-          // 本地先进 thinking：开场白由轮询带回来（新问题 → questioning）。
+          pendingRunningRef.current = true
+          setThinkingStalled(undefined)
           setTurnPhase('thinking')
-          // 设备 + 录制 + 自动朗读**统一走运行时**（和继续 / 续接同一条路）。
           const ready = await runtimeApiRef.current.enter('start')
           onChanged()
-          if (ready === undefined || (ready.mic !== true && ready.cam !== true)) {
+          const micReady = ready?.mic === true
+          const camReady = ready?.cam === true || ready?.host === true
+          if (ready === undefined || (!micReady && !camReady)) {
             notify('面试开始了', '设备没接上：提问照常、回答用键盘，面试不会中断。', 'warn')
-          } else if (ready.mic === true && ready.cam !== true) {
+          } else if (micReady && !camReady) {
             notify('面试开始了', '麦克风已接通；摄像头没接上——舞台会给画面留位置，随时可以补。', 'warn')
-          } else if (ready.cam === true && ready.mic !== true) {
+          } else if (camReady && !micReady) {
             notify('面试开始了', '摄像头已接通；麦克风没接上，回答用键盘。', 'warn')
           } else {
             notify('面试开始了', '摄像头与麦克风已接通。', 'ok')
           }
         } catch (failure) {
+          pendingRunningRef.current = false
           notify('没能开始', failure instanceof Error ? failure.message : String(failure), 'error')
         } finally {
           setPreparing(false)
@@ -6625,20 +7689,21 @@ window.__ModuleLoader__.load({
       }, [session?.session?.id, onChanged, notify])
 
       /**
-       * 续接一场**已结束**的面试：状态回 running，并在同一个手势里把设备接上。
-       *
-       * 和「继续面试」（paused → running）的区别只在服务端：续接不重开一轮，
-       * 中断的那段时间记进 pausedMs。客户端这边两者一样——接设备、开录制、朗读。
+       * 续接一场**已结束**的面试：状态回 running，进入 thinking 相态并接通设备与录制。
        */
       const continueInterview = useCallback(async () => {
         unlockAudio()
         setPreparing(true)
         try {
           await apiPost(`sessions/${session.session.id}/continue`, {})
+          pendingRunningRef.current = true
+          setThinkingStalled(undefined)
+          setTurnPhase('thinking')
           await runtimeApiRef.current.enter('continue')
           onChanged()
           notify('续接上了', '助手会从上一问接着问，不会重新开场。', 'ok')
         } catch (failure) {
+          pendingRunningRef.current = false
           notify('没法续接', failure instanceof Error ? failure.message : String(failure), 'error')
         } finally {
           setPreparing(false)
@@ -6647,7 +7712,7 @@ window.__ModuleLoader__.load({
 
       const finishInterview = useCallback(async () => {
         // 先开始收录像（同步 stop），再置 done；宿主转码可能要几秒，
-        // 不挡「已结束」的响应，保存好会再提示一次。
+        // 不挡「已结束」的响应，保存好后再刷新一次产物列表。
         const stopping = leaveRuntime('finish')
         try {
           await apiPost(`sessions/${session.session.id}/finish`, {})
@@ -6656,7 +7721,7 @@ window.__ModuleLoader__.load({
         } catch (failure) {
           notify('没能结束', failure instanceof Error ? failure.message : String(failure), 'error')
         }
-        void stopping
+        void stopping.finally(() => { onChanged?.() })
       }, [session?.session?.id, onChanged, notify, leaveRuntime])
 
       // `running` / `paused` / `status` 已在话轮状态机区块里提前定义。
@@ -6732,25 +7797,34 @@ window.__ModuleLoader__.load({
 
       // ── 话轮状态机编排（docs/TURN-TAKING.md §3/§6）──────────────────────
 
-      const questionSeededRef = useRef(false)
-      const lastSeenQuestionRef = useRef(undefined)
       const acquireMediaRef = useRef(undefined)
       acquireMediaRef.current = acquireMedia
+      const resumeArmedRef = useRef(undefined)
 
-      /** 切场次：本地状态全部属于上一场，全量清零（草稿、定时器、相态、识别）。 */
+      /** 切场次：强制复位运行时（按旧场次收尾录制并释放设备），全量清零本地状态。 */
       const lastSessionIdRef = useRef(sessionId)
       useEffect(() => {
         if (lastSessionIdRef.current === sessionId) return
+        const previousSessionId = lastSessionIdRef.current
         lastSessionIdRef.current = sessionId
+        if (previousSessionId !== undefined) {
+          void runtimeApiRef.current.leave('switch-session', previousSessionId)
+        } else {
+          runtimeEpochRef.current += 1
+          runtimeRef.current = false
+          pendingRunningRef.current = false
+        }
+        resumeArmedRef.current = undefined
         cancelCountdown()
         setAnswer('')
         answerSegmentsRef.current = []
         setLongSilence(undefined)
+        setThinkingStalled(undefined)
+        wakeAttemptRef.current = 0
+        setFullTranscript({ sessionId: undefined, rows: undefined, loading: false })
         setAutoDegraded(false)
         setModeOverride(undefined)
         setTurnPhase('idle')
-        questionSeededRef.current = false
-        lastSeenQuestionRef.current = undefined
         autoStartTriedRef.current = false
         spokeRef.current = false
         readMutedRef.current = false
@@ -6766,14 +7840,10 @@ window.__ModuleLoader__.load({
 
       /**
        * 初始相态推导（§6.6：崩溃/刷新恢复与手动继续走**同一条路**）。
-       *
-       * running 但本地状态机没起步（首次进入 / 页面刷新 / DSH 重启后重开）：
-       * 从转录最后一行推导相态，**不改 Host 状态、不派活**——助手会话没人
-       * 动过，转录停在原地，用户接着答就行。
        */
       useEffect(() => {
         if (status !== 'running') {
-          if (turnPhaseRef.current !== 'idle') setTurnPhase('idle')
+          if (!pendingRunningRef.current && turnPhaseRef.current !== 'idle') setTurnPhase('idle')
           return
         }
         if (turnPhaseRef.current !== 'idle') return
@@ -6788,60 +7858,67 @@ window.__ModuleLoader__.load({
 
       /** 新 interviewer turn 到达（轮询发现）→ questioning（§3 状态机）。 */
       useEffect(() => {
-        if (!questionSeededRef.current) {
-          // 挂载播种：转录里**已有**的提问不当作「新到达」重播一遍。
-          questionSeededRef.current = true
-          lastSeenQuestionRef.current = lastQuestion?.ts
-          return
-        }
-        const ts = lastQuestion?.ts
-        if (ts === undefined || ts === lastSeenQuestionRef.current) return
-        lastSeenQuestionRef.current = ts
-        if (status !== 'running') return
+        if (lastQuestionKey === '' || lastQuestionKey === lastSeenQuestionRef.current) return
+        lastSeenQuestionRef.current = lastQuestionKey
+        if (status !== 'running' && !pendingRunningRef.current) return
         spokeRef.current = false
         setLongSilence(undefined)
+        setThinkingStalled(undefined)
         setTurnPhase('questioning')
-      }, [lastQuestion, status])
+      }, [lastQuestionKey, status])
 
       /**
        * questioning → listening：**TTS 播报结束才武装判定**（半双工门控）。
        *
-       * 没开朗读就快速放行；开了朗读等首句合成（最多 8s），播完再切。
-       * 硬上限兜底：speaking 标志卡住（浏览器音色 onend 不回来之类）时
-       * 不能把面试卡死在 questioning——状态机坏了不塌面试（§3 规则 3）。
+       * 当 `tts.speaking` 尚未变为 `true` 但服务端 TTS 请求仍在拉取首包（`tts.loading`）期间，
+       * 不按 8s 盲目掐掉 `echoGuard`；只有 `tts` 既不在 `loading` 也不在 `speaking` 时才做超时兜底。
        */
       useEffect(() => {
-        if (turnPhase !== 'questioning' || typeof window === 'undefined') return undefined
-        const startedAt = Date.now()
-        const timer = window.setInterval(() => {
-          if (turnPhaseRef.current !== 'questioning') { window.clearInterval(timer); return }
-          if (ttsRef.current.speaking) { spokeRef.current = true; return }
-          const waited = Date.now() - startedAt
-          if (spokeRef.current) { window.clearInterval(timer); setTurnPhase('listening'); return }
+        if (turnPhase !== 'questioning' || typeof setInterval !== 'function') return undefined
+        let idleSince = Date.now()
+        const timer = setInterval(() => {
+          if (turnPhaseRef.current !== 'questioning') { clearInterval(timer); return }
+          if (ttsRef.current.speaking) {
+            spokeRef.current = true
+            idleSince = Date.now()
+            return
+          }
+          if (ttsRef.current.loading) {
+            idleSince = Date.now()
+            return
+          }
+          if (spokeRef.current) {
+            clearInterval(timer)
+            setTurnPhase('listening')
+            return
+          }
+          const idleWaited = Date.now() - idleSince
           const ttsExpected = speakingRef.current && configRef.current?.ttsProvider !== 'none'
-          if (!ttsExpected && waited > 700) { window.clearInterval(timer); setTurnPhase('listening'); return }
-          if (waited > 8000) { window.clearInterval(timer); setTurnPhase('listening') }
+          if (!ttsExpected && idleWaited > 700) {
+            clearInterval(timer)
+            setTurnPhase('listening')
+            return
+          }
+          if (idleWaited > 8000) {
+            clearInterval(timer)
+            setTurnPhase('listening')
+          }
         }, 250)
-        const cap = window.setTimeout(() => {
+        const cap = setTimeout(() => {
           if (turnPhaseRef.current === 'questioning') setTurnPhase('listening')
         }, 120000)
-        return () => { window.clearInterval(timer); window.clearTimeout(cap) }
+        return () => { clearInterval(timer); clearTimeout(cap) }
       }, [turnPhase])
 
       /**
        * 暂停（不管从哪条路来：面板按钮 / 助手 interview_pause / 轮询发现）。
-       *
-       * **指示灯必须灭**：用户人走了，摄像头麦克风还开着，比功能坏了更
-       * 严重（§6.3/§10.3）。stop 都是幂等的，重复执行无害。
-       *
-       * 录制也在这里收：离开运行时 = 停录制 + 停设备 + 停朗读，
-       * **一个入口**，不靠每个按钮自己记得。
        */
       useEffect(() => {
-        if (!paused) return
+        if (!paused || pendingRunningRef.current) return
         void runtimeApiRef.current.leave('paused')
         cancelCountdown()
         setLongSilence(undefined)
+        setThinkingStalled(undefined)
         if (turnPhaseRef.current !== 'idle') setTurnPhase('idle')
         try { segmentAsr.stop() } catch { /* 已停 */ }
         try { webAsr.stop() } catch { /* 已停 */ }
@@ -6849,15 +7926,12 @@ window.__ModuleLoader__.load({
 
       /**
        * **不在面试中 → 运行时要退干净。**
-       *
-       * 这兜住的是「不是我发起的」状态变化：助手调了 interview_pause、
-       * 另一处点了结束、重置把状态打回 draft。设备关灯、录制收尾、朗读停口
-       * 全在这一条里，不必每个入口各写一遍。
        */
       useEffect(() => {
-        if (status === 'running') return
+        if (status === 'running' || pendingRunningRef.current) return
         void runtimeApiRef.current.leave(`status:${status}`)
         cancelCountdown()
+        setThinkingStalled(undefined)
         if (turnPhaseRef.current !== 'idle') setTurnPhase('idle')
         try { segmentAsr.stop() } catch { /* 没开过 */ }
         try { webAsr.stop() } catch { /* 没开过 */ }
@@ -6899,17 +7973,24 @@ window.__ModuleLoader__.load({
 
       /**
        * 继续面试：Host 端 resumeSession 累计暂停时长并**异步派活唤醒助手**
-       * （§6.4）；媒体 / 录制 / 朗读在用户手势内重新起来，和「开始」同一条路。
-       * DSH 重启过也不怕：冷会话被 prompt 唤醒时历史完整重建（§6.5）。
+       * （§6.4）；进入 thinking 相态，媒体 / 录制 / 朗读在用户手势内重新起来。
        */
       const resumeInterview = useCallback(async () => {
+        unlockAudio()
+        setPreparing(true)
         try {
           await apiPost(`sessions/${session.session.id}/unpause`, {})
+          pendingRunningRef.current = true
+          setThinkingStalled(undefined)
+          setTurnPhase('thinking')
           await runtimeApiRef.current.enter('resume')
           onChanged()
           notify('面试继续', '助手正在重新对齐上下文，下一问马上来。', 'ok')
         } catch (failure) {
+          pendingRunningRef.current = false
           notify('没能继续', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setPreparing(false)
         }
       }, [session?.session?.id, onChanged, notify])
 
@@ -6938,6 +8019,10 @@ window.__ModuleLoader__.load({
       const retryDispatch = useCallback(async () => {
         try {
           const result = await apiPost(`sessions/${session.session.id}/agent-retry`, {})
+          if (result?.retried === true) {
+            setThinkingStalled(undefined)
+            setTurnPhase('thinking')
+          }
           notify(
             result?.retried === true ? '已重新发给助手' : '不用重发',
             result?.reason ?? result?.message,
@@ -6948,6 +8033,73 @@ window.__ModuleLoader__.load({
           notify('重发失败', failure instanceof Error ? failure.message : String(failure), 'error')
         }
       }, [session?.session?.id, notify, onChanged])
+
+      // ── thinking 相态防永久卡死：宿主 live 会话已不再 running 或超过 90s 无新提问时自动回退 listening ──
+      const liveAgentSnapshot = session?.session?.agents?.live ?? session?.liveAgent
+      const liveTaskSnapshot = session?.agentTasks?.live
+      const hostLiveSettled = liveAgentSnapshot?.running === false
+        || (typeof liveAgentSnapshot?.phase === 'string' && ['settled', 'blocked', 'gone'].includes(liveAgentSnapshot.phase))
+        || liveTaskSnapshot?.status === 'failed'
+      const hostLiveSettledRef = useRef(false)
+      hostLiveSettledRef.current = hostLiveSettled
+      const dispatchFailureRef = useRef(undefined)
+      dispatchFailureRef.current = dispatchFailure
+
+      useEffect(() => {
+        if (turnPhase !== 'thinking' || typeof setInterval !== 'function') {
+          thinkingStartedAtRef.current = 0
+          return undefined
+        }
+        const startedAt = Date.now()
+        thinkingStartedAtRef.current = startedAt
+        const checkStalled = () => {
+          if (turnPhaseRef.current !== 'thinking') return
+          const elapsed = Date.now() - startedAt
+          const failedNow = dispatchFailureRef.current !== undefined
+            && (dispatchFailureRef.current.at ?? startedAt) >= startedAt - 1000
+          // 留 12s 入队宽限期（与 Host AGENT_TASK_GRACE_MS 对齐），防止刚派活宿主尚未置 running 误判。
+          const settledNow = elapsed >= 12000 && hostLiveSettledRef.current === true
+          if (failedNow || settledNow || elapsed >= 90000) {
+            setTurnPhase('listening')
+            setThinkingStalled({ at: Date.now(), reason: failedNow ? 'failed' : settledNow ? 'settled' : 'timeout' })
+          }
+        }
+        const timer = setInterval(checkStalled, 1000)
+        return () => clearInterval(timer)
+      }, [turnPhase])
+
+      const wakeInterviewer = useCallback(async () => {
+        if (typeof sessionId !== 'string' || sessionId === '' || wakingInterviewer) return
+        setWakingInterviewer(true)
+        try {
+          if (dispatchFailure !== undefined) {
+            const retried = await apiPost(`sessions/${sessionId}/agent-retry`, {})
+            if (retried?.retried === true) {
+              setThinkingStalled(undefined)
+              setTurnPhase('thinking')
+              notify('已重新唤醒面试官', '请稍候，新提问到达后会自动播报。', 'ok')
+              onChanged?.()
+              return
+            }
+          }
+          const hasAnyDialogue = transcript.some(row => row.role === 'interviewer' || row.role === 'candidate')
+          const useStart = !hasAnyDialogue && wakeAttemptRef.current === 0
+          wakeAttemptRef.current += 1
+          if (useStart) {
+            await apiPost('agent/start', { sessionId })
+          } else {
+            await apiPost('agent/resume', { sessionId, pausedMinutes: 0 })
+          }
+          setThinkingStalled(undefined)
+          setTurnPhase('thinking')
+          notify('已重新唤醒面试官', '请稍候，新提问到达后会自动播报。', 'ok')
+          onChanged?.()
+        } catch (failure) {
+          notify('唤醒失败', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setWakingInterviewer(false)
+        }
+      }, [sessionId, wakingInterviewer, dispatchFailure, transcript, notify, onChanged])
 
       /** Live 页快捷切换（§4.3）：即时生效、写入 settings（下次面试保持）。 */
       const setAnswerMode = useCallback(mode => {
@@ -7059,7 +8211,7 @@ window.__ModuleLoader__.load({
         readFailedRef.current = false
         setSpeaking(true)
         if (questionText !== undefined) {
-          lastQuestionRef.current = questionText
+          lastQuestionRef.current = lastQuestionKey
           void trySpeak(questionText)
           return
         }
@@ -7117,7 +8269,7 @@ window.__ModuleLoader__.load({
             ? h('span', { key: 'th', className: 'iv-breathe', style: { display: 'inline-block' } }, '面试官正在思考…')
             : turnPhase === 'questioning'
               ? '正在播报提问'
-              : questionText === undefined ? '等待提问' : `第 ${questionIndex} 问`),
+              : questionText === undefined ? '等待提问' : `第 ${displayQuestionNo} 问`),
           questionText === undefined
             ? h('div', {
               key: 'idle',
@@ -7183,7 +8335,6 @@ window.__ModuleLoader__.load({
        * **只在挂载时判定一次**：本次挂载里用户自己点「开始面试」进入
        * running 的，不算中断恢复——那时该显示的还是常规的申请板。
        */
-      const resumeArmedRef = useRef(undefined)
       if (resumeArmedRef.current === undefined && session !== undefined) {
         resumeArmedRef.current = status === 'running' && media.stream === undefined && !hostCamera.active
       }
@@ -7321,7 +8472,10 @@ window.__ModuleLoader__.load({
           h('button', {
             key: 'go',
             style: S.btn('primary', media.busy || preparing),
-            onClick: () => { void runtimeApiRef.current.enter('resume-board') },
+            onClick: () => {
+              unlockAudio()
+              void runtimeApiRef.current.enter('resume-board')
+            },
           }, media.busy || hostCamera.busy || preparing ? '正在申请…' : '继续面试'),
           hostCameraButton,
           permissionRetryButton,
@@ -7512,14 +8666,14 @@ window.__ModuleLoader__.load({
                 }, title),
                 h(ClockBadge, { key: 'clock', ...clockProps(false) }),
               ]),
-              // 电平表：没画面也在跳，证明机器活着。出错时让位给错误说明。
+              // 电平表：没画面也在跳，证明机器活着（叶子节点独立 rAF，不触发 LiveView 重渲染）。
               media.error === undefined
                 ? h('div', {
                   key: 'level',
                   style: { display: 'flex', alignItems: 'center', gap: 10, flex: '0 0 auto' },
                 }, [
                   h(Meta, { key: 'l' }, '输入电平'),
-                  h(SegmentedMeter, { key: 'm', level: media.level }),
+                  h(LiveSegmentedMeter, { key: 'm', readLevel: media.readLevel, active: micOn }),
                 ])
                 : null,
               media.error === undefined
@@ -7717,16 +8871,19 @@ window.__ModuleLoader__.load({
               key: 'host-rec',
               style: S.btn(hostCamera.recording ? 'tally' : false, false),
               onClick: () => {
-                const sessionId = session?.session?.id ?? ''
+                const sid = session?.session?.id ?? ''
                 if (hostCamera.recording) {
-                  void hostCamera.stopRecording(sessionId).then(result => {
+                  captureRef.current.host = false
+                  void hostCamera.stopRecording(sid).then(result => {
                     if (result !== undefined) {
                       notify('录像已存到本机', `${result.name} 留在本场面试的卷宗目录里。`, 'ok')
                       onChanged?.()
                     }
                   })
                 } else {
-                  void hostCamera.startRecording(sessionId)
+                  void hostCamera.startRecording(sid).then(ok => {
+                    if (ok === true) captureRef.current.host = true
+                  })
                 }
               },
             }, hostCamera.recording ? '停止录制' : '开始录制')
@@ -7849,7 +9006,8 @@ window.__ModuleLoader__.load({
           style: { display: 'flex', alignItems: 'center', gap: 10 },
         }, [
           h(Meta, { key: 'l' }, '输入电平'),
-          h('div', { key: 'm', style: { flex: '1 1 auto', minWidth: 0 } }, h(SegmentedMeter, { level: media.level })),
+          h('div', { key: 'm', style: { flex: '1 1 auto', minWidth: 0 } },
+            h(LiveSegmentedMeter, { readLevel: media.readLevel, active: micOn })),
           h(Meta, { key: 's', tone: asr.active ? 'jade' : undefined }, asr.active ? '识别中' : '待命'),
         ]),
         acquireText === undefined
@@ -7891,9 +9049,29 @@ window.__ModuleLoader__.load({
           style: { display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', marginBottom: 8 },
         }, [
           h(Meta, { key: 't' }, '速记'),
-          h(Meta, { key: 'n' }, `${transcript.length} 轮`),
+          h(Meta, { key: 'n' }, `${session?.transcriptTotal ?? shownTranscript.length} 轮`),
         ]),
-        transcript.length === 0
+        session?.transcriptTruncated === true && !fullTranscriptLoaded
+          ? h('div', {
+            key: 'trunc',
+            style: {
+              display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap',
+              padding: '6px 10px', marginBottom: 8, borderRadius: RADIUS.sm,
+              background: C.well, border: `1px solid ${C.ruleSoft}`,
+            },
+          }, [
+            h(Quiet, { key: 'tq', style: { padding: 0 } },
+              `仅显示最近 ${transcript.length} 条（共 ${session?.transcriptTotal ?? transcript.length} 条）`),
+            h('button', {
+              key: 'tbtn',
+              type: 'button',
+              disabled: fullTranscript.loading,
+              style: { ...S.btn(false, fullTranscript.loading), padding: '4px 10px', fontSize: TYPE.sub.fontSize },
+              onClick: () => { void loadFullTranscript() },
+            }, fullTranscript.loading ? '正在加载…' : '加载完整历史转录'),
+          ])
+          : null,
+        shownTranscript.length === 0
           // 空速记不能只是一行小字挂在半空的浮起面板里——那会让右栏
           // 「只剩按钮 + 一大片空」，立体感整个塌掉。给一个占满的凹位。
           ? h('div', {
@@ -7903,11 +9081,11 @@ window.__ModuleLoader__.load({
               alignItems: 'center', justifyContent: 'center',
             },
           }, h(Empty, { key: 'empty', title: '还没有速记' }))
-          : h('div', { key: 'l' }, transcript.map((row, index) => {
+          : h('div', { key: 'l' }, shownTranscript.map((row, index) => {
             const asked = row.role === 'interviewer'
             const answered = row.role === 'candidate'
             return h('div', {
-              key: `${row.ts}-${index}`,
+              key: `${row.seq ?? row.ts}-${index}`,
               style: {
                 display: 'flex', gap: 10, alignItems: 'baseline', padding: '7px 0',
                 borderBottom: `1px solid ${C.ruleSoft}`,
@@ -8021,6 +9199,29 @@ window.__ModuleLoader__.load({
               onClick: () => { void retryDispatch() },
             }, '重新发给助手'),
           ]),
+        thinkingStalled !== undefined && running && !paused
+          ? h('div', {
+            key: 'wake',
+            style: {
+              display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap',
+              padding: '8px 12px', borderRadius: RADIUS.sm,
+              border: `1px solid ${TONES.amber.edge}`,
+              background: TONES.amber.wash,
+            },
+          }, [
+            h('div', {
+              key: 'wt',
+              style: { ...TYPE.sub, color: C.amber, minWidth: 0, flex: '1 1 auto', lineHeight: 1.6 },
+            }, '暂未收到面试官的新提问，已为你切回可作答状态。'),
+            h('button', {
+              key: 'wb',
+              type: 'button',
+              disabled: wakingInterviewer,
+              style: { ...S.btn(false, wakingInterviewer), flex: '0 0 auto' },
+              onClick: () => { void wakeInterviewer() },
+            }, wakingInterviewer ? '正在唤醒…' : '未收到新提问 · 重新唤醒面试官'),
+          ])
+          : null,
         // 报告派出去之后：loading 由 Host 的 task 状态驱动（成功即消失，
         // 失败/超时带原因与下一步），客户端不自己计时——没有终点的转圈是假活。
         h(AgentTaskRow, {
@@ -8144,26 +9345,36 @@ window.__ModuleLoader__.load({
       const tooShortForReport = durationMs > 0 && durationMs < 3 * 60 * 1000
       const reportTask = session?.agentTasks?.report
       const reportWaiting = reportTask?.status === 'waiting'
+      const [busy, setBusy] = useState('')
       const dismissTask = async kind => {
+        if (busy !== '') return
+        setBusy('dismiss')
         try {
           await apiPost('agent/task', { sessionId: session?.session?.id, kind, action: 'dismiss' })
           onChanged?.()
         } catch (failure) {
           notify('没清掉', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setBusy('')
         }
       }
       const dispatchReport = async () => {
-        if (reportWaiting) return
+        if (reportWaiting || busy !== '') return
+        setBusy('report')
         try {
           const result = await apiPost('agent/report', { sessionId: session?.session?.id })
           notify('已让助手写报告', result?.message ?? '产出后会自动出现在这里。', 'ok')
           onChanged?.()
         } catch (failure) {
           notify('派不出去', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setBusy('')
         }
       }
       /** 看完报告还能接着面：续接回面试间（转录、底稿、计时都保留）。 */
       const continueSession = async () => {
+        if (busy !== '') return
+        setBusy('continue')
         try {
           await apiPost(`sessions/${session?.session?.id}/continue`, {})
           notify('续接上了', '去「面试中」，助手会从上一问接着问。', 'ok')
@@ -8171,6 +9382,8 @@ window.__ModuleLoader__.load({
           props.onGoLive?.()
         } catch (failure) {
           notify('没法续接', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setBusy('')
         }
       }
 
@@ -8210,19 +9423,21 @@ window.__ModuleLoader__.load({
             session?.session?.status === 'done'
               ? h('button', {
                 key: 'cont',
-                style: S.btn(false, false),
+                style: S.btn(false, busy !== ''),
+                disabled: busy !== '',
                 title: '续接这场面试：转录、底稿、计时都保留，接着上一问继续',
                 onClick: () => { void continueSession() },
-              }, '续接面试')
+              }, busy === 'continue' ? '续接中…' : '续接面试')
               : null,
             report === ''
               ? null
               : h('button', {
                 key: 're',
-                style: S.btn(false, reportWaiting),
+                style: S.btn(false, reportWaiting || busy !== ''),
+                disabled: reportWaiting || busy !== '',
                 title: '让助手重新写一份',
                 onClick: () => { void dispatchReport() },
-              }, reportWaiting ? '生成中…' : '重新生成'),
+              }, reportWaiting || busy === 'report' ? '生成中…' : '重新生成'),
           ]),
         ]),
 
@@ -8254,9 +9469,10 @@ window.__ModuleLoader__.load({
               title: tooShortForReport ? `这场只有 ${formatClock(durationMs)}` : '还没有报告',
               action: h('button', {
                 key: 'go',
-                style: S.btn('primary', reportWaiting),
+                style: S.btn('primary', reportWaiting || busy !== ''),
+                disabled: reportWaiting || busy !== '',
                 onClick: () => { void dispatchReport() },
-              }, reportWaiting ? '助手正在写报告…' : tooShortForReport ? '仍然生成' : '让助手写报告'),
+              }, reportWaiting || busy === 'report' ? '助手正在写报告…' : tooShortForReport ? '仍然生成' : '让助手写报告'),
             }),
             tooShortForReport
               ? h(Quiet, { key: 'q', tone: 'warn' }, '太短的一场分析不出什么；真需要就点「仍然生成」。')
@@ -8328,38 +9544,77 @@ function SettingsView(props) {
   const [secretEdit, setSecretEdit] = useState(undefined)
   // 清除要两步（防手滑，不是防呆）。
   const [clearArm, setClearArm] = useState('')
+  const purgeArmTimerRef = useRef(undefined)
+  const clearArmTimerRef = useRef(undefined)
+  const ttsAudioRef = useRef(undefined)
+  const ttsObjectUrlRef = useRef(undefined)
 
-  // 首次拿到快照时，用**面板设置**填表单（没设置过的项留空，让 placeholder 显示生效值）。
+  const clearPurgeArmTimer = useCallback(() => {
+    if (purgeArmTimerRef.current !== undefined) {
+      clearTimeout(purgeArmTimerRef.current)
+      purgeArmTimerRef.current = undefined
+    }
+  }, [])
+
+  const clearCredArmTimer = useCallback(() => {
+    if (clearArmTimerRef.current !== undefined) {
+      clearTimeout(clearArmTimerRef.current)
+      clearArmTimerRef.current = undefined
+    }
+  }, [])
+
+  const releaseTtsPreview = useCallback(() => {
+    if (ttsAudioRef.current !== undefined) {
+      try { ttsAudioRef.current.pause() } catch { /* 忽略 */ }
+      ttsAudioRef.current.onended = null
+      ttsAudioRef.current.onerror = null
+      ttsAudioRef.current = undefined
+    }
+    if (ttsObjectUrlRef.current !== undefined) {
+      try { URL.revokeObjectURL(ttsObjectUrlRef.current) } catch { /* 忽略 */ }
+      ttsObjectUrlRef.current = undefined
+    }
+  }, [])
+
+  useEffect(() => () => {
+    clearPurgeArmTimer()
+    clearCredArmTimer()
+    releaseTtsPreview()
+  }, [clearPurgeArmTimer, clearCredArmTimer, releaseTtsPreview])
+
+  // 首次拿到快照时，用**面板设置**填表单（开关项统一从 effective ?? settings ?? true 初始化）。
   useEffect(() => {
     if (form !== undefined || data === undefined) return
     const settings = data.settings ?? {}
+    const eff = data.effective ?? {}
     setForm({
-      asrProvider: settings.asrProvider ?? 'auto',
+      asrProvider: settings.asrProvider ?? eff.asrProvider ?? 'auto',
       asrBaseUrl: settings.asrBaseUrl ?? '',
       asrModel: settings.asrModel ?? '',
       asrApiKeyEnv: settings.asrApiKeyEnv ?? '',
       asrGroupId: settings.asrGroupId ?? '',
       asrLanguage: settings.asrLanguage ?? '',
-      ttsProvider: settings.ttsProvider ?? 'auto',
+      ttsProvider: settings.ttsProvider ?? eff.ttsProvider ?? 'auto',
       ttsModel: settings.ttsModel ?? '',
       ttsVoice: settings.ttsVoice ?? '',
       ttsBaseUrl: settings.ttsBaseUrl ?? '',
       ttsApiKeyEnv: settings.ttsApiKeyEnv ?? '',
       ttsGroupId: settings.ttsGroupId ?? '',
-      ttsFormat: settings.ttsFormat ?? 'mp3',
+      ttsFormat: settings.ttsFormat || eff.ttsFormat || 'mp3',
       ttsRate: settings.ttsRate === undefined ? '' : String(settings.ttsRate),
       ttsStyle: settings.ttsStyle ?? '',
-      cameraBackend: settings.cameraBackend ?? 'auto',
+      ttsReferenceAudio: settings.ttsReferenceAudio ?? '',
+      cameraBackend: settings.cameraBackend ?? eff.cameraBackend ?? 'auto',
       ffmpegPath: settings.ffmpegPath ?? '',
       chromiumPath: settings.chromiumPath ?? '',
-      recordVideo: settings.recordVideo,
-      recordAudio: settings.recordAudio,
-      guardEnabled: settings.guardEnabled,
+      recordVideo: (eff.recordVideo ?? settings.recordVideo ?? true) !== false,
+      recordAudio: (eff.recordAudio ?? settings.recordAudio ?? true) !== false,
+      guardEnabled: (eff.guardEnabled ?? settings.guardEnabled ?? true) !== false,
       // 回答节奏（docs/TURN-TAKING.md §4.2）：默认 manual——与升级前行为一致。
-      answerMode: settings.answerMode ?? 'manual',
+      answerMode: eff.answerMode ?? settings.answerMode ?? 'manual',
       turnEndSilenceMs: settings.turnEndSilenceMs === undefined ? '' : String(settings.turnEndSilenceMs),
       // 虚拟面试官：有效值优先（配置文件写 off 时，面板不该显示成开）。
-      interviewerAvatar: (data.effective?.interviewerAvatar ?? settings.interviewerAvatar) !== 'off',
+      interviewerAvatar: (eff.interviewerAvatar ?? settings.interviewerAvatar) !== 'off',
       // 用哪一份形象：Host 解析过的那一个（未知/空都已经是默认那份）。
       interviewerStyle: data.avatar?.selected ?? '',
     })
@@ -8372,11 +9627,16 @@ function SettingsView(props) {
     for (const [key, value] of Object.entries(patch)) {
       if (value === undefined) continue
       if (key === 'ttsRate' || key === 'turnEndSilenceMs') {
-        if (value === '') continue
-        const number = Number(value)
+        const trimmedNum = String(value).trim()
+        if (trimmedNum === '') {
+          // 清空后保存 = 恢复默认值（ttsRate 默认 1，turnEndSilenceMs 默认 2000）。
+          cleaned[key] = key === 'ttsRate' ? 1 : 2000
+          continue
+        }
+        const number = Number(trimmedNum)
         if (!Number.isFinite(number)) {
           notify('没保存', key === 'ttsRate' ? '语速必须是数字' : '静音阈值必须是数字（毫秒）', 'error')
-          return
+          return false
         }
         cleaned[key] = number
         continue
@@ -8388,27 +9648,60 @@ function SettingsView(props) {
     setBusy(label)
     try {
       const result = await apiPost('settings', cleaned)
-      const invalid = result?.invalid ?? []
-      const ignored = result?.ignored ?? []
-      const problems = [...invalid, ...ignored]
-      notify(
-        problems.length === 0 ? '已保存' : '部分没保存',
-        problems.length === 0 ? undefined : problems.map(item => item.reason).join('；'),
-        problems.length === 0 ? 'ok' : 'error',
-      )
+      const invalid = Array.isArray(result?.invalid) ? result.invalid : []
+      const ignored = Array.isArray(result?.ignored) ? result.ignored : []
+      const explicitSet = new Set(Array.isArray(data?.explicit) ? data.explicit : [])
+      const lockedExtra = []
+      for (const [key, submitted] of Object.entries(cleaned)) {
+        if (!explicitSet.has(key)) continue
+        if (ignored.some(item => item.key === key) || invalid.some(item => item.key === key)) continue
+        const effVal = data?.effective?.[key]
+        if (effVal !== undefined && submitted !== effVal) {
+          lockedExtra.push({
+            key,
+            reason: `${key} 已在 cordis.patch.yml 中锁定（当前生效值：${String(effVal)}）`,
+          })
+        }
+      }
+      const allIgnored = [...ignored, ...lockedExtra].map(item => ({
+        ...item,
+        reason: typeof item.reason === 'string' && item.reason.includes('cordis.patch.yml')
+          ? item.reason
+          : `${item.reason ?? item.key}（受 cordis.patch.yml 锁定）`,
+      }))
+      const problems = [...invalid, ...allIgnored]
+      if (problems.length > 0) {
+        const eff = data?.effective ?? {}
+        const avatarData = data?.avatar
+        setForm(previous => {
+          if (previous === undefined) return previous
+          const next = { ...previous }
+          for (const item of problems) {
+            const k = item?.key
+            if (typeof k !== 'string' || !(k in next)) continue
+            next[k] = formValueFromEffective(k, eff, avatarData)
+          }
+          return next
+        })
+      }
+      if (problems.length > 0 || options.silentSuccess !== true) {
+        notify(
+          problems.length === 0 ? '已保存' : (invalid.length > 0 ? '部分没保存' : '部分字段被配置文件锁定'),
+          problems.length === 0 ? undefined : problems.map(item => item.reason).join('；'),
+          problems.length === 0 ? 'ok' : 'error',
+        )
+      }
       snapshot.refresh()
       // **设置落盘了，面板手里那份有效配置要跟上。**
-      //
-      // 面板读的是 `config` 端点的有效值（面试官形象、播报服务、录像开关都在
-      // 那儿），而它启动时只取一次。不喊这一声，面板就一直拿着旧的：
-      // 「设置页改了，面试间里没变」——面试官形象换不掉就是这个断点。
       onChanged?.()
+      return invalid.length === 0
     } catch (failure) {
       notify('没保存', failure instanceof Error ? failure.message : String(failure), 'error')
+      return false
     } finally {
       setBusy('')
     }
-  }, [notify, snapshot, onChanged])
+  }, [data, notify, snapshot, onChanged])
 
   const runDiagnose = useCallback(async () => {
     setBusy('diagnose')
@@ -8425,10 +9718,15 @@ function SettingsView(props) {
 
   const purgeEmpty = useCallback(async () => {
     if (!purgeArm) {
+      clearPurgeArmTimer()
       setPurgeArm(true)
-      setTimeout(() => setPurgeArm(false), 5000)
+      purgeArmTimerRef.current = setTimeout(() => {
+        purgeArmTimerRef.current = undefined
+        setPurgeArm(false)
+      }, 5000)
       return
     }
+    clearPurgeArmTimer()
     setBusy('purge')
     try {
       const result = await apiPost('sessions/cleanup', {})
@@ -8441,7 +9739,7 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [purgeArm, notify, snapshot])
+  }, [purgeArm, clearPurgeArmTimer, notify, snapshot])
 
   const prepareModel = useCallback(async () => {
     setBusy('model')
@@ -8486,10 +9784,15 @@ function SettingsView(props) {
   const clearCredential = useCallback(async (kind, ref) => {
     if (ref === '') { notify('没清除', '先选一个服务或凭据名。', 'error'); return }
     if (clearArm !== kind) {
+      clearCredArmTimer()
       setClearArm(kind)
-      setTimeout(() => setClearArm(''), 5000)
+      clearArmTimerRef.current = setTimeout(() => {
+        clearArmTimerRef.current = undefined
+        setClearArm(current => (current === kind ? '' : current))
+      }, 5000)
       return
     }
+    clearCredArmTimer()
     setClearArm('')
     setBusy('secret')
     try {
@@ -8505,7 +9808,7 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [clearArm, notify, snapshot])
+  }, [clearArm, clearCredArmTimer, notify, snapshot])
 
   /** 现场录 2 秒 → 16 kHz 单声道 WAV（识别服务要的是波形，不是 webm）。 */
   const recordTestSample = useCallback(async () => {
@@ -8538,8 +9841,24 @@ function SettingsView(props) {
     }
   }, [])
 
-  /** 播报测试：**真跑**当前链路；浏览器音色那条 Host 合成不了，就用面板自己的语音播一句。 */
+  /** 播报测试：**真跑**当前链路；若有未保存草稿先自动落盘，再跑测试；如实回报播放被拦并回收 Blob URL。 */
   const testTts = useCallback(async () => {
+    if (form !== undefined && isVoiceSectionDirty('tts', form, data?.settings, data?.effective)) {
+      const saved = await save({
+        ttsProvider: form.ttsProvider,
+        ttsModel: form.ttsModel,
+        ttsVoice: form.ttsVoice,
+        ttsBaseUrl: form.ttsBaseUrl,
+        ttsApiKeyEnv: form.ttsApiKeyEnv,
+        ttsGroupId: form.ttsGroupId,
+        ttsFormat: form.ttsFormat,
+        ttsRate: form.ttsRate,
+        ttsStyle: form.ttsStyle,
+        ttsReferenceAudio: form.ttsReferenceAudio,
+      }, 'tts-test', { allowEmpty: true, silentSuccess: true })
+      if (!saved) return
+    }
+    releaseTtsPreview()
     setBusy('tts-test')
     setTtsTest(undefined)
     try {
@@ -8547,12 +9866,41 @@ function SettingsView(props) {
       if (result?.ok === true && typeof result.audioBase64 === 'string' && result.audioBase64 !== '') {
         const url = URL.createObjectURL(base64ToBlob(result.audioBase64, result.mimeType))
         const audio = new Audio(url)
-        audio.onended = () => URL.revokeObjectURL(url)
-        await audio.play().catch(() => { /* 自动播放被拦：链路本身已通，如实说 */ })
+        ttsObjectUrlRef.current = url
+        ttsAudioRef.current = audio
+        let revoked = false
+        const revoke = () => {
+          if (revoked) return
+          revoked = true
+          if (ttsObjectUrlRef.current === url) ttsObjectUrlRef.current = undefined
+          if (ttsAudioRef.current === audio) ttsAudioRef.current = undefined
+          try { URL.revokeObjectURL(url) } catch { /* 忽略 */ }
+        }
+        audio.onended = revoke
+        audio.onerror = revoke
+        let playRejected
+        try {
+          await audio.play()
+        } catch (playErr) {
+          revoke()
+          playRejected = playErr instanceof Error ? playErr.message : String(playErr)
+        }
+        const metaDetail = [result.model, result.voice].filter(part => part !== undefined && part !== '').join(' · ')
+        if (playRejected !== undefined) {
+          setTtsTest({
+            ok: false,
+            line: `${result.label || result.provider || '模型'} · ${Math.round(result.ms ?? 0)} ms · 播放被浏览器拦截`,
+            detail: [
+              metaDetail,
+              `合成已成功，但浏览器拒绝自动播放（${playRejected}）。请点击页面任意处解锁音频后再试。`,
+            ].filter(part => part !== '').join(' — '),
+          })
+          return
+        }
         setTtsTest({
           ok: true,
           line: `${result.label || result.provider || '模型'} · ${Math.round(result.ms ?? 0)} ms · 已播放`,
-          detail: [result.model, result.voice].filter(part => part !== undefined && part !== '').join(' · '),
+          detail: metaDetail,
         })
         return
       }
@@ -8574,10 +9922,21 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [])
+  }, [form, data, save, releaseTtsPreview])
 
-  /** 识别测试：录 2 秒 → 走完整回落链 → 回显结果、链路、耗时、每次尝试。 */
+  /** 识别测试：若有未保存草稿先自动落盘，再录 2 秒 → 走完整回落链 → 回显结果、链路、耗时、每次尝试。 */
   const testAsr = useCallback(async () => {
+    if (form !== undefined && isVoiceSectionDirty('asr', form, data?.settings, data?.effective)) {
+      const saved = await save({
+        asrProvider: form.asrProvider,
+        asrBaseUrl: form.asrBaseUrl,
+        asrModel: form.asrModel,
+        asrApiKeyEnv: form.asrApiKeyEnv,
+        asrGroupId: form.asrGroupId,
+        asrLanguage: form.asrLanguage,
+      }, 'asr-test', { allowEmpty: true, silentSuccess: true })
+      if (!saved) return
+    }
     setBusy('asr-test')
     setAsrTest(undefined)
     try {
@@ -8602,7 +9961,7 @@ function SettingsView(props) {
     } finally {
       setBusy('')
     }
-  }, [recordTestSample])
+  }, [form, data, save, recordTestSample])
 
   if (data === undefined || form === undefined) {
     return h('div', { style: { ...S.card, padding: '18px 20px', color: C.boneFaint, ...TYPE.sub } },
@@ -8814,7 +10173,7 @@ function SettingsView(props) {
           width: 14, height: 14, borderRadius: 4, flex: '0 0 auto',
           border: `1px solid ${themeFollow === true ? 'transparent' : C.rule}`,
           background: themeFollow === true ? C.primaryText : 'transparent',
-          color: C.primaryTop, fontSize: 10, lineHeight: 1,
+          color: C.primaryTop, fontSize: TYPE.nano.fontSize, lineHeight: 1,
           boxShadow: themeFollow === true ? 'none' : `inset 0 1px 0 ${C.hiSoft}`,
         },
       }, themeFollow === true ? '✓' : ''),
@@ -8973,6 +10332,12 @@ function SettingsView(props) {
   const asrNeedsGroupId = (asrPreset?.protocol ?? '') === 'minimax'
   const ttsNeedsGroupId = (ttsPreset?.protocol ?? '') === 'minimax'
   const ttsNeedsStyle = (ttsPreset?.protocol ?? '') === 'chat-audio'
+  const ttsNeedsReferenceAudio = /voiceclone/i.test(currentTtsModel)
+  const KEYLESS_PROVIDERS = new Set(['auto', 'host', 'baidu', 'edge', 'browser', 'none'])
+  const asrKeyless = asrPreset !== undefined ? asrPreset.keyless === true : KEYLESS_PROVIDERS.has(form.asrProvider)
+  const ttsKeyless = ttsPreset !== undefined ? ttsPreset.keyless === true : KEYLESS_PROVIDERS.has(form.ttsProvider)
+  const asrDirty = isVoiceSectionDirty('asr', form, data.settings, effective)
+  const ttsDirty = isVoiceSectionDirty('tts', form, data.settings, effective)
   // 预设供应商 = 端点/协议/凭据名/模型已经配好的一对，只读；要自定义端点选
   // 「OpenAI 兼容 · 自定义端点」。
   const asrLocked = asrPreset?.locked === true
@@ -9021,7 +10386,7 @@ function SettingsView(props) {
           ? field('asrGroupId', 'Group ID（MiniMax 可选）', input('asrGroupId', effective.asrGroupId || '留空 = 不带 GroupId'))
           : null,
       ]),
-      credentialRow('cred', 'asr', '凭据'),
+      asrKeyless ? null : credentialRow('cred', 'asr', '凭据'),
       actions([
         h('button', {
           key: 'save',
@@ -9040,6 +10405,9 @@ function SettingsView(props) {
           style: S.btn(false, busy === 'asr-test' || recording),
           onClick: testAsr,
         }, busy === 'asr-test' || recording ? '录音 2 秒…' : '测试识别'),
+        asrDirty
+          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点测试将先自动保存')
+          : null,
       ]),
       testLine('test', asrTest),
       asrQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } }, asrQuiet),
@@ -9048,7 +10416,7 @@ function SettingsView(props) {
     section('tts', '语音播报', [
       nowRow('now', '现在用', ttsSummary, tts.reason),
       h('div', { key: 'g', style: grid }, [
-        field('ttsProvider', '服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv'])),
+        field('ttsProvider', '服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv', 'ttsStyle', 'ttsReferenceAudio'])),
         ttsLocked
           ? field('ttsFixed', '端点（固定）', readonly('fixed', ttsPreset?.baseUrl ?? ''))
           : field('ttsBaseUrl', '端点', input('ttsBaseUrl', effective.ttsBaseUrl || ttsPreset?.baseUrl || '留空用该服务默认')),
@@ -9070,8 +10438,11 @@ function SettingsView(props) {
         ttsNeedsStyle
           ? field('ttsStyle', '风格指令（可选）', input('ttsStyle', effective.ttsStyle || '例如：语速偏慢、沉稳'))
           : null,
+        ttsNeedsReferenceAudio
+          ? field('ttsReferenceAudio', '参考音频路径（复刻样本）', input('ttsReferenceAudio', effective.ttsReferenceAudio || '本机 mp3 / wav 路径（5–30 秒，≤10 MB）'))
+          : null,
       ]),
-      credentialRow('cred', 'tts', '凭据'),
+      ttsKeyless ? null : credentialRow('cred', 'tts', '凭据'),
       actions([
         h('button', {
           key: 'save',
@@ -9086,6 +10457,7 @@ function SettingsView(props) {
             ttsFormat: form.ttsFormat,
             ttsRate: form.ttsRate,
             ttsStyle: form.ttsStyle,
+            ttsReferenceAudio: form.ttsReferenceAudio,
           }, 'tts', { allowEmpty: true }),
         }, busy === 'tts' ? '保存中…' : '保存播报设置'),
         h('button', {
@@ -9093,6 +10465,9 @@ function SettingsView(props) {
           style: S.btn(false, busy === 'tts-test'),
           onClick: testTts,
         }, busy === 'tts-test' ? '合成中…' : '测试播报'),
+        ttsDirty
+          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点测试将先自动保存')
+          : null,
       ]),
       testLine('test', ttsTest),
       ttsQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } }, ttsQuiet),
@@ -9293,6 +10668,48 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
   return `服务默认 · ${preset.apiKeyEnv}`
 }
 
+/** 将服务端真实生效值映射回设置表单字段类型（用于 ignored / invalid 锁定回填）。 */
+function formValueFromEffective(key, effective = {}, avatarData = undefined) {
+  if (key === 'recordVideo' || key === 'recordAudio' || key === 'guardEnabled') {
+    return (effective[key] ?? true) !== false
+  }
+  if (key === 'interviewerAvatar') return (effective.interviewerAvatar ?? 'on') !== 'off'
+  if (key === 'interviewerStyle') return avatarData?.selected ?? effective.interviewerStyle ?? ''
+  if (key === 'ttsRate' || key === 'turnEndSilenceMs') {
+    return effective[key] === undefined ? '' : String(effective[key])
+  }
+  if (key === 'ttsFormat') return effective.ttsFormat || 'mp3'
+  if (key === 'asrProvider' || key === 'ttsProvider' || key === 'cameraBackend') {
+    return effective[key] || 'auto'
+  }
+  if (key === 'answerMode') return effective.answerMode || 'manual'
+  return String(effective[key] ?? '')
+}
+
+/** 检测识别/播报表单是否存在尚未保存的草稿改动。 */
+function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
+  if (form === undefined) return false
+  const str = value => String(value ?? '').trim()
+  if (kind === 'asr') {
+    const savedProvider = settings.asrProvider ?? effective.asrProvider ?? 'auto'
+    if (str(form.asrProvider || 'auto') !== str(savedProvider)) return true
+    for (const key of ['asrBaseUrl', 'asrModel', 'asrApiKeyEnv', 'asrGroupId', 'asrLanguage']) {
+      if (str(form[key]) !== str(settings[key])) return true
+    }
+    return false
+  }
+  const savedProvider = settings.ttsProvider ?? effective.ttsProvider ?? 'auto'
+  if (str(form.ttsProvider || 'auto') !== str(savedProvider)) return true
+  const savedFormat = settings.ttsFormat || effective.ttsFormat || 'mp3'
+  if (str(form.ttsFormat || 'mp3') !== str(savedFormat)) return true
+  const savedRate = settings.ttsRate === undefined ? '' : String(settings.ttsRate)
+  if (str(form.ttsRate) !== savedRate) return true
+  for (const key of ['ttsModel', 'ttsVoice', 'ttsBaseUrl', 'ttsApiKeyEnv', 'ttsGroupId', 'ttsStyle', 'ttsReferenceAudio']) {
+    if (str(form[key]) !== str(settings[key])) return true
+  }
+  return false
+}
+
     // ── panel ─────────────────────────────────────────────────────────────
 
     /**
@@ -9455,36 +10872,59 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
      * 面板外的一次点击，是不是**宿主的窗口陈设**？
      *
      * 保护只该拦「离开面试间」的动作——换场次、切到别的插件面板。
-     * 而侧栏的**折叠/展开**、窗口那一排图标、顶部标签，点完人还在面试间里，
-     * 拦下来纯属误伤（用户点一下「收起侧栏」，却弹出一个「确定要离开？」）。
+     * 而侧栏的**折叠/展开**按钮、窗口标题栏控制按钮，点完人还在面试间里，放行。
      *
-     * 三条判据：
-     *   ① 窗口顶部那一条（y ≤ 44）：宿主的标题栏按钮都在这里；
-     *   ② 语义容器：header / titlebar / topbar / sidebar 头部；
-     *   ③ 文案语义：aria-label / title / data-testid 里有「收起 / 展开 /
-     *      折叠 / 侧栏 / sidebar / collapse / toggle」。不同 DSH 版本起名
-     *      不一样，所以按语义认，不写死某一个 id。
+     * 三条边界：
+     *   ① 不再用 `closest('[aria-label]...')` 匹配到整个 `<aside data-testid="sidebar">`；
+     *   ② 不再用 `event.clientY <= 44` 放过键盘回车（`clientX === 0 && clientY === 0` 且 `detail === 0`）；
+     *   ③ 只认明确的窗口标题栏与侧栏折叠/展开控件本身。
      *
      * @param {MouseEvent} event
      */
-    const HOST_CHROME_HINT = /收起|展开|折叠|侧栏|侧边栏|sidebar|collapse|expand|toggle|collapse-panel/i
+    const HOST_CHROME_BTN_HINT = /收起|展开|折叠|切换侧(?:边)?栏|最小化|最大化|还原|关闭窗口|collapse|expand|sidebar[-_]?toggle|toggle[-_]?sidebar|panel[-_]?toggle|toggle[-_]?panel|collapse[-_]?panel|window[-_]?(?:min|max|close)/i
+    function isKeyboardClickEvent(event) {
+      return event?.detail === 0 && (event?.clientX ?? 0) === 0 && (event?.clientY ?? 0) === 0
+    }
     function isHostChromeClick(event) {
-      if (typeof event.clientY === 'number' && event.clientY <= 44) return true
-      const target = event.target
+      const target = event?.target
       if (target === null || target === undefined || typeof target.closest !== 'function') return false
-      const container = target.closest(
+      const titlebar = target.closest(
         'header, [role="banner"], [data-dsh-titlebar], [class*="titlebar"], [class*="title-bar"], '
-        + '[class*="topbar"], [class*="top-bar"], [class*="app-header"], '
-        + '[class*="sidebar-header"], [class*="sidebar-head"], [class*="side-bar-head"]',
+        + '[class*="topbar"], [class*="top-bar"], [class*="app-header"], [class*="window-control"]',
       )
-      if (container !== null) return true
-      const labelled = target.closest('[aria-label], [title], [data-testid], [data-tooltip]')
-      if (labelled === null || typeof labelled.getAttribute !== 'function') return false
-      const text = ['aria-label', 'title', 'data-testid', 'data-tooltip']
-        .map(name => labelled.getAttribute(name))
+      if (titlebar !== null) return true
+      if (!isKeyboardClickEvent(event)
+        && typeof event.clientY === 'number' && event.clientY > 0 && event.clientY <= 32
+        && target.closest('aside, nav, [role="navigation"]') === null) {
+        return true
+      }
+      const control = target.closest('button, a, [role="button"], [role="switch"]') ?? target
+      const tag = typeof control.tagName === 'string' ? control.tagName.toUpperCase() : ''
+      if (tag === 'ASIDE' || tag === 'NAV' || tag === 'MAIN' || tag === 'SECTION' || tag === 'BODY' || tag === 'HTML') {
+        return false
+      }
+      const nodes = control === target ? [control] : [target, control]
+      const text = nodes
+        .flatMap(node => (typeof node.getAttribute === 'function'
+          ? ['aria-label', 'title', 'data-testid', 'data-tooltip'].map(name => node.getAttribute(name))
+          : []))
         .filter(item => typeof item === 'string' && item !== '')
         .join(' ')
-      return text !== '' && HOST_CHROME_HINT.test(text)
+      return text !== '' && HOST_CHROME_BTN_HINT.test(text)
+    }
+
+    /** 过滤宿主侧栏空白区/分组标题/滚动条等非导航点击，防止误弹离开守卫。 */
+    function findHostNavTarget(target) {
+      if (target === null || target === undefined || typeof target.closest !== 'function') return null
+      const candidate = target.closest(
+        'a[href], button, [role="button"], [role="tab"], [role="menuitem"], '
+        + '[role="treeitem"], [role="option"], [role="link"], '
+        + '[data-route], [data-panel], [data-nav], [tabindex]:not([tabindex="-1"])',
+      )
+      if (candidate === null) return null
+      const tag = typeof candidate.tagName === 'string' ? candidate.tagName.toUpperCase() : ''
+      if (tag === 'ASIDE' || tag === 'NAV' || tag === 'MAIN' || tag === 'BODY' || tag === 'HTML') return null
+      return candidate
     }
 
     /** The whole panel. */
@@ -9580,11 +11020,27 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
       const [guard, setGuard] = useState(undefined)
       // 删除要两步：第一次点只是"上膛"，四秒内再点才真删。
       const [pendingDelete, setPendingDelete] = useState(undefined)
-      // 哪一行的「⋯」菜单是打开的（同一时刻只开一个）。
+      const pendingDeleteTimerRef = useRef(undefined)
+      // 哪一行的「⋯」菜单是打开的（同一时刻只开一个，存 { id, spot }）。
       const [rowMenu, setRowMenu] = useState(undefined)
       // 记录清理（批量删场次 + 空场次清理）与重置确认：两个弹层。
       const [managerOpen, setManagerOpen] = useState(false)
       const [resetTarget, setResetTarget] = useState(undefined)
+      // 页签切换保活：访问过面试中且处于 running 或有未提交草稿时保活 LiveView。
+      const [liveVisitedId, setLiveVisitedId] = useState(undefined)
+      const [liveHasDraft, setLiveHasDraft] = useState(false)
+      const [liveLeaving, setLiveLeaving] = useState(false)
+      const keepLiveMountedRef = useRef(false)
+      const liveWrapRef = useRef(null)
+
+      const clearPendingDeleteTimer = useCallback(() => {
+        if (pendingDeleteTimerRef.current !== undefined) {
+          clearTimeout(pendingDeleteTimerRef.current)
+          pendingDeleteTimerRef.current = undefined
+        }
+      }, [])
+
+      useEffect(() => () => { clearPendingDeleteTimer() }, [clearPendingDeleteTimer])
       const settingsPoll = usePoll(() => apiGet('settings'), 8000, [])
       const guardQuiet = settingsPoll.data?.settings?.guardQuiet === true
       // 保护总开关：关掉后不再弹确认，但**设备仍然在离开时释放**。
@@ -9701,9 +11157,38 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
         setLivePaused(previous => (previous === pausedNow ? previous : pausedNow))
       }, [session])
 
-      /** 带保护的跳转：设备开着且没勾「不再提醒」时先弹确认。 */
+      useEffect(() => {
+        setLiveHasDraft(false)
+      }, [selected])
+
+      useEffect(() => {
+        const sid = session?.session?.id
+        if (tab === 'live' && sid !== undefined && liveVisitedId !== sid) {
+          setLiveVisitedId(sid)
+        }
+      }, [tab, session?.session?.id, liveVisitedId])
+
+      /** 通知当前 LiveView 优雅退出运行时（先同步收录制并上传收尾，再断流）。 */
+      const gracefulExitLive = useCallback(async () => {
+        if (!mediaInUse().any) return
+        if (keepLiveMountedRef.current) {
+          setLiveLeaving(true)
+          const deadline = Date.now() + 1500
+          while (mediaInUse().any && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 25))
+          }
+        }
+        await releaseAllMedia()
+        setLiveLeaving(false)
+      }, [])
+
+      /** 带保护的跳转：设备开着且没勾「不再提醒」时先弹确认；关闭提醒时仍先优雅收录制再断流。 */
       const guardRun = useCallback((label, action) => {
-        if (!mediaInUse().any || guardQuiet || !guardEnabled) { action(); return }
+        if (!mediaInUse().any) { action(); return }
+        if (guardQuiet || !guardEnabled) {
+          void gracefulExitLive().then(() => action())
+          return
+        }
         setGuard({
           label,
           action,
@@ -9711,7 +11196,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
           second: false,
           inInterview: session?.session?.status === 'running',
         })
-      }, [guardEnabled, guardQuiet, session?.session?.status])
+      }, [guardEnabled, guardQuiet, session?.session?.status, gracefulExitLive])
 
       /**
        * 会话不见了 —— 多半是**换了卷宗库**，原来那一场不在新目录里了。
@@ -9790,6 +11275,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
             notify('删不掉', `${result.error ?? ''}${result.hint !== undefined ? ` ${result.hint}` : ''}`, 'error')
             return
           }
+          clearPendingDeleteTimer()
           setPendingDelete(undefined)
           if (selected === id) setSelected(undefined)
           notify('已删除', `${result.title ?? id} 的卷宗目录已从磁盘删除。`, 'ok')
@@ -9797,7 +11283,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
         } catch (failure) {
           notify('删不掉', failure instanceof Error ? failure.message : String(failure), 'error')
         }
-      }, [notify, refreshAll, selected])
+      }, [clearPendingDeleteTimer, notify, refreshAll, selected])
 
       /**
        * 续接一场**已结束**的面试（AGENTS §6.14）。
@@ -9964,11 +11450,19 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
           if (!mediaInUse().any || guardStateRef.current.quiet || !guardStateRef.current.enabled) return
           const root = pageRef.current
           if (root === null || root === undefined || typeof root.getBoundingClientRect !== 'function') return
-          // 只拦**面板左侧**的点击（DSH 侧栏是导航入口）；顶部菜单与面板内放行。
+          const target = event.target
+          // 面板内部点击（含键盘回车触发的 clientX=0, clientY=0）绝不作为宿主外部导航拦截。
+          if (typeof root.contains === 'function' && target !== null && target !== undefined && root.contains(target)) {
+            return
+          }
+          const keyboard = isKeyboardClickEvent(event)
           const rect = root.getBoundingClientRect()
-          if (event.clientX >= rect.left) return
-          // 宿主的窗口陈设（折叠侧栏、标题栏图标、顶部标签）不会离开面试间——放行。
+          if (!keyboard && event.clientX >= rect.left) return
+          // 宿主的窗口陈设（明确的折叠侧栏按钮、窗口标题栏按钮）不会离开面试间——放行。
           if (isHostChromeClick(event)) return
+          // 过滤宿主侧栏空白区/分组标题/滚动条等非导航点击防误弹。
+          const navTarget = findHostNavTarget(target)
+          if (navTarget === null) return
           event.preventDefault()
           event.stopPropagation()
           const point = { x: event.clientX, y: event.clientY }
@@ -9978,14 +11472,18 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
             second: false,
             inInterview: guardStateRef.current.running,
             action: () => {
-              // 确认后把这次点击重放回原位置，用户不用再点一次。
+              // 确认后把这次导航动作重放回原控件（兼容键盘回车与指针点击）。
               setTimeout(() => {
                 try {
-                  const target = typeof document.elementFromPoint === 'function'
+                  if (navTarget.isConnected !== false && typeof navTarget.click === 'function') {
+                    navTarget.click()
+                    return
+                  }
+                  const hit = !keyboard && typeof document.elementFromPoint === 'function'
                     ? document.elementFromPoint(point.x, point.y)
                     : null
-                  if (target === null) return
-                  target.dispatchEvent(new MouseEvent('click', {
+                  if (hit === null) return
+                  hit.dispatchEvent(new MouseEvent('click', {
                     bubbles: true, cancelable: true, view: window,
                     clientX: point.x, clientY: point.y,
                   }))
@@ -10058,10 +11556,14 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
             display: 'flex', alignItems: 'center', justifyContent: 'center',
             padding: '6px 10px',
           },
-          onClick: () => guardRun(item.guard, () => setTab(item.key)),
+          onClick: () => {
+            if (tab === item.key) return
+            guardRun(item.guard, () => setTab(item.key))
+          },
           onKeyDown: event => {
             if (event.key !== 'Enter' && event.key !== ' ') return
             event.preventDefault()
+            if (tab === item.key) return
             guardRun(item.guard, () => setTab(item.key))
           },
         }, item.label)),
@@ -10124,7 +11626,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
           background: 'transparent', border: `1px solid ${C.ruleSoft}`, color: C.boneFaint,
           fontFamily: F.ui,
         },
-        onClick: pickWorkspaceRoot,
+        onClick: () => guardRun('更换卷宗库', () => { void pickWorkspaceRoot() }),
       }, [
         h(Meta, {
           key: 'p',
@@ -10143,15 +11645,19 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
       /** 删除是两步：第一次只是「上膛」，四秒内再点才真删。 */
       const armDelete = row => {
         if (pendingDelete === row.id) {
+          clearPendingDeleteTimer()
           void deleteSession(row.id)
           return
         }
+        clearPendingDeleteTimer()
         setPendingDelete(row.id)
-        setTimeout(() => setPendingDelete(current => (current === row.id ? undefined : current)), 4000)
+        pendingDeleteTimerRef.current = setTimeout(() => {
+          pendingDeleteTimerRef.current = undefined
+          setPendingDelete(current => (current === row.id ? undefined : current))
+        }, 4000)
       }
 
-      // 菜单打开时，点别处就收起。捕获阶段监听，且**不拦事件**（只观察），
-      // 所以不会影响别处本来要处理的点击。
+      // 菜单打开时，点别处、Esc、列表滚动或窗口改尺寸就收起（菜单为 position: fixed 防裁切）。
       useEffect(() => {
         if (rowMenu === undefined) return undefined
         const close = event => {
@@ -10161,17 +11667,56 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
           setRowMenu(undefined)
         }
         const onKey = event => { if (event.key === 'Escape') setRowMenu(undefined) }
+        const onMove = event => {
+          const target = event?.target
+          if (target !== null && target !== undefined && typeof target.closest === 'function'
+            && target.closest('[data-iv-rowmenu]') !== null) return
+          setRowMenu(undefined)
+        }
         if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
           document.addEventListener('click', close, true)
           document.addEventListener('keydown', onKey)
+        }
+        if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+          window.addEventListener('scroll', onMove, true)
+          window.addEventListener('resize', onMove)
         }
         return () => {
           if (typeof document !== 'undefined' && typeof document.removeEventListener === 'function') {
             document.removeEventListener('click', close, true)
             document.removeEventListener('keydown', onKey)
           }
+          if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+            window.removeEventListener('scroll', onMove, true)
+            window.removeEventListener('resize', onMove)
+          }
         }
       }, [rowMenu])
+
+      const toggleRowMenu = (rowId, event) => {
+        if (rowMenu?.id === rowId) {
+          setRowMenu(undefined)
+          return
+        }
+        let spot = { position: 'fixed', right: 16, top: 80, zIndex: 140 }
+        const trigger = event?.currentTarget
+        if (trigger !== null && trigger !== undefined && typeof trigger.getBoundingClientRect === 'function'
+          && typeof window !== 'undefined' && typeof window.innerHeight === 'number') {
+          const rect = trigger.getBoundingClientRect()
+          const menuWidth = 148
+          const left = Math.min(
+            Math.max(8, rect.right - menuWidth),
+            Math.max(8, (window.innerWidth || 800) - menuWidth - 8),
+          )
+          const below = window.innerHeight - rect.bottom
+          // 靠近底部时向上展开，彻底避免被滚动容器与底部「管理面试记录」栏裁切。
+          const flip = below < 210 && rect.top > below
+          spot = flip
+            ? { position: 'fixed', left, bottom: window.innerHeight - rect.top + 4, zIndex: 140 }
+            : { position: 'fixed', left, top: rect.bottom + 4, zIndex: 140 }
+        }
+        setRowMenu({ id: rowId, spot })
+      }
 
       /** 菜单里的一项：淡底、悬停提亮，危险项用自己的语气色。 */
       const menuItemStyle = () => ({
@@ -10192,7 +11737,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
       const sessionRow = row => {
         const active = row.id === selected
         const armed = pendingDelete === row.id
-        const open = rowMenu === row.id
+        const open = rowMenu?.id === row.id
         return h('div', {
           key: row.id,
           className: 'iv-row',
@@ -10209,8 +11754,6 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
           h('button', {
             key: 'b',
             type: 'button',
-            // 标题被省略号截断时，悬停要能看全——这是「可点击的岗位按钮」
-            // 唯一能自证身份的地方（原生 title 悬浮框不会被侧栏的滚动裁掉）。
             title: row.title,
             'aria-current': active ? 'true' : undefined,
             style: {
@@ -10218,7 +11761,10 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
               padding: '8px 4px 8px 10px', border: 'none', background: 'transparent',
               fontFamily: F.ui, color: active ? C.bone : C.boneDim,
             },
-            onClick: () => guardRun('切换面试', () => setSelected(row.id)),
+            onClick: () => {
+              if (selected === row.id) return
+              guardRun('切换面试', () => setSelected(row.id))
+            },
           }, [
             h('div', {
               key: 't',
@@ -10250,32 +11796,33 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
                 background: open ? C.ink700 : 'transparent',
                 color: open || active ? C.boneDim : C.boneFaint,
               },
-              onClick: () => setRowMenu(open ? undefined : row.id),
+              onClick: event => toggleRowMenu(row.id, event),
             }, h('span', {
               key: 'g',
               'aria-hidden': true,
-              style: { fontFamily: F.mono, fontSize: 13, lineHeight: 1, letterSpacing: 0 },
+              style: { fontFamily: F.mono, fontSize: TYPE.body.fontSize, lineHeight: 1, letterSpacing: 0 },
             }, '⋯')),
             open
               ? h('div', {
                 key: 'menu',
                 role: 'menu',
                 style: {
-                  position: 'absolute', right: 0, top: 'calc(100% + 2px)', zIndex: 40,
-                  minWidth: 132, padding: 4, display: 'flex', flexDirection: 'column', gap: 2,
+                  ...(rowMenu?.spot ?? { position: 'fixed', right: 16, top: 80, zIndex: 140 }),
+                  minWidth: 144, padding: 4, display: 'flex', flexDirection: 'column', gap: 2,
                   ...S.surface('stage'), boxShadow: C.elev4,
                   animation: 'ivRise 160ms var(--iv-ease) backwards',
                 },
               }, [
-                // 续接：只有「已结束」的场次才有这一步。它不重开一轮——
-                // 转录、底稿、计时都接着上一轮走（AGENTS §6.14）。
                 row.status === 'done'
                   ? h('button', {
                     key: 'cont',
                     type: 'button',
                     title: '接着这场面试继续（转录与底稿都保留）',
                     style: menuItemStyle(),
-                    onClick: () => { setRowMenu(undefined); void continueSession(row) },
+                    onClick: () => {
+                      setRowMenu(undefined)
+                      guardRun('续接面试', () => { void continueSession(row) })
+                    },
                   }, '续接面试')
                   : null,
                 h('button', {
@@ -10283,10 +11830,11 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
                   type: 'button',
                   title: '清掉这一轮面试的记录（转录 / 报告 / 录音），保留简历、JD 与底稿',
                   style: menuItemStyle(),
-                  onClick: () => { setRowMenu(undefined); setResetTarget(row) },
+                  onClick: () => {
+                    setRowMenu(undefined)
+                    guardRun('重置这一轮', () => setResetTarget(row))
+                  },
                 }, '重置这一轮…'),
-                // 批量整理（删除 / 空场次 / 归档副本）——单行菜单里也留一个入口，
-                // 免得用户只记得「删这一场」而找不到「管理所有记录」。
                 h('button', {
                   key: 'mgr',
                   type: 'button',
@@ -10340,7 +11888,10 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
               padding: '7px 8px', border: 'none', background: 'transparent',
               fontFamily: F.ui, color: active ? C.bone : C.boneDim,
             },
-            onClick: () => guardRun('切换面试', () => setSelected(row.id)),
+            onClick: () => {
+              if (selected === row.id) return
+              guardRun('切换面试', () => setSelected(row.id))
+            },
           }, [
             h('div', {
               key: 't',
@@ -10387,6 +11938,46 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
           ]),
         ])
       }
+
+      const currentSessionId = session?.session?.id
+      const keepLiveMounted = session !== undefined && (
+        tab === 'live'
+        || (currentSessionId !== undefined
+          && liveVisitedId === currentSessionId
+          && (session?.session?.status === 'running' || liveHasDraft || liveLeaving))
+      )
+      keepLiveMountedRef.current = keepLiveMounted
+      const liveSession = liveLeaving && session?.session !== undefined
+        ? { ...session, session: { ...session.session, status: 'leaving' } }
+        : session
+
+      useEffect(() => {
+        const wrap = liveWrapRef.current
+        if (wrap === null || wrap === undefined || typeof wrap.querySelector !== 'function') return
+        const area = wrap.querySelector('textarea')
+        if (area !== null) {
+          const has = String(area.value ?? '').trim() !== ''
+          setLiveHasDraft(previous => (previous === has ? previous : has))
+        }
+      }, [session?.transcriptTotal, tab])
+
+      useEffect(() => {
+        const wrap = liveWrapRef.current
+        if (wrap === null || wrap === undefined || typeof wrap.querySelector !== 'function') return
+        if (tab === 'live') {
+          const parked = wrap.querySelector('[data-iv-stage-parked]')
+          if (parked !== null) {
+            parked.removeAttribute('data-iv-stage-parked')
+            parked.setAttribute('data-iv-stage', '1')
+          }
+        } else {
+          const activeStage = wrap.querySelector('[data-iv-stage]')
+          if (activeStage !== null) {
+            activeStage.removeAttribute('data-iv-stage')
+            activeStage.setAttribute('data-iv-stage-parked', '1')
+          }
+        }
+      }, [tab, keepLiveMounted, session?.revision])
 
       return h('div', {
         ref: pageRef,
@@ -10773,7 +12364,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
                 },
                 onClick: () => setManagerOpen(true),
               }, [
-                h('span', { key: 'g', 'aria-hidden': true, style: { fontFamily: F.mono, fontSize: 12 } }, '⌦'),
+                h('span', { key: 'g', 'aria-hidden': true, style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize } }, '⌦'),
                 h('span', { key: 't', style: { flex: '1 1 auto', minWidth: 0 } }, '管理面试记录'),
                 h(Meta, { key: 'c', tone: 'faint' }, `${rows.length} 场`),
               ]),
@@ -10784,35 +12375,39 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
             key: 'k24',
             style: {
               ...S.main,
-              // 窄：内边距收一点，把宽度还给舞台。
               ...(narrow ? { padding: 14 } : {}),
-              // 面试页**吃满视口**：舞台撑开，速记在右栏内部滚。
-              // 整页滚动会把视频区缩成一条——那正是这一版要消灭的。
-              //
-              // 这里必须用 `overflowY` 长写，**不能**再叠一个 `overflow` 简写：
-              // 简写和长写同时出现在一个 style 里，React 每次重渲染都要
-              // 报一条 warning——而「React 警告 0 条」是这一版的红线。
               ...(tab === 'live' ? { display: 'flex', flexDirection: 'column', overflowY: 'hidden' } : {}),
             },
           }, [
-            // 设置页**不依赖「当前有一场面试」**：卷宗库路径、语音、保护开关
-            // 都是插件级的事实。刚装好、一场都还没建的时候，这一页正是
-            // 用户要进的地方——所以它排在最前面，不受 session 判空影响。
+            keepLiveMounted
+              ? h('div', {
+                key: 'live-wrap',
+                ref: liveWrapRef,
+                onChange: event => {
+                  if (event?.target?.tagName === 'TEXTAREA') {
+                    const has = String(event.target.value ?? '').trim() !== ''
+                    setLiveHasDraft(previous => (previous === has ? previous : has))
+                  }
+                },
+                style: tab === 'live'
+                  ? { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0 }
+                  : { display: 'none' },
+              }, h(LiveView, {
+                key: `live-${currentSessionId ?? 'current'}`,
+                session: liveSession,
+                config,
+                onChanged: refreshAll,
+                notify,
+              }))
+              : null,
             tab === 'settings'
               ? h(SettingsView, {
                 key: 'settings',
                 session,
                 config,
                 notify,
-                // 「管理面试记录」在设置页也留一个入口（左栏底部是主入口）。
                 onManageRecords: () => setManagerOpen(true),
-                // **设置页存完，面板手里那份有效配置要跟上。**
-                // 面板读的是 `config` 端点的有效值（面试官形象、播报服务、录像
-                // 开关都在那儿），而它启动时只取一次——不接这一声，面试间就一直
-                // 拿着旧的那份：改了面试官形象，舞台上的脸纹丝不动。
                 onChanged: refreshConfig,
-                // 主题的开关在面板这一层（它要驱动整页的样式变量），
-                // 设置页只是它的一个面板——所以状态通过 props 透传。
                 theme,
                 themeFollow,
                 hostScheme,
@@ -10820,9 +12415,6 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
                 onChangeThemeFollow: setThemeFollow,
               })
               : session === undefined
-                // 空场次时**左栏已经有「还没有面试场次 + 新建面试」**了，
-                // 主区不再放第二个一模一样的空状态——同一个信息不写两遍。
-                // 这里只留一条状态：「现在没有可看的场次」。
                 ? h('div', {
                   key: 'k25',
                   style: { padding: '48px 0', display: 'flex', justifyContent: 'center' },
@@ -10834,19 +12426,18 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
                     config,
                     onChanged: refreshAll,
                     notify,
-                    // 清单出来后直接去面试间——不用再让用户自己去点页签。
                     onGoLive: () => guardRun('去面试', () => setTab('live')),
                   })
-                  : tab === 'live'
-                    ? h(LiveView, { key: 'live', session, config, onChanged: refreshAll, notify })
-                    : h(ReportView, {
+                  : tab === 'report'
+                    ? h(ReportView, {
                       key: 'report',
                       session,
                       config,
                       onChanged: refreshAll,
                       notify,
                       onGoLive: () => guardRun('续接面试', () => setTab('live')),
-                    }),
+                    })
+                    : null,
             sessionPoll.error !== undefined && !sessionGone
               ? h('div', {key: 'k26',  style: { ...S.hint, color: C.amber, marginTop: 12 } }, `读不到会话状态：${sessionPoll.error}`)
               : null,
@@ -10867,7 +12458,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
             }
             const action = guard.action
             setGuard(undefined)
-            await releaseAllMedia()
+            await gracefulExitLive()
             action()
           },
         }),
