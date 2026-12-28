@@ -48,16 +48,15 @@ export function apply(ctx, config) {
   //
   // **只在面试工作区里露头**（`skills.js` 里按查询的 cwd 收窄）——
   // 这两个技能对别的会话是噪声。
-  const skills = registerInterviewSkills(ctx, service)
-  if (skills !== undefined) {
-    ctx.effect(() => skills, 'dsh-realtime-interview: bundled skills')
-  }
+  ctx.effect(() => registerInterviewSkills(ctx, service), 'dsh-realtime-interview: bundled skills')
 
   // The HTTP surface: one prefix, read model + write model + recording upload.
-  ctx.effect(() => registerApi(ctx, service), 'dsh-realtime-interview: API routes')
+  registerApi(ctx, service)
 
   // The agent tools: the same service methods, under model-facing names.
   ctx.effect(() => registerTools(ctx, service), 'dsh-realtime-interview: agent tools')
+
+  ctx.effect(() => () => { void service.camera.stopAndWait() }, 'dsh-realtime-interview: camera cleanup')
 
   // Expose the service for other plugins on the same context. Cordis warns
   // about unknown context members in some builds; the tools and the HTTP route

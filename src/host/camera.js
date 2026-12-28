@@ -61,11 +61,9 @@
  */
 
 import { spawn } from 'node:child_process'
-import { createWriteStream } from 'node:fs'
-import { existsSync } from 'node:fs'
-import { access } from 'node:fs/promises'
-import { constants } from 'node:fs'
-import { mkdir, rename, rm } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { constants, createWriteStream, mkdirSync, statSync } from 'node:fs'
+import { access, rename, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { BrowserCamera, locateChromium } from './camera-browser.js'
 
@@ -74,6 +72,10 @@ export const MJPEG_CONTENT_TYPE = 'multipart/x-mixed-replace; boundary=--dshfram
 
 /** The multipart boundary used in the preview stream. */
 export const FRAME_BOUNDARY = '--dshframe'
+
+const JPEG_SOI = Buffer.from([0xff, 0xd8])
+const MAX_PENDING_BYTES = 8 * 1024 * 1024
+const MAX_CLIENT_BUFFER_BYTES = 2 * 1024 * 1024
 
 /** How long to wait for ffmpeg to produce its first frame before giving up. */
 const FIRST_FRAME_TIMEOUT_MS = 8000
@@ -285,8 +287,8 @@ async function resolveExecutable(command) {
     }
     return undefined
   }
-  if (!existsSync(command)) return undefined
   try {
+    if (!statSync(command).isFile()) return undefined
     await access(command, constants.X_OK)
   } catch {
     return undefined
@@ -358,24 +360,24 @@ export function probeCamera(ffmpegPath, device, timeoutMs = 6000) {
     }
     let bytes = 0
     let stderr = ''
-    let settled = false
-    const finish = value => {
-      if (settled) return
-      settled = true
+    let outcome
+    const stop = value => {
+      if (outcome !== undefined) return
+      outcome = value
       clearTimeout(timer)
       try { child.kill() } catch { /* 已经退出 */ }
-      resolvePromise({ ...value, bytes, ms: Date.now() - started })
     }
     const timer = setTimeout(() => {
       const detail = stderr.trim().split(/\r?\n/).filter(line => line !== '').slice(-1)[0] ?? '抓帧超时'
-      finish({ ok: false, detail })
+      stop({ ok: false, detail })
     }, timeoutMs)
     child.stderr?.on('data', chunk => { stderr = `${stderr}${String(chunk)}`.slice(-2000) })
-    child.stdout?.on('data', chunk => { bytes += chunk.length; if (bytes >= 2) finish({ ok: true }) })
-    child.on('error', error => finish({ ok: false, detail: String(error) }))
+    child.stdout?.on('data', chunk => { bytes += chunk.length; if (bytes >= 2) stop({ ok: true }) })
+    child.on('error', error => { outcome ??= { ok: false, detail: String(error) } })
     child.on('close', () => {
+      clearTimeout(timer)
       const detail = stderr.trim().split(/\r?\n/).filter(line => line !== '').slice(-1)[0] ?? 'ffmpeg 退出'
-      finish({ ok: false, detail })
+      resolvePromise({ ...(outcome ?? { ok: false, detail }), bytes, ms: Date.now() - started })
     })
   })
 }
@@ -393,6 +395,48 @@ export async function listDevices(ffmpegPath) {
   return parseDeviceList(`${result.stdout}\n${result.stderr}`)
 }
 
+// Return the offset just past EOI, 0 for incomplete data, or -1 for a broken frame.
+function jpegEnd(data, start) {
+  let cursor = start + JPEG_SOI.length
+  while (cursor < data.length) {
+    cursor = data.indexOf(0xff, cursor)
+    if (cursor === -1) return 0
+    while (data[cursor] === 0xff) cursor += 1
+    if (cursor === data.length) return 0
+    const marker = data[cursor++]
+    if (marker === 0xd9) return cursor
+    if (marker === 0xd8) return -1
+    // FF00 is a stuffed entropy byte. TEM and restart markers have no length.
+    if (marker === 0x00 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue
+    if (cursor + 2 > data.length) return 0
+    const length = data.readUInt16BE(cursor)
+    if (length < 2) return -1
+    // Skip the entire marker segment, including any JPEG embedded in APPn/COM.
+    cursor += length
+  }
+  return 0
+}
+
+function writePreviewFrame(client, frame) {
+  client.write(`--${FRAME_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`)
+  client.write(frame)
+  client.write('\r\n')
+}
+
+function stopFfmpeg(child, timeoutMs) {
+  if (child === undefined || child.exitCode != null || child.signalCode != null) return
+  return new Promise(resolvePromise => {
+    const finish = () => {
+      clearTimeout(timer)
+      child.off('close', finish)
+      resolvePromise()
+    }
+    const timer = setTimeout(finish, timeoutMs)
+    child.once('close', finish)
+    try { child.kill() } catch { /* 已经退出了 */ }
+  })
+}
+
 /**
  * The live camera service: one ffmpeg process, one MJPEG frame stream.
  *
@@ -402,7 +446,7 @@ export async function listDevices(ffmpegPath) {
  */
 export class CameraService {
   /**
-   * @param {{ffmpegPath?: string}} [options]
+   * @param {{ffmpegPath?: string, chromiumPath?: string}} [options]
    */
   constructor(options = {}) {
     this.ffmpegPathOption = options.ffmpegPath ?? ''
@@ -426,7 +470,7 @@ export class CameraService {
     this.pending = Buffer.alloc(0)
     /** Clients currently reading the stream. */
     this.clients = new Set()
-    /** Recording state: { path, stream, frames, startedAt }. */
+    /** Recording state including the promise that resolves when the file closes. */
     this.recording = undefined
     /** Whether the first frame has arrived. */
     this.hasFrame = false
@@ -434,6 +478,9 @@ export class CameraService {
     this.stderrTail = ''
     /** Set while a stop is in progress, so late frames are ignored. */
     this.stopping = false
+    this.startingPromise = undefined
+    this.diagnosingPromise = undefined
+    this.stoppingPromise = undefined
     /** The error that stopped the capture, if any. */
     this.error = ''
   }
@@ -472,15 +519,6 @@ export class CameraService {
   }
 
   /**
-   * Start the capture process.
-   *
-   * One process, one output (MJPEG on stdout). Recording is handled by tee'ing
-   * frames in this process, so the camera is opened exactly once.
-   *
-   * @param {{device?: object}} [options]
-   * @returns {Promise<{ok: boolean, error?: string, device?: object}>}
-   */
-  /**
    * 摄像头自检：ffmpeg 在哪、设备有哪些、能不能真抓到一帧。
    *
    * **为什么需要它。** "摄像头打不开"有三种原因（被占用 / 设备名不对 /
@@ -491,6 +529,36 @@ export class CameraService {
    * @returns {Promise<object>}
    */
   async diagnose(options = {}) {
+    if (this.isLive() && this.backend !== undefined) {
+      const browser = this.browserSession?.status()
+      const device = this.device
+      return {
+        ok: true,
+        backend: this.backend,
+        ffmpeg: this.ffmpeg === undefined ? undefined : { path: this.ffmpeg, source: this.ffmpegSource },
+        preference: this.backendPreference ?? 'auto',
+        chromium: { path: browser?.browser ?? '', source: browser?.browserSource ?? '' },
+        devices: { video: device === undefined ? [] : [device], audio: [] },
+        probes: [],
+        reason: `摄像头正在采集（${this.backend}）`,
+        hint: '',
+      }
+    }
+    if (this.stopping) return { ok: false, reason: '摄像头正在关闭', hint: '关闭完成后再试一次。' }
+    if (this.startingPromise !== undefined) {
+      await this.startingPromise
+      return this.diagnose(options)
+    }
+    if (this.diagnosingPromise !== undefined) {
+      await this.diagnosingPromise
+      return this.diagnose(options)
+    }
+    this.diagnosingPromise = this.diagnoseCapture(options).finally(() => { this.diagnosingPromise = undefined })
+    return this.diagnosingPromise
+  }
+
+  async diagnoseCapture(options) {
+    await this.browserSession?.stop()
     const ffmpeg = await this.ensureFfmpeg()
     if (!ffmpeg.ok) {
       return {
@@ -508,6 +576,7 @@ export class CameraService {
       : list.video.filter(item => item.name === options.device || item.alt === options.device)
     const probes = []
     for (const device of wanted.slice(0, 3)) {
+      if (this.stopping) break
       const probe = await probeCamera(this.ffmpeg, device, 6000)
       // kind === 'none' 是强信号：ffmpeg 连设备能力都问不出来，
       // 说明系统激活不了它，而不是"设备不存在"。
@@ -522,7 +591,7 @@ export class CameraService {
     // ffmpeg 不行时，顺手验一下浏览器采集通道——它走 Media Foundation，
     // 在 DShow 坏掉的机器上通常还能出画面。诊断要回答"到底能不能用"，
     // 而不是只回答"ffmpeg 为什么不行"。
-    const browserProbe = ffmpegOk ? undefined : await this.probeBrowserBackend()
+    const browserProbe = ffmpegOk || this.stopping ? undefined : await this.probeBrowserBackend()
     const ok = ffmpegOk || browserProbe?.ok === true
     return {
       ok,
@@ -574,7 +643,16 @@ export class CameraService {
    * 24H2 上有一类机器 DShow 采集不可用（相机应用却正常），那时 Chromium 的
    * MF 采集是唯一能出画面的路。两条都失败时把**两条各自的原因**都报出来。
    */
-  async start(options = {}) {
+  start(options = {}) {
+    if (this.stoppingPromise !== undefined) return this.stoppingPromise.then(() => this.start(options))
+    if (this.startingPromise !== undefined) return this.startingPromise
+    this.startingPromise = Promise.resolve(this.diagnosingPromise)
+      .then(() => this.startCapture(options))
+      .finally(() => { this.startingPromise = undefined })
+    return this.startingPromise
+  }
+
+  async startCapture(options) {
     // **别被「以为自己还开着」骗了。**
     //
     // ffmpeg 进程可能已经自己退了——设备被拔、被别的程序抢走、驱动出错——
@@ -583,7 +661,13 @@ export class CameraService {
     // 定格的脸，按钮却说「摄像头已接通」。
     //
     // 所以先问一句「现在真的在采吗」，不是才把这份陈旧状态清掉重来。
-    if (this.backend !== undefined && !this.isLive()) this.reset()
+    if (this.backend !== undefined && !this.isLive()) {
+      const browser = this.browserSession
+      const recording = this.endRecording()
+      this.reset()
+      await Promise.all([browser?.stop(), recording?.closed])
+    }
+    if (this.stopping) return { ok: false, error: '摄像头正在关闭，请关闭完成后重试。' }
     if (this.backend !== undefined) return { ok: true, device: this.device, backend: this.backend }
     // 顺序由 **面板设置** 决定：
     //   auto（默认）      → ffmpeg 优先，失败回落浏览器采集
@@ -600,6 +684,7 @@ export class CameraService {
       const result = backend === 'ffmpeg'
         ? await this.startFfmpeg(options)
         : await this.startBrowser(options)
+      if (this.stopping) return { ok: false, error: '摄像头正在关闭，请关闭完成后重试。' }
       if (result.ok) {
         if (backend === 'ffmpeg') {
           this.backend = 'ffmpeg'
@@ -643,7 +728,7 @@ export class CameraService {
       })
     }
     const result = await this.browserSession.start()
-    if (!result.ok) return result
+    if (!result.ok || this.stopping) return result
     this.backend = 'chromium-mf'
     this.device = { name: '浏览器采集（Media Foundation）', alt: '' }
     this.hasFrame = true
@@ -656,6 +741,7 @@ export class CameraService {
     if (!ffmpeg.ok) return { ok: false, error: ffmpeg.error }
 
     const list = await listDevices(this.ffmpeg)
+    if (this.stopping) return { ok: false, error: '摄像头正在关闭，请关闭完成后重试。' }
     const device = options.device ?? list.video[0]
     if (device === undefined) {
       return { ok: false, error: '没有找到摄像头设备。' }
@@ -684,20 +770,23 @@ export class CameraService {
     this.error = ''
 
     child.stderr?.on('data', chunk => {
+      if (this.child !== child) return
       // ffmpeg is chatty about APP fields; keep only a short tail for
       // diagnostics instead of growing without bound.
       this.stderrTail = `${this.stderrTail}${String(chunk)}`.slice(-2000)
     })
 
-    child.stdout?.on('data', chunk => this.onFrameChunk(chunk))
+    child.stdout?.on('data', chunk => {
+      if (this.child === child) this.onFrameChunk(chunk)
+    })
 
     const exited = new Promise(resolvePromise => {
       child.on('error', error => {
-        this.child = undefined
+        if (this.child === child) this.child = undefined
         resolvePromise({ code: -1, error: String(error) })
       })
       child.on('close', code => {
-        this.child = undefined
+        if (this.child === child) this.child = undefined
         resolvePromise({ code })
       })
     })
@@ -705,13 +794,16 @@ export class CameraService {
     // Wait for the first frame so the caller learns about a broken camera
     // (device busy, driver error) instead of showing an empty stage.
     const firstFrame = await this.waitForFirstFrame(FIRST_FRAME_TIMEOUT_MS)
+    if (this.stopping) return { ok: false, error: '摄像头正在关闭，请关闭完成后重试。' }
     if (!firstFrame) {
       const detail = this.stderrTail.trim().split(/\r?\n/).filter(line => line.trim() !== '').slice(-1)[0] ?? ''
       const exit = await Promise.race([exited, delay(300).then(() => undefined)])
       const fallback = detail !== '' ? detail : (exit?.error ?? `ffmpeg 退出码 ${exit?.code ?? '未知'}`)
       // 把 ffmpeg 的原始报错翻成人能处理的话；原文保留在 detail 里供排查。
       const explained = explainCameraFailure(fallback)
-      this.stop()
+      await stopFfmpeg(child, 2000)
+      if (this.child === child) this.reset()
+      if (this.stopping) return { ok: false, error: '摄像头正在关闭，请关闭完成后重试。' }
       this.error = `摄像头打不开：${explained.reason}。${explained.hint}`
       return { ok: false, error: this.error, detail: fallback, reason: explained.reason, hint: explained.hint }
     }
@@ -725,25 +817,27 @@ export class CameraService {
    */
   onFrameChunk(chunk) {
     if (this.stopping) return
-    const data = Buffer.concat([this.pending, chunk])
+    const data = this.pending.length === 0 ? chunk : Buffer.concat([this.pending, chunk])
+    this.pending = Buffer.alloc(0)
     let cursor = 0
     while (cursor < data.length) {
-      // A JPEG starts with FFD8 and ends with FFD9.
-      const start = data.indexOf(Buffer.from([0xff, 0xd8]), cursor)
+      const start = data.indexOf(JPEG_SOI, cursor)
       if (start === -1) {
         // No header in the rest: keep the tail in case a header straddles chunks.
-        this.pending = data.subarray(Math.max(cursor, data.length - 1))
+        if (data[data.length - 1] === 0xff) this.pending = Buffer.from([0xff])
         return
       }
-      const end = data.indexOf(Buffer.from([0xff, 0xd9]), start + 2)
-      if (end === -1) {
+      const end = jpegEnd(data, start)
+      if (end === 0 && data.length - start <= MAX_PENDING_BYTES) {
         this.pending = data.subarray(start)
         return
       }
-      const frame = data.subarray(start, end + 2)
-      this.pending = Buffer.alloc(0)
-      cursor = end + 2
-      this.publishFrame(frame)
+      if (end <= 0) {
+        cursor = start + JPEG_SOI.length
+        continue
+      }
+      if (end - start <= MAX_PENDING_BYTES) this.publishFrame(data.subarray(start, end))
+      cursor = end
     }
   }
 
@@ -754,12 +848,13 @@ export class CameraService {
    * @param {Buffer} frame
    */
   publishFrame(frame) {
+    if (this.stopping) return
     this.lastFrame = frame
     this.hasFrame = true
     for (const client of this.clients) {
+      if (client.writableLength > MAX_CLIENT_BUFFER_BYTES) continue
       try {
-        client.write(`\r\n${FRAME_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${frame.length}\r\n\r\n`)
-        client.write(frame)
+        writePreviewFrame(client, frame)
       } catch {
         this.clients.delete(client)
       }
@@ -769,8 +864,8 @@ export class CameraService {
       try {
         recording.stream.write(frame)
         recording.frames += 1
-      } catch {
-        this.recording = undefined
+      } catch (error) {
+        recording.stream.destroy(error)
       }
     }
   }
@@ -784,11 +879,11 @@ export class CameraService {
   async waitForFirstFrame(timeoutMs) {
     const deadline = Date.now() + timeoutMs
     while (Date.now() < deadline) {
+      if (!this.isLive()) return false
       if (this.hasFrame) return true
-      if (this.child === undefined) return false
       await delay(100)
     }
-    return this.hasFrame
+    return this.isLive() && this.hasFrame
   }
 
   /**
@@ -811,8 +906,7 @@ export class CameraService {
     // 定格的脸——用户以为摄像头还开着，其实它早就不通了。
     if (this.lastFrame !== undefined && this.isLive()) {
       try {
-        res.write(`--${FRAME_BOUNDARY}\r\nContent-Type: image/jpeg\r\nContent-Length: ${this.lastFrame.length}\r\n\r\n`)
-        res.write(this.lastFrame)
+        writePreviewFrame(res, this.lastFrame)
       } catch {
         drop()
       }
@@ -831,17 +925,23 @@ export class CameraService {
    */
   startRecording(directory, basename) {
     if (this.recording !== undefined) return { ok: false, error: '已经在录像了。' }
-    if (this.backend === undefined) return { ok: false, error: '摄像头还没接通，录不了。' }
+    if (this.backend === undefined || !this.isLive()) return { ok: false, error: '摄像头还没接通，录不了，请重新启动摄像头。' }
     try {
-      mkdir(directory, { recursive: true })
+      mkdirSync(directory, { recursive: true })
     } catch (error) {
       return { ok: false, error: `录像目录建不出来：${error instanceof Error ? error.message : String(error)}` }
     }
     const path = join(directory, `${basename}.mjpeg`)
     try {
+      const stream = createWriteStream(path, { flags: 'wx' })
+      stream.on('error', error => {
+        this.error = `录像写入失败：${error.message}。请检查卷宗目录权限和磁盘空间后重试。`
+        if (this.recording?.stream === stream) this.recording = undefined
+      })
       this.recording = {
         path,
-        stream: createWriteStream(path),
+        stream,
+        closed: new Promise(resolve => stream.once('close', resolve)),
         frames: 0,
         startedAt: Date.now(),
       }
@@ -860,61 +960,77 @@ export class CameraService {
    * @returns {Promise<{ok: boolean, path?: string, bytes?: number, frames?: number, error?: string}>}
    */
   async stopRecording() {
-    const recording = this.recording
+    const recording = this.endRecording()
     if (recording === undefined) return { ok: false, error: '没有在录像。' }
-    this.recording = undefined
-    await new Promise(resolvePromise => { recording.stream.end(resolvePromise) })
-    if (recording.frames === 0) {
-      await rm(recording.path, { force: true })
-      return { ok: false, error: '录像里一帧都没有——摄像头可能刚被别的程序抢走了。' }
+    await recording.closed
+    const preserved = `原始 MJPEG 录像已保留在卷宗目录：${recording.path}`
+    if (recording.stream.errored) {
+      return { ok: false, error: `录像写入失败：${recording.stream.errored.message}。请检查卷宗目录权限和磁盘空间。` }
     }
+    if (recording.frames === 0) {
+      return { ok: false, error: '录像里一帧都没有，请重新启动摄像头后重试。' }
+    }
+    const ff = await this.ensureFfmpeg()
+    if (!ff.ok) {
+      return {
+        ok: true, path: recording.path, frames: recording.frames, format: 'mjpeg',
+        warning: '未检测到 ffmpeg，已保留原始 MJPEG 录像文件',
+      }
+    }
+
     const target = recording.path.replace(/\.mjpeg$/, '.mp4')
     // `-r` **before** `-i` sets the *input* frame rate. Without it ffmpeg
     // guesses 25 fps and the finished video plays back several times too fast.
-    const result = await runProcess(this.ffmpeg, [
+    const input = [
       '-hide_banner', '-loglevel', 'error', '-y',
       '-f', 'mjpeg',
       '-r', String(PREVIEW_FPS),
       '-i', recording.path,
-      '-c:v', 'libx264',
-      '-preset', 'ultrafast',
-      '-pix_fmt', 'yuv420p',
-      target,
-    ], { timeoutMs: 120000 })
-    await rm(recording.path, { force: true })
-    if (result.code !== 0) {
-      const detail = result.stderr.trim().split(/\r?\n/).filter(line => line.trim() !== '').slice(-1)[0] ?? ''
-      return { ok: false, error: `录像转码失败：${detail !== '' ? detail : `ffmpeg 退出码 ${result.code}`}` }
+    ]
+    const encoders = [
+      ['-c:v', 'libx264', '-preset', 'ultrafast'],
+      ['-c:v', 'mpeg4', '-q:v', '4'],
+    ]
+    const failures = []
+    for (const encoder of encoders) {
+      // Each attempt writes a fresh file so old or partial output cannot pass validation.
+      const temporary = `${target}.${randomUUID()}.mp4`
+      try {
+        const result = await runProcess(ff.path, [...input, ...encoder, '-pix_fmt', 'yuv420p', temporary], { timeoutMs: 120000 })
+        if (result.code !== 0) {
+          const detail = result.stderr.trim().split(/\r?\n/).at(-1)
+          failures.push(detail || `ffmpeg 退出码 ${result.code}`)
+          continue
+        }
+        const output = await stat(temporary).catch(() => undefined)
+        if (!output?.isFile() || output.size === 0) {
+          failures.push('录像转码没有产出非空文件')
+          continue
+        }
+        await rename(temporary, target)
+        await rm(recording.path, { force: true }).catch(() => {})
+        return { ok: true, path: target, frames: recording.frames }
+      } catch (error) {
+        failures.push(error.message)
+      } finally {
+        await rm(temporary, { force: true }).catch(() => {})
+      }
     }
-    if (!existsSync(target)) {
-      return { ok: false, error: '录像转码没有产出文件。' }
-    }
-    return { ok: true, path: target, frames: recording.frames }
+    return { ok: false, error: `录像转码失败：${failures.join('；')}。${preserved}。可安装或更新 ffmpeg 后再转换原片。` }
+  }
+
+  endRecording() {
+    const recording = this.recording
+    this.recording = undefined
+    recording?.stream.end()
+    return recording
   }
 
   /**
    * Stop the capture process and release the camera.
    */
   stop() {
-    this.stopping = true
-    const child = this.child
-    this.child = undefined
-    this.device = undefined
-    this.hasFrame = false
-    this.lastFrame = undefined
-    this.pending = Buffer.alloc(0)
-    for (const client of this.clients) {
-      try { client.end() } catch { /* 已经断了 */ }
-    }
-    this.clients.clear()
-    if (child !== undefined) {
-      try { child.kill() } catch { /* 已经退出了 */ }
-    }
-    const browser = this.browserSession
-    this.browserSession = undefined
-    this.backend = undefined
-    if (browser !== undefined) void browser.stop()
-    this.stopping = false
+    void this.stopAndWait()
   }
 
   /**
@@ -930,24 +1046,28 @@ export class CameraService {
    * @param {number} [timeoutMs] 等多久算超时（超时就撒手，设备归 ffmpeg 管）
    * @returns {Promise<void>}
    */
-  async stopAndWait(timeoutMs = 2000) {
+  stopAndWait(timeoutMs = 2000) {
+    if (this.stoppingPromise !== undefined) return this.stoppingPromise
+    this.stopping = true
     const child = this.child
-    this.stop()
-    if (child === undefined) return
-    // 进程已经退了就不用等。
-    if (child.exitCode !== null || child.signalCode !== null) return
-    await new Promise(resolvePromise => {
-      let done = false
-      const finish = () => {
-        if (done) return
-        done = true
-        clearTimeout(timer)
-        resolvePromise()
-      }
-      const timer = setTimeout(finish, timeoutMs)
-      child.once('close', finish)
-      child.once('error', finish)
+    const browser = this.browserSession
+    const recording = this.endRecording()
+    this.reset()
+    for (const client of this.clients) {
+      try { client.end() } catch { /* 已经断了 */ }
+    }
+    this.clients.clear()
+    this.stoppingPromise = Promise.allSettled([
+      stopFfmpeg(child, timeoutMs),
+      browser?.stop(),
+      recording?.closed,
+      this.startingPromise,
+      this.diagnosingPromise,
+    ]).then(() => {
+      this.stopping = false
+      this.stoppingPromise = undefined
     })
+    return this.stoppingPromise
   }
 
   /**
@@ -958,6 +1078,7 @@ export class CameraService {
    * 于是把退出前那一帧当成现在的画面端给预览。
    */
   reset() {
+    this.endRecording()
     this.child = undefined
     this.device = undefined
     this.hasFrame = false
@@ -976,7 +1097,7 @@ export class CameraService {
    * @returns {boolean}
    */
   isLive() {
-    if (this.child !== undefined) return true
+    if (this.child !== undefined && this.child.exitCode == null && this.child.signalCode == null) return true
     if (this.browserSession !== undefined && this.browserSession.started === true) return true
     return false
   }
@@ -987,19 +1108,21 @@ export class CameraService {
    * @returns {object}
    */
   status() {
+    const running = this.isLive()
+    const browser = this.browserSession?.status()
     return {
-      running: this.child !== undefined || this.browserSession !== undefined,
+      running,
       // 采集后端：ffmpeg（DirectShow）还是 chromium-mf（Media Foundation）。
       // 面板要显示它——同一个"摄像头已接通"，背后可能是两条完全不同的路。
       backend: this.backend ?? '',
-      hasFrame: this.hasFrame,
+      hasFrame: running && this.hasFrame,
       device: this.device?.name ?? '',
       recording: this.recording !== undefined,
       ffmpeg: this.ffmpeg ?? '',
       ffmpegSource: this.ffmpegSource,
-      browser: this.browserSession?.status(),
+      browser,
       clients: this.clients.size,
-      error: this.error,
+      error: this.error || browser?.error || '',
     }
   }
 }
