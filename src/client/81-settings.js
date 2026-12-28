@@ -3,18 +3,105 @@
  *
  * 这一页不是 DSH 设置页的替代品，是「模拟面试间」自己的控制台：
  *
- *   可改：语音识别链路 / 播报模型与音色 / 摄像头采集后端与路径 /
- *         录像与录音开关 / 面试间保护开关
+ *   可改：默认规格与助手模型 / 语音识别链路与准实时开关 / 播报模型与可搜索音色（含自定义音色） /
+ *         摄像头采集后端与路径 / 录像与录音及自动合成开关 / 形象包导入管理 / 面试间保护开关
  *   只读：数据根、产物清单、宿主模型目录——这些是"事实"，不是"偏好"
  *
  * 写入走 `POST /settings`（白名单 + 规格校验）；**配置文件里显式写过的项
  * 会拒绝面板覆盖，并说明原因**，不会假装保存成功。
- *
- * 语音两区按 `docs/DESIGN.md §9` 做成「配 → 存 → 测 → 用」闭环：
- *   现在用（一行） / 服务下拉（来自 `GET voice/presets`，前端不硬编码）
- *   / 端点·模型·语言 / 凭据（已有下拉 + 替换 + 清除，密钥只进不出）
- *   / 一个真跑的测试按钮（失败给具体原因与下一步）。
  */
+const MAX_AVATAR_PACKAGE_BYTES = 15 * 1024 * 1024
+
+/** 按音色已有字段提取分组标题；无结构化字段时退回首字母。 */
+function voiceGroupName(voice) {
+  if (voice?.custom === true) return '自定义'
+  const explicitGroup = typeof voice?.groupLabel === 'string' && voice.groupLabel.trim() !== ''
+    ? voice.groupLabel.trim()
+    : (typeof voice?.group === 'string' && voice.group.trim() !== '' ? voice.group.trim() : '')
+  if (explicitGroup !== '') return explicitGroup
+  const lang = typeof voice?.language === 'string' && voice.language.trim() !== ''
+    ? voice.language.trim()
+    : (typeof voice?.lang === 'string' && voice.lang.trim() !== '' ? voice.lang.trim() : '')
+  const rawGender = typeof voice?.gender === 'string' ? voice.gender.trim().toLowerCase() : ''
+  const gender = rawGender === 'female' ? '女声' : (rawGender === 'male' ? '男声' : (typeof voice?.gender === 'string' ? voice.gender.trim() : ''))
+  const style = typeof voice?.style === 'string' ? voice.style.trim() : ''
+  const parts = [lang, gender, style].filter(part => part !== '')
+  if (parts.length > 0) return parts.join(' · ')
+  const basis = String(voice?.id || voice?.label || '').trim()
+  if (basis === '') return '#'
+  const first = basis[0]
+  return /^[A-Za-z]$/.test(first) ? first.toUpperCase() : first
+}
+
+/** 将自定义音色与系统音色合并为分组列表（自定义分组置顶）。 */
+function buildGroupedVoices(systemVoices, customVoices, currentModel) {
+  const seen = new Set()
+  const entries = []
+  const modelId = String(currentModel ?? '').trim()
+  const sortedCustom = [...(Array.isArray(customVoices) ? customVoices : [])].sort((a, b) => {
+    const aMatch = modelId !== '' && a?.model === modelId ? 0 : 1
+    const bMatch = modelId !== '' && b?.model === modelId ? 0 : 1
+    return aMatch - bMatch
+  })
+  for (const item of sortedCustom) {
+    const id = typeof item?.voiceId === 'string' ? item.voiceId.trim() : ''
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    const typeLabel = item.type === 'design' ? '设计' : '复刻'
+    const modelNote = typeof item.model === 'string' && item.model !== '' && modelId !== '' && item.model !== modelId
+      ? ` · ${item.model}`
+      : ''
+    entries.push({
+      key: `custom:${item.model ?? ''}:${id}`,
+      id,
+      label: id,
+      sub: `${typeLabel}${modelNote}`,
+      group: '自定义',
+      search: `${id} ${typeLabel} ${item.type ?? ''} ${item.model ?? ''} 自定义`.toLowerCase(),
+    })
+  }
+  for (const item of (Array.isArray(systemVoices) ? systemVoices : [])) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : ''
+    if (id === '' || seen.has(id)) continue
+    seen.add(id)
+    const label = typeof item.label === 'string' && item.label.trim() !== '' ? item.label.trim() : id
+    const group = voiceGroupName(item)
+    entries.push({
+      key: `sys:${id}`,
+      id,
+      label,
+      sub: label !== id ? id : '',
+      group,
+      search: `${id} ${label} ${group} ${item.language ?? ''} ${item.gender ?? ''} ${item.style ?? ''}`.toLowerCase(),
+    })
+  }
+  return entries
+}
+
+/** 按关键词过滤并聚合成有序分组。 */
+function filterVoiceGroups(entries, query) {
+  const needle = String(query ?? '').trim().toLowerCase()
+  const filtered = needle === '' ? entries : entries.filter(item => item.search.includes(needle))
+  const buckets = new Map()
+  for (const item of filtered) {
+    if (!buckets.has(item.group)) buckets.set(item.group, [])
+    buckets.get(item.group).push(item)
+  }
+  const groups = []
+  if (buckets.has('自定义')) {
+    groups.push({ label: '自定义', items: buckets.get('自定义') })
+    buckets.delete('自定义')
+  }
+  for (const [label, items] of buckets.entries()) {
+    groups.push({ label, items })
+  }
+  return groups
+}
+
+function isCustomAvatarOption(item) {
+  return item?.source === 'custom' || item?.removable === true
+}
+
 function SettingsView(props) {
   const { session, notify, theme, themeFollow, hostScheme, onChangeTheme, onChangeThemeFollow, onChanged } = props
   const sessionId = session?.session?.id
@@ -22,6 +109,7 @@ function SettingsView(props) {
     () => apiGet('settings', sessionId === undefined ? undefined : { session: sessionId }),
     5000,
     [sessionId],
+    val => (val === undefined ? undefined : JSON.stringify(val)),
   )
   const data = snapshot.data
   const [busy, setBusy] = useState('')
@@ -32,16 +120,42 @@ function SettingsView(props) {
   // 语音测试的最近一次结果（成功/失败都要留在界面上，失败是出路不是弹窗）。
   const [asrTest, setAsrTest] = useState(undefined)
   const [ttsTest, setTtsTest] = useState(undefined)
+  const [ttsPlaying, setTtsPlaying] = useState(false)
   // 正在录 2 秒样本（测试识别用）。
   const [recording, setRecording] = useState(false)
   // 替换密钥：{kind, ref, value}。value 只在这里活到保存成功为止。
   const [secretEdit, setSecretEdit] = useState(undefined)
   // 清除要两步（防手滑，不是防呆）。
   const [clearArm, setClearArm] = useState('')
+
+  // 可搜索分组音色组合框状态
+  const [voiceOpen, setVoiceOpen] = useState(false)
+  const [voiceQuery, setVoiceQuery] = useState('')
+  const [remoteVoices, setRemoteVoices] = useState(undefined)
+
+  // 自定义音色管理（GET / POST voice/custom-voices）
+  const [customVoices, setCustomVoices] = useState(undefined)
+  const [customDraft, setCustomDraft] = useState({ model: '', voiceId: '', type: 'clone' })
+  const [customError, setCustomError] = useState('')
+
+  // 虚拟形象包管理（GET avatars / POST avatars/import / POST avatars/<id>/delete）
+  const [avatarsData, setAvatarsData] = useState(undefined)
+  const [avatarDeleteArm, setAvatarDeleteArm] = useState('')
+  const [avatarError, setAvatarError] = useState('')
+
+  // 宿主助手模型目录（GET agent/models）
+  const [agentCatalog, setAgentCatalog] = useState(undefined)
+
+  const mountedRef = useRef(true)
   const purgeArmTimerRef = useRef(undefined)
   const clearArmTimerRef = useRef(undefined)
+  const avatarArmTimerRef = useRef(undefined)
   const ttsAudioRef = useRef(undefined)
   const ttsObjectUrlRef = useRef(undefined)
+  const ttsUtteranceRef = useRef(undefined)
+  const voiceBoxRef = useRef(null)
+  const voiceSearchRef = useRef(null)
+  const avatarFileRef = useRef(null)
 
   const clearPurgeArmTimer = useCallback(() => {
     if (purgeArmTimerRef.current !== undefined) {
@@ -57,7 +171,14 @@ function SettingsView(props) {
     }
   }, [])
 
-  const releaseTtsPreview = useCallback(() => {
+  const clearAvatarArmTimer = useCallback(() => {
+    if (avatarArmTimerRef.current !== undefined) {
+      clearTimeout(avatarArmTimerRef.current)
+      avatarArmTimerRef.current = undefined
+    }
+  }, [])
+
+  const releaseTtsPreview = useCallback((silent = false) => {
     if (ttsAudioRef.current !== undefined) {
       try { ttsAudioRef.current.pause() } catch { /* 忽略 */ }
       ttsAudioRef.current.onended = null
@@ -68,51 +189,166 @@ function SettingsView(props) {
       try { URL.revokeObjectURL(ttsObjectUrlRef.current) } catch { /* 忽略 */ }
       ttsObjectUrlRef.current = undefined
     }
+    if (ttsUtteranceRef.current !== undefined) {
+      ttsUtteranceRef.current = undefined
+      if (typeof window !== 'undefined') {
+        try { window.speechSynthesis?.cancel?.() } catch { /* 忽略 */ }
+      }
+    }
+    if (!silent && mountedRef.current) {
+      setTtsPlaying(false)
+    }
   }, [])
 
-  useEffect(() => () => {
-    clearPurgeArmTimer()
-    clearCredArmTimer()
-    releaseTtsPreview()
-  }, [clearPurgeArmTimer, clearCredArmTimer, releaseTtsPreview])
+  useEffect(() => {
+    mountedRef.current = true
+    return () => {
+      mountedRef.current = false
+      clearPurgeArmTimer()
+      clearCredArmTimer()
+      clearAvatarArmTimer()
+      releaseTtsPreview(true)
+    }
+  }, [clearPurgeArmTimer, clearCredArmTimer, clearAvatarArmTimer, releaseTtsPreview])
 
-  // 首次拿到快照时，用**面板设置**填表单（开关项统一从 effective ?? settings ?? true 初始化）。
+  // 按需单次加载自定义音色、形象清单与助手模型目录（无轮询；桩返回不匹配时保持快照兜底）。
+  const reloadCustomVoices = useCallback(async signal => {
+    try {
+      const res = await apiGet('voice/custom-voices', undefined, { signal })
+      if (!signal?.aborted && mountedRef.current && Array.isArray(res?.voices)) {
+        setCustomVoices(res.voices)
+      }
+    } catch { /* 快照已有兜底 */ }
+  }, [])
+
+  const reloadAvatars = useCallback(async signal => {
+    try {
+      const res = await apiGet('avatars', undefined, { signal })
+      if (!signal?.aborted && mountedRef.current && Array.isArray(res?.avatars)) {
+        setAvatarsData(res)
+      }
+    } catch { /* 快照已有兜底 */ }
+  }, [])
+
+  useEffect(() => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    const signal = controller?.signal
+    void reloadCustomVoices(signal)
+    void reloadAvatars(signal)
+    ;(async () => {
+      try {
+        const res = await apiGet('agent/models', sessionId === undefined ? undefined : { session: sessionId }, { signal })
+        if (!signal?.aborted && mountedRef.current && Array.isArray(res?.models)) {
+          setAgentCatalog(res)
+        }
+      } catch { /* 快照已有兜底 */ }
+    })()
+    return () => {
+      try { controller?.abort() } catch { /* 已中止 */ }
+    }
+  }, [sessionId, reloadCustomVoices, reloadAvatars])
+
+  // 音色组合框展开时：自动聚焦搜索框，点外部或按 Esc 收起。
+  useEffect(() => {
+    if (!voiceOpen) return undefined
+    if (voiceSearchRef.current !== null && typeof voiceSearchRef.current?.focus === 'function') {
+      try { voiceSearchRef.current.focus() } catch { /* 忽略 */ }
+    }
+    if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return undefined
+    const onDown = event => {
+      const box = voiceBoxRef.current
+      if (box !== null && typeof box?.contains === 'function' && box.contains(event.target)) return
+      setVoiceOpen(false)
+    }
+    const onKey = event => {
+      if (event.key === 'Escape') setVoiceOpen(false)
+    }
+    document.addEventListener('mousedown', onDown, true)
+    document.addEventListener('keydown', onKey)
+    return () => {
+      if (typeof document.removeEventListener === 'function') {
+        document.removeEventListener('mousedown', onDown, true)
+        document.removeEventListener('keydown', onKey)
+      }
+    }
+  }, [voiceOpen])
+
+  // 首次拿到快照时，用**面板设置**填表单（配置文件锁定的键优先取 effective）。
   useEffect(() => {
     if (form !== undefined || data === undefined) return
     const settings = data.settings ?? {}
     const eff = data.effective ?? {}
+    const locked = new Set(Array.isArray(data.explicit) ? data.explicit : [])
+    const pick = (key, fallback) => (
+      locked.has(key)
+        ? (eff[key] ?? settings[key] ?? fallback)
+        : (settings[key] ?? eff[key] ?? fallback)
+    )
     setForm({
-      asrProvider: settings.asrProvider ?? eff.asrProvider ?? 'auto',
-      asrBaseUrl: settings.asrBaseUrl ?? '',
-      asrModel: settings.asrModel ?? '',
-      asrApiKeyEnv: settings.asrApiKeyEnv ?? '',
-      asrGroupId: settings.asrGroupId ?? '',
-      asrLanguage: settings.asrLanguage ?? '',
-      ttsProvider: settings.ttsProvider ?? eff.ttsProvider ?? 'auto',
-      ttsModel: settings.ttsModel ?? '',
-      ttsVoice: settings.ttsVoice ?? '',
-      ttsBaseUrl: settings.ttsBaseUrl ?? '',
-      ttsApiKeyEnv: settings.ttsApiKeyEnv ?? '',
-      ttsGroupId: settings.ttsGroupId ?? '',
-      ttsFormat: settings.ttsFormat || eff.ttsFormat || 'mp3',
-      ttsRate: settings.ttsRate === undefined ? '' : String(settings.ttsRate),
-      ttsStyle: settings.ttsStyle ?? '',
-      ttsReferenceAudio: settings.ttsReferenceAudio ?? '',
-      cameraBackend: settings.cameraBackend ?? eff.cameraBackend ?? 'auto',
-      ffmpegPath: settings.ffmpegPath ?? '',
-      chromiumPath: settings.chromiumPath ?? '',
+      asrProvider: pick('asrProvider', 'auto'),
+      asrBaseUrl: locked.has('asrBaseUrl') ? (eff.asrBaseUrl ?? '') : (settings.asrBaseUrl ?? ''),
+      asrModel: locked.has('asrModel') ? (eff.asrModel ?? '') : (settings.asrModel ?? ''),
+      asrApiKeyEnv: locked.has('asrApiKeyEnv') ? (eff.asrApiKeyEnv ?? '') : (settings.asrApiKeyEnv ?? ''),
+      asrGroupId: locked.has('asrGroupId') ? (eff.asrGroupId ?? '') : (settings.asrGroupId ?? ''),
+      asrLanguage: locked.has('asrLanguage') ? (eff.asrLanguage ?? '') : (settings.asrLanguage ?? ''),
+      asrRealtime: (eff.asrRealtime ?? settings.asrRealtime ?? true) !== false,
+      ttsProvider: pick('ttsProvider', 'auto'),
+      ttsModel: locked.has('ttsModel') ? (eff.ttsModel ?? '') : (settings.ttsModel ?? ''),
+      ttsVoice: locked.has('ttsVoice') ? (eff.ttsVoice ?? '') : (settings.ttsVoice ?? ''),
+      ttsBaseUrl: locked.has('ttsBaseUrl') ? (eff.ttsBaseUrl ?? '') : (settings.ttsBaseUrl ?? ''),
+      ttsApiKeyEnv: locked.has('ttsApiKeyEnv') ? (eff.ttsApiKeyEnv ?? '') : (settings.ttsApiKeyEnv ?? ''),
+      ttsGroupId: locked.has('ttsGroupId') ? (eff.ttsGroupId ?? '') : (settings.ttsGroupId ?? ''),
+      ttsFormat: (locked.has('ttsFormat') ? eff.ttsFormat : settings.ttsFormat) || eff.ttsFormat || 'mp3',
+      ttsRate: locked.has('ttsRate')
+        ? String(eff.ttsRate ?? 1)
+        : (settings.ttsRate === undefined ? '' : String(settings.ttsRate)),
+      ttsStyle: locked.has('ttsStyle') ? (eff.ttsStyle ?? '') : (settings.ttsStyle ?? ''),
+      ttsReferenceAudio: locked.has('ttsReferenceAudio') ? (eff.ttsReferenceAudio ?? '') : (settings.ttsReferenceAudio ?? ''),
+      cameraBackend: pick('cameraBackend', 'auto'),
+      ffmpegPath: locked.has('ffmpegPath') ? (eff.ffmpegPath ?? '') : (settings.ffmpegPath ?? ''),
+      chromiumPath: locked.has('chromiumPath') ? (eff.chromiumPath ?? '') : (settings.chromiumPath ?? ''),
       recordVideo: (eff.recordVideo ?? settings.recordVideo ?? true) !== false,
       recordAudio: (eff.recordAudio ?? settings.recordAudio ?? true) !== false,
+      autoMuxRecording: (eff.autoMuxRecording ?? settings.autoMuxRecording ?? true) !== false,
       guardEnabled: (eff.guardEnabled ?? settings.guardEnabled ?? true) !== false,
-      // 回答节奏（docs/TURN-TAKING.md §4.2）：默认 manual——与升级前行为一致。
       answerMode: eff.answerMode ?? settings.answerMode ?? 'manual',
-      turnEndSilenceMs: settings.turnEndSilenceMs === undefined ? '' : String(settings.turnEndSilenceMs),
-      // 虚拟面试官：有效值优先（配置文件写 off 时，面板不该显示成开）。
+      turnEndSilenceMs: locked.has('turnEndSilenceMs')
+        ? String(eff.turnEndSilenceMs ?? 2000)
+        : (settings.turnEndSilenceMs === undefined ? '' : String(settings.turnEndSilenceMs)),
       interviewerAvatar: (eff.interviewerAvatar ?? settings.interviewerAvatar) !== 'off',
-      // 用哪一份形象：Host 解析过的那一个（未知/空都已经是默认那份）。
       interviewerStyle: data.avatar?.selected ?? '',
+      interviewLevel: pick('interviewLevel', 'senior'),
+      interviewStyle: pick('interviewStyle', 'standard'),
+      interviewLanguage: pick('interviewLanguage', 'zh'),
+      prepareModel: locked.has('prepareModel') ? (eff.prepareModel ?? '') : (settings.prepareModel ?? eff.prepareModel ?? ''),
+      liveModel: locked.has('liveModel') ? (eff.liveModel ?? '') : (settings.liveModel ?? eff.liveModel ?? ''),
     })
   }, [data, form])
+
+  // 当前 TTS 模型或供应商切换时，向 `GET voice/voices` 查询匹配音色列表。
+  const allPresetsEarly = Array.isArray(data?.presets) ? data.presets : []
+  const ttsPresetEarly = allPresetsEarly.find(preset => preset.kind === 'tts' && preset.id === form?.ttsProvider)
+  const activeTtsModel = form !== undefined
+    ? (form.ttsModel !== '' ? form.ttsModel : (data?.effective?.ttsModel || ttsPresetEarly?.model || ''))
+    : ''
+  const activeTtsVendor = form !== undefined ? (ttsPresetEarly?.vendor ?? form.ttsProvider ?? '') : ''
+
+  useEffect(() => {
+    if (form === undefined) return undefined
+    const controller = typeof AbortController === 'function' ? new AbortController() : undefined
+    const signal = controller?.signal
+    ;(async () => {
+      try {
+        const res = await apiGet('voice/voices', { model: activeTtsModel, provider: activeTtsVendor }, { signal })
+        if (!signal?.aborted && mountedRef.current && Array.isArray(res?.voices)) {
+          setRemoteVoices({ model: activeTtsModel, provider: activeTtsVendor, known: res.known === true, voices: res.voices })
+        }
+      } catch { /* 回退到快照里的音色表 */ }
+    })()
+    return () => {
+      try { controller?.abort() } catch { /* 已中止 */ }
+    }
+  }, [form === undefined, activeTtsModel, activeTtsVendor])
 
   const set = useCallback((key, value) => setForm(previous => ({ ...previous, [key]: value })), [])
 
@@ -123,7 +359,6 @@ function SettingsView(props) {
       if (key === 'ttsRate' || key === 'turnEndSilenceMs') {
         const trimmedNum = String(value).trim()
         if (trimmedNum === '') {
-          // 清空后保存 = 恢复默认值（ttsRate 默认 1，turnEndSilenceMs 默认 2000）。
           cleaned[key] = key === 'ttsRate' ? 1 : 2000
           continue
         }
@@ -135,7 +370,6 @@ function SettingsView(props) {
         cleaned[key] = number
         continue
       }
-      // 语音区允许把某一项改回空（= 用该服务默认值）；其余区空串 = 不动。
       if (value === '' && options.allowEmpty !== true) continue
       cleaned[key] = value
     }
@@ -166,14 +400,14 @@ function SettingsView(props) {
       const problems = [...invalid, ...allIgnored]
       if (problems.length > 0) {
         const eff = data?.effective ?? {}
-        const avatarData = data?.avatar
+        const avatarSnapshot = avatarsData ?? data?.avatar
         setForm(previous => {
           if (previous === undefined) return previous
           const next = { ...previous }
           for (const item of problems) {
             const k = item?.key
             if (typeof k !== 'string' || !(k in next)) continue
-            next[k] = formValueFromEffective(k, eff, avatarData)
+            next[k] = formValueFromEffective(k, eff, avatarSnapshot)
           }
           return next
         })
@@ -186,16 +420,15 @@ function SettingsView(props) {
         )
       }
       snapshot.refresh()
-      // **设置落盘了，面板手里那份有效配置要跟上。**
       onChanged?.()
       return invalid.length === 0
     } catch (failure) {
       notify('没保存', failure instanceof Error ? failure.message : String(failure), 'error')
       return false
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
-  }, [data, notify, snapshot, onChanged])
+  }, [data, avatarsData, notify, snapshot, onChanged])
 
   const runDiagnose = useCallback(async () => {
     setBusy('diagnose')
@@ -206,7 +439,7 @@ function SettingsView(props) {
     } catch (failure) {
       notify('自检失败', failure instanceof Error ? failure.message : String(failure), 'error')
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
   }, [notify])
 
@@ -231,11 +464,11 @@ function SettingsView(props) {
     } catch (failure) {
       notify('清理失败', failure instanceof Error ? failure.message : String(failure), 'error')
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
   }, [purgeArm, clearPurgeArmTimer, notify, snapshot])
 
-  const prepareModel = useCallback(async () => {
+  const prepareSpeechModel = useCallback(async () => {
     setBusy('model')
     try {
       const result = await apiPost('voice/prepare', {})
@@ -243,7 +476,7 @@ function SettingsView(props) {
     } catch (failure) {
       notify('准备失败', failure instanceof Error ? failure.message : String(failure), 'error')
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
       snapshot.refresh()
     }
   }, [notify, snapshot])
@@ -270,7 +503,7 @@ function SettingsView(props) {
     } catch (failure) {
       notify('没保存', failure instanceof Error ? failure.message : String(failure), 'error')
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
   }, [secretEdit, notify, snapshot])
 
@@ -300,9 +533,148 @@ function SettingsView(props) {
     } catch (failure) {
       notify('没清掉', failure instanceof Error ? failure.message : String(failure), 'error')
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
   }, [clearArm, clearCredArmTimer, notify, snapshot])
+
+  /** 登记自定义音色（clone / design）。 */
+  const registerCustomVoice = useCallback(async fallbackModel => {
+    const model = (customDraft.model.trim() || String(fallbackModel ?? '').trim())
+    const voiceId = customDraft.voiceId.trim()
+    const type = customDraft.type === 'design' ? 'design' : 'clone'
+    if (model === '' || voiceId === '') {
+      setCustomError('请填写模型与音色 ID。')
+      return
+    }
+    setBusy('custom-voice')
+    setCustomError('')
+    try {
+      const result = await apiPost('voice/custom-voices', { action: 'register', model, voiceId, type })
+      if (result?.ok === false) {
+        setCustomError([result.reason, result.hint].filter(Boolean).join(' '))
+        return
+      }
+      setCustomDraft(previous => ({ ...previous, voiceId: '' }))
+      await reloadCustomVoices()
+      snapshot.refresh()
+      notify('已登记', undefined, 'ok')
+    } catch (failure) {
+      setCustomError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      if (mountedRef.current) setBusy('')
+    }
+  }, [customDraft, reloadCustomVoices, snapshot, notify])
+
+  /** 删除一条自定义音色绑定。 */
+  const removeCustomVoice = useCallback(async (item, list) => {
+    const sameIdCount = (Array.isArray(list) ? list : []).filter(entry => entry?.voiceId === item.voiceId).length
+    setBusy('custom-voice')
+    setCustomError('')
+    try {
+      const payload = {
+        action: 'delete',
+        voiceId: item.voiceId,
+        ...(sameIdCount > 1 && typeof item.model === 'string' && item.model !== '' ? { model: item.model } : {}),
+      }
+      const result = await apiPost('voice/custom-voices', payload)
+      if (result?.ok === false) {
+        setCustomError([result.reason, result.hint].filter(Boolean).join(' '))
+        return
+      }
+      await reloadCustomVoices()
+      snapshot.refresh()
+      notify('已删除', undefined, 'ok')
+    } catch (failure) {
+      setCustomError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      if (mountedRef.current) setBusy('')
+    }
+  }, [reloadCustomVoices, snapshot, notify])
+
+  /** 导入 `.yxavatar` / `.zip` 虚拟形象包（前端限制 ≤ 15 MB）。 */
+  const handleAvatarImport = useCallback(async event => {
+    const inputEl = event?.target
+    const file = inputEl?.files?.[0]
+    if (file === undefined || file === null) return
+    setAvatarError('')
+    const filename = String(file.name ?? '')
+    if (!/\.(yxavatar|zip)$/i.test(filename)) {
+      const msg = '请选择 .yxavatar 或 .zip 形象包。'
+      setAvatarError(msg)
+      notify('导入失败', msg, 'error')
+      if (inputEl) inputEl.value = ''
+      return
+    }
+    if (typeof file.size === 'number' && file.size > MAX_AVATAR_PACKAGE_BYTES) {
+      const msg = '形象包不能超过 15 MB，请压缩素材后重试。'
+      setAvatarError(msg)
+      notify('导入失败', msg, 'error')
+      if (inputEl) inputEl.value = ''
+      return
+    }
+    setBusy('avatar-import')
+    try {
+      const dataBase64 = await readFileAsBase64(file)
+      const result = await apiPost('avatars/import', { filename, dataBase64 })
+      if (Array.isArray(result?.avatars)) {
+        setAvatarsData({ avatars: result.avatars, selected: result.selected ?? '' })
+      } else {
+        await reloadAvatars()
+      }
+      if (typeof result?.avatar?.id === 'string' && result.avatar.id !== '') {
+        setForm(previous => (previous === undefined ? previous : { ...previous, interviewerStyle: result.avatar.id }))
+      }
+      snapshot.refresh()
+      onChanged?.()
+      notify('已导入', undefined, 'ok')
+    } catch (failure) {
+      const msg = failure instanceof Error ? failure.message : String(failure)
+      setAvatarError(msg)
+      notify('导入失败', msg, 'error')
+    } finally {
+      if (inputEl) inputEl.value = ''
+      if (mountedRef.current) setBusy('')
+    }
+  }, [reloadAvatars, snapshot, onChanged, notify])
+
+  /** 删除自定义形象（两步确认；预置形象不暴露此入口）。 */
+  const removeCustomAvatar = useCallback(async id => {
+    if (typeof id !== 'string' || id === '') return
+    if (avatarDeleteArm !== id) {
+      clearAvatarArmTimer()
+      setAvatarDeleteArm(id)
+      avatarArmTimerRef.current = setTimeout(() => {
+        avatarArmTimerRef.current = undefined
+        setAvatarDeleteArm(current => (current === id ? '' : current))
+      }, 5000)
+      return
+    }
+    clearAvatarArmTimer()
+    setAvatarDeleteArm('')
+    setAvatarError('')
+    setBusy('avatar-delete')
+    try {
+      const result = await apiPost(`avatars/${encodeURIComponent(id)}/delete`, {})
+      if (Array.isArray(result?.avatars)) {
+        setAvatarsData({ avatars: result.avatars, selected: result.selected ?? '' })
+      } else {
+        await reloadAvatars()
+      }
+      setForm(previous => {
+        if (previous === undefined || previous.interviewerStyle !== id) return previous
+        return { ...previous, interviewerStyle: result?.selected ?? '' }
+      })
+      snapshot.refresh()
+      onChanged?.()
+      notify('已删除', undefined, 'ok')
+    } catch (failure) {
+      const msg = failure instanceof Error ? failure.message : String(failure)
+      setAvatarError(msg)
+      notify('删除失败', msg, 'error')
+    } finally {
+      if (mountedRef.current) setBusy('')
+    }
+  }, [avatarDeleteArm, clearAvatarArmTimer, reloadAvatars, snapshot, onChanged, notify])
 
   /** 现场录 2 秒 → 16 kHz 单声道 WAV（识别服务要的是波形，不是 webm）。 */
   const recordTestSample = useCallback(async () => {
@@ -330,13 +702,17 @@ function SettingsView(props) {
       const decoded = await decodeToMono16k(await blob.arrayBuffer())
       return { dataBase64: bufferToBase64(encodeWav(decoded.samples, decoded.sampleRate)), mimeType: 'audio/wav' }
     } finally {
-      setRecording(false)
+      if (mountedRef.current) setRecording(false)
       stream.getTracks().forEach(track => track.stop())
     }
   }, [])
 
-  /** 播报测试：**真跑**当前链路；若有未保存草稿先自动落盘，再跑测试；如实回报播放被拦并回收 Blob URL。 */
+  /** 播报试听 / 停止：若有未保存草稿先自动落盘，再 `POST voice/test { kind: 'tts' }`，播放中可随时停止并回收 Blob URL。 */
   const testTts = useCallback(async () => {
+    if (ttsPlaying) {
+      releaseTtsPreview()
+      return
+    }
     if (form !== undefined && isVoiceSectionDirty('tts', form, data?.settings, data?.effective)) {
       const saved = await save({
         ttsProvider: form.ttsProvider,
@@ -369,9 +745,11 @@ function SettingsView(props) {
           if (ttsObjectUrlRef.current === url) ttsObjectUrlRef.current = undefined
           if (ttsAudioRef.current === audio) ttsAudioRef.current = undefined
           try { URL.revokeObjectURL(url) } catch { /* 忽略 */ }
+          if (mountedRef.current) setTtsPlaying(false)
         }
         audio.onended = revoke
         audio.onerror = revoke
+        setTtsPlaying(true)
         let playRejected
         try {
           await audio.play()
@@ -393,16 +771,26 @@ function SettingsView(props) {
         }
         setTtsTest({
           ok: true,
-          line: `${result.label || result.provider || '模型'} · ${Math.round(result.ms ?? 0)} ms · 已播放`,
+          line: `${result.label || result.provider || '模型'} · ${Math.round(result.ms ?? 0)} ms · 试听中`,
           detail: metaDetail,
         })
         return
       }
-      // Host 侧没有可合成音频 = 这条链路是浏览器系统音色：**真播一次**再回报。
       if (result?.mode === 'browser' && typeof window !== 'undefined'
         && typeof window.speechSynthesis?.speak === 'function'
         && typeof SpeechSynthesisUtterance === 'function') {
-        window.speechSynthesis.speak(new SpeechSynthesisUtterance('这是一次语音播报测试。听到这句话，说明面试官的声音已经接通。'))
+        const utterance = new SpeechSynthesisUtterance('这是一次语音播报测试。听到这句话，说明面试官的声音已经接通。')
+        ttsUtteranceRef.current = utterance
+        const finishBrowser = () => {
+          if (ttsUtteranceRef.current === utterance) {
+            ttsUtteranceRef.current = undefined
+            if (mountedRef.current) setTtsPlaying(false)
+          }
+        }
+        utterance.onend = finishBrowser
+        utterance.onerror = finishBrowser
+        setTtsPlaying(true)
+        window.speechSynthesis.speak(utterance)
         setTtsTest({ ok: true, line: '浏览器系统音色 · 已播放', detail: result.reason ?? '' })
         return
       }
@@ -414,9 +802,9 @@ function SettingsView(props) {
     } catch (failure) {
       setTtsTest({ ok: false, line: '失败', detail: failure instanceof Error ? failure.message : String(failure) })
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
-  }, [form, data, save, releaseTtsPreview])
+  }, [ttsPlaying, form, data, save, releaseTtsPreview])
 
   /** 识别测试：若有未保存草稿先自动落盘，再录 2 秒 → 走完整回落链 → 回显结果、链路、耗时、每次尝试。 */
   const testAsr = useCallback(async () => {
@@ -428,6 +816,7 @@ function SettingsView(props) {
         asrApiKeyEnv: form.asrApiKeyEnv,
         asrGroupId: form.asrGroupId,
         asrLanguage: form.asrLanguage,
+        asrRealtime: form.asrRealtime,
       }, 'asr-test', { allowEmpty: true, silentSuccess: true })
       if (!saved) return
     }
@@ -453,24 +842,23 @@ function SettingsView(props) {
         detail: failure instanceof Error ? failure.message : String(failure),
       })
     } finally {
-      setBusy('')
+      if (mountedRef.current) setBusy('')
     }
   }, [form, data, save, recordTestSample])
 
   if (data === undefined || form === undefined) {
-    return h('div', { style: { ...S.card, padding: '18px 20px', color: C.boneFaint, ...TYPE.sub } },
+    return h('div', { style: { ...S.card, padding: '16px 20px', color: C.boneFaint, ...TYPE.sub } },
       snapshot.error === undefined ? '正在读取…' : `读不到设置：${snapshot.error}`)
   }
 
   const effective = data.effective ?? {}
+  const explicitSet = new Set(Array.isArray(data.explicit) ? data.explicit : [])
   const voice = data.voice ?? {}
   const asr = voice.asr ?? {}
   const tts = voice.tts ?? {}
   const camera = data.camera ?? {}
   const backends = data.backends ?? {}
   const model = data.speechModel ?? {}
-  // 预设表与凭据清单都来自 Host（`GET voice/presets` / `GET voice/credentials`），
-  // 设置快照里已经带了一份，页面不再硬编码 provider。
   const allPresets = Array.isArray(data.presets) ? data.presets : []
   const asrPresets = allPresets.filter(preset => preset.kind === 'asr')
   const ttsPresets = allPresets.filter(preset => preset.kind === 'tts')
@@ -480,10 +868,21 @@ function SettingsView(props) {
   const asrRef = form.asrApiKeyEnv !== '' ? form.asrApiKeyEnv : (asrPreset?.apiKeyEnv ?? '')
   const ttsRef = form.ttsApiKeyEnv !== '' ? form.ttsApiKeyEnv : (ttsPreset?.apiKeyEnv ?? '')
 
+  const lockBadge = key => {
+    const keys = Array.isArray(key) ? key : [key]
+    if (!keys.some(item => explicitSet.has(item))) return null
+    return h(Meta, {
+      key: 'lock',
+      tone: 'amber',
+      title: '已在 cordis.patch.yml 中锁定，面板修改不会覆盖配置文件',
+      style: { marginLeft: 8 },
+    }, '已锁定')
+  }
+
   /** 一行「现在用」：值 + 来源/理由（理由点开才看，不占常驻版面）。 */
   const nowRow = (key, label, value, reason) => h('div', {
     key,
-    style: { display: 'flex', gap: 12, alignItems: 'center', padding: '0 0 10px', minWidth: 0 },
+    style: { display: 'flex', gap: 12, alignItems: 'center', padding: '0 0 12px', minWidth: 0 },
   }, [
     h(Meta, { key: 'l', style: { flex: '0 0 auto' } }, label),
     typeof reason === 'string' && reason !== ''
@@ -497,16 +896,22 @@ function SettingsView(props) {
   /** 一行「标签 → 值（+ 来源/理由）」，只读。 */
   const line = (key, label, value, hint) => h('div', {
     key,
-    style: { display: 'flex', gap: 12, alignItems: 'baseline', padding: '7px 0', borderBottom: `1px solid ${C.ruleSoft}` },
+    style: { display: 'flex', gap: 12, alignItems: 'baseline', padding: '8px 0', borderBottom: `1px solid ${C.ruleSoft}` },
   }, [
     h(Meta, { key: 'l', style: { width: 96, flex: '0 0 auto', whiteSpace: 'normal', lineHeight: 1.5 } }, label),
     h('span', { key: 'v', style: { ...TYPE.sub, fontFamily: F.mono, flex: '1 1 auto', minWidth: 0, color: C.bone, wordBreak: 'break-all' } }, value),
     hint !== undefined ? h(Meta, { key: 'h', style: { flex: '0 0 auto' } }, hint) : null,
   ])
 
-  /** 表单字段：label + 控件。生效值只进 placeholder，不另写一行小字。 */
-  const field = (key, label, control) => h('div', { key }, [
-    h('div', { key: 'l', style: S.label }, label),
+  /** 表单字段：label（附锁定标记）+ 控件。 */
+  const field = (key, label, control, lockKeys = key) => h('div', { key, style: { minWidth: 0 } }, [
+    h('div', {
+      key: 'l',
+      style: { ...S.label, display: 'flex', alignItems: 'center', flexWrap: 'wrap' },
+    }, [
+      h('span', { key: 't' }, label),
+      lockBadge(lockKeys),
+    ]),
     control,
   ])
 
@@ -519,8 +924,7 @@ function SettingsView(props) {
     onChange: event => set(key, event.target.value),
   })
 
-  // 音色下拉的真源来自 Host（设置快照里的 data.voices = 模型→音色对照表）。
-  // 按当前模型精确查；模型不在表里退到服务商级；都没有 → 文本输入（自定义/克隆音色的出路）。
+  // 音色真源：优先读 `GET voice/voices?model=&provider=`，未返回时回落快照内的 `data.voices`。
   const voiceTableData = data.voices ?? { models: {}, providers: {} }
   const lookupVoices = (modelId, vendorId) => {
     const byModel = voiceTableData.models?.[String(modelId ?? '').trim()]
@@ -529,34 +933,353 @@ function SettingsView(props) {
     if (Array.isArray(byProvider) && byProvider.length > 0) return byProvider
     return []
   }
-  // 音色表按**厂商**建（mimo/minimax 的音色是厂商级、跨模型通用），
-  // 不是按预设 id——Token Plan 与直连共享同一组音色。
   const currentTtsModel = form.ttsModel !== '' ? form.ttsModel : (effective.ttsModel || ttsPreset?.model || '')
-  const ttsVoiceOptions = lookupVoices(currentTtsModel, ttsPreset?.vendor ?? form.ttsProvider)
+  const currentTtsVendor = ttsPreset?.vendor ?? form.ttsProvider
+  const ttsVoiceOptions = remoteVoices !== undefined
+    && remoteVoices.model === currentTtsModel
+    && remoteVoices.provider === currentTtsVendor
+    && remoteVoices.known
+    ? remoteVoices.voices
+    : lookupVoices(currentTtsModel, currentTtsVendor)
+
+  const customVoiceList = Array.isArray(customVoices)
+    ? customVoices
+    : (Array.isArray(data.customVoices) ? data.customVoices : [])
+
+  const mergedVoiceEntries = buildGroupedVoices(ttsVoiceOptions, customVoiceList, currentTtsModel)
+  const filteredVoiceGroups = filterVoiceGroups(mergedVoiceEntries, voiceQuery)
+
+  /** 可搜索、分组（自定义置顶 + 字段/首字母分组）音色组合框 + 一键试听/停止。 */
   const voiceControl = () => {
-    if (ttsVoiceOptions.length === 0) {
-      return input('ttsVoice', effective.ttsVoice || ttsPreset?.voice || '留空用默认音色')
+    const current = String(form.ttsVoice ?? '')
+    const matched = mergedVoiceEntries.find(item => item.id === current)
+    const defaultLabel = ttsVoiceOptions.length > 0
+      ? `默认 · ${ttsVoiceOptions[0].label || ttsVoiceOptions[0].id}`
+      : (effective.ttsVoice || ttsPreset?.voice ? `默认 · ${effective.ttsVoice || ttsPreset?.voice}` : '默认音色')
+    const displayLabel = current === ''
+      ? defaultLabel
+      : (matched !== undefined
+        ? `${matched.label}${matched.group === '自定义' ? `（${matched.sub}）` : ''}`
+        : current)
+    const trimmedQuery = voiceQuery.trim()
+    const canApplyTypedId = trimmedQuery !== '' && !mergedVoiceEntries.some(item => item.id === trimmedQuery)
+
+    const chooseVoice = nextVoice => {
+      set('ttsVoice', nextVoice)
+      setVoiceOpen(false)
+      setVoiceQuery('')
     }
-    const current = form.ttsVoice
-    const options = [h('option', { key: '__def', value: '' }, `默认 · ${ttsVoiceOptions[0].id}`)]
-    for (const v of ttsVoiceOptions) options.push(h('option', { key: v.id, value: v.id }, v.label || v.id))
-    // 当前值不在表里（自定义/克隆音色）也保留成一个选项，不静默丢掉。
-    if (current !== '' && !ttsVoiceOptions.some(v => v.id === current)) {
-      options.push(h('option', { key: '__cur', value: current }, current))
-    }
-    return h('select', { key: 's', style: S.input, value: current, onChange: event => set('ttsVoice', event.target.value) }, options)
+
+    return h('div', {
+      key: 'voice-row',
+      style: { display: 'flex', gap: 8, alignItems: 'center', minWidth: 0 },
+    }, [
+      h('div', {
+        key: 'combo',
+        ref: voiceBoxRef,
+        style: { position: 'relative', flex: '1 1 0', minWidth: 0 },
+      }, [
+        h('button', {
+          key: 'trigger',
+          type: 'button',
+          role: 'combobox',
+          'aria-expanded': voiceOpen,
+          'aria-haspopup': 'listbox',
+          title: displayLabel,
+          style: {
+            ...S.input,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 8,
+            cursor: 'pointer',
+            textAlign: 'left',
+            color: current === '' ? C.boneDim : C.bone,
+          },
+          onClick: () => setVoiceOpen(open => !open),
+        }, [
+          h('span', {
+            key: 'txt',
+            style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+          }, displayLabel),
+          h('span', {
+            key: 'caret',
+            'aria-hidden': true,
+            style: { fontFamily: F.mono, fontSize: TYPE.meta.fontSize, color: C.boneFaint, flex: '0 0 auto' },
+          }, '▾'),
+        ]),
+        voiceOpen
+          ? h('div', {
+            key: 'pop',
+            role: 'listbox',
+            style: {
+              position: 'absolute',
+              top: 'calc(100% + 4px)',
+              left: 0,
+              right: 0,
+              zIndex: 80,
+              ...S.surface('stage'),
+              borderRadius: RADIUS.md,
+              padding: 8,
+              boxShadow: C.elev4,
+            },
+          }, [
+            h('input', {
+              key: 'search',
+              ref: voiceSearchRef,
+              type: 'text',
+              autoComplete: 'off',
+              spellCheck: false,
+              style: { ...S.input, padding: '8px 12px', fontSize: TYPE.sub.fontSize },
+              placeholder: '搜索音色或直接输入 ID…',
+              value: voiceQuery,
+              onChange: event => setVoiceQuery(event.target.value),
+              onKeyDown: event => {
+                if (event.key === 'Escape') {
+                  event.preventDefault()
+                  setVoiceOpen(false)
+                  return
+                }
+                if (event.key === 'Enter') {
+                  event.preventDefault()
+                  const firstMatch = filteredVoiceGroups[0]?.items?.[0]
+                  if (firstMatch !== undefined) chooseVoice(firstMatch.id)
+                  else if (trimmedQuery !== '') chooseVoice(trimmedQuery)
+                }
+              },
+            }),
+            h('div', {
+              key: 'opts',
+              style: {
+                maxHeight: 220,
+                overflowY: 'auto',
+                marginTop: 8,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+              },
+            }, [
+              trimmedQuery === ''
+                ? h('button', {
+                  key: '__default',
+                  type: 'button',
+                  role: 'option',
+                  'aria-selected': current === '',
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    width: '100%',
+                    padding: '8px 12px',
+                    borderRadius: RADIUS.sm,
+                    borderWidth: 1,
+                    borderStyle: 'solid',
+                    borderColor: current === '' ? C.rule : 'transparent',
+                    background: current === '' ? C.surface2 : 'transparent',
+                    color: C.bone,
+                    cursor: 'pointer',
+                    fontFamily: F.ui,
+                    fontSize: TYPE.sub.fontSize,
+                    textAlign: 'left',
+                  },
+                  onClick: () => chooseVoice(''),
+                }, defaultLabel)
+                : null,
+              ...filteredVoiceGroups.map(group => h('div', { key: `grp:${group.label}` }, [
+                h('div', { key: 'gh', style: { padding: '4px 8px' } },
+                  h(Meta, { key: 'gm', tone: group.label === '自定义' ? 'jade' : 'faint' }, `${group.label} · ${group.items.length}`)),
+                ...group.items.map(item => {
+                  const active = current === item.id
+                  return h('button', {
+                    key: item.key,
+                    type: 'button',
+                    role: 'option',
+                    'aria-selected': active,
+                    style: {
+                      display: 'flex',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: 8,
+                      width: '100%',
+                      padding: '8px 12px',
+                      borderRadius: RADIUS.sm,
+                      borderWidth: 1,
+                      borderStyle: 'solid',
+                      borderColor: active ? C.rule : 'transparent',
+                      background: active ? C.surface2 : 'transparent',
+                      color: C.bone,
+                      cursor: 'pointer',
+                      fontFamily: F.ui,
+                      fontSize: TYPE.sub.fontSize,
+                      textAlign: 'left',
+                    },
+                    onClick: () => chooseVoice(item.id),
+                  }, [
+                    h('span', {
+                      key: 'l',
+                      style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+                    }, item.label),
+                    item.sub !== ''
+                      ? h(Meta, {
+                        key: 's',
+                        tone: 'faint',
+                        style: { flex: '0 0 auto', maxWidth: 140, overflow: 'hidden', textOverflow: 'ellipsis' },
+                      }, item.sub)
+                      : null,
+                  ])
+                }),
+              ])),
+              canApplyTypedId
+                ? h('button', {
+                  key: '__typed',
+                  type: 'button',
+                  role: 'option',
+                  'aria-selected': current === trimmedQuery,
+                  style: {
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    width: '100%',
+                    padding: '8px 12px',
+                    borderRadius: RADIUS.sm,
+                    borderWidth: 1,
+                    borderStyle: 'solid',
+                    borderColor: C.ruleSoft,
+                    background: 'transparent',
+                    color: C.bone,
+                    cursor: 'pointer',
+                    fontFamily: F.mono,
+                    fontSize: TYPE.sub.fontSize,
+                    textAlign: 'left',
+                  },
+                  onClick: () => chooseVoice(trimmedQuery),
+                }, `使用 ID：${trimmedQuery}`)
+                : null,
+              filteredVoiceGroups.length === 0 && !canApplyTypedId
+                ? h('div', {
+                  key: '__empty',
+                  style: { padding: '8px 12px', ...TYPE.sub, color: C.boneFaint },
+                }, '直接输入音色 ID 后按回车选用')
+                : null,
+            ]),
+          ])
+          : null,
+      ]),
+      h('button', {
+        key: 'preview',
+        type: 'button',
+        disabled: busy === 'tts-test' && !ttsPlaying,
+        style: {
+          ...S.btn(ttsPlaying ? 'tally' : false, busy === 'tts-test' && !ttsPlaying),
+          flex: '0 0 auto',
+        },
+        onClick: testTts,
+      }, ttsPlaying ? '停止' : (busy === 'tts-test' ? '合成中…' : '试听')),
+    ])
   }
 
-  /**
-   * 服务下拉：选项全部来自预设表，按 Host 给的分组标题分段。
-   *
-   * **换服务要清掉旧服务的覆盖值。** 上一版把 provider 与 baseUrl/model 分开存：
-   * 从 MiMo 切到 MiniMax 时，上一家的端点覆盖还在，于是"选了 A 却打 B 的端点"。
-   * 换服务 = 从这一家的默认值重新开始；要自定义就在新服务上再填。
-   *
-   * 分组标题是 `disabled` 的 option——原生 `<select>` 里这就是分隔条，
-   * 不额外造一层自定义下拉（窄面板里自定义下拉更难用）。
-   */
+  /** 自定义音色管理区：已登记列表 + 紧凑登记行（模型、音色 ID、clone/design）。 */
+  const customVoicesBlock = () => h('div', {
+    key: 'custom-voices',
+    style: { marginTop: 12, paddingTop: 12, borderTop: `1px solid ${C.ruleSoft}` },
+  }, [
+    h('div', {
+      key: 'head',
+      style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 },
+    }, [
+      h(Meta, { key: 't' }, '自定义音色'),
+      customVoiceList.length > 0
+        ? h(Meta, { key: 'c', tone: 'jade' }, `${customVoiceList.length}`)
+        : null,
+    ]),
+    customVoiceList.length > 0
+      ? h('div', {
+        key: 'list',
+        style: { display: 'flex', flexDirection: 'column', gap: 4, marginBottom: 8 },
+      }, customVoiceList.map(item => h('div', {
+        key: `cv:${item.model}:${item.voiceId}`,
+        style: {
+          display: 'flex',
+          alignItems: 'center',
+          gap: 8,
+          flexWrap: 'wrap',
+          padding: '4px 0',
+          minWidth: 0,
+        },
+      }, [
+        h('span', {
+          key: 'id',
+          style: { ...TYPE.sub, fontFamily: F.mono, color: C.bone, minWidth: 0, wordBreak: 'break-all' },
+        }, item.voiceId),
+        h(Pill, { key: 'tp', tone: item.type === 'design' ? 'amber' : 'jade' }, item.type === 'design' ? '设计' : '复刻'),
+        h(Meta, { key: 'm', tone: 'faint', style: { minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' } }, item.model),
+        h('div', { key: 'sp', style: { flex: '1 1 auto' } }),
+        h('button', {
+          key: 'use',
+          type: 'button',
+          style: { ...S.btn(false, false), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
+          onClick: () => setForm(previous => ({
+            ...previous,
+            ttsVoice: item.voiceId,
+            ...(!ttsLocked && typeof item.model === 'string' && item.model !== '' ? { ttsModel: item.model } : {}),
+          })),
+        }, form.ttsVoice === item.voiceId ? '已选' : '选用'),
+        h('button', {
+          key: 'del',
+          type: 'button',
+          disabled: busy === 'custom-voice',
+          style: { ...S.btn(false, busy === 'custom-voice'), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
+          onClick: () => { void removeCustomVoice(item, customVoiceList) },
+        }, '删除'),
+      ])))
+      : null,
+    h('div', {
+      key: 'form',
+      style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', minWidth: 0 },
+    }, [
+      h('input', {
+        key: 'model',
+        type: 'text',
+        autoComplete: 'off',
+        spellCheck: false,
+        style: { ...S.input, flex: '1 1 150px', minWidth: 0 },
+        placeholder: currentTtsModel !== '' ? `模型（默认 ${currentTtsModel}）` : '模型 ID',
+        value: customDraft.model,
+        onChange: event => setCustomDraft(previous => ({ ...previous, model: event.target.value })),
+      }),
+      h('input', {
+        key: 'vid',
+        type: 'text',
+        autoComplete: 'off',
+        spellCheck: false,
+        style: { ...S.input, flex: '1 1 150px', minWidth: 0 },
+        placeholder: '音色 ID',
+        value: customDraft.voiceId,
+        onChange: event => setCustomDraft(previous => ({ ...previous, voiceId: event.target.value })),
+      }),
+      h('select', {
+        key: 'type',
+        style: { ...S.input, flex: '0 1 132px', minWidth: 0 },
+        value: customDraft.type,
+        onChange: event => setCustomDraft(previous => ({ ...previous, type: event.target.value })),
+      }, [
+        h('option', { key: 'clone', value: 'clone' }, '复刻 (clone)'),
+        h('option', { key: 'design', value: 'design' }, '设计 (design)'),
+      ]),
+      h('button', {
+        key: 'reg',
+        type: 'button',
+        disabled: busy === 'custom-voice',
+        style: { ...S.btn(false, busy === 'custom-voice'), flex: '0 0 auto' },
+        onClick: () => { void registerCustomVoice(currentTtsModel) },
+      }, busy === 'custom-voice' ? '处理中…' : '登记音色'),
+    ]),
+    customError !== ''
+      ? h('div', { key: 'err', style: { marginTop: 8, ...TYPE.sub, color: C.amber, wordBreak: 'break-word' } }, customError)
+      : null,
+  ])
+
   const presetSelect = (key, presets, resetKeys) => {
     const current = String(form[key] ?? '')
     const options = presets.length > 0
@@ -572,7 +1295,6 @@ function SettingsView(props) {
     const nodes = []
     let lastGroup = undefined
     for (const option of options) {
-      // 分组标题只在 Host 真的给了标题时画；老快照/测试数据没有这个字段就退化成平铺列表。
       if (typeof option.groupLabel === 'string' && option.groupLabel !== '' && option.group !== lastGroup) {
         nodes.push(h('option', { key: `__group_${option.group}`, disabled: true }, `── ${option.groupLabel} ──`))
       }
@@ -591,7 +1313,6 @@ function SettingsView(props) {
           for (const resetKey of resetKeys ?? []) next[resetKey] = ''
           return next
         })
-        // 换了服务之后，旧的"替换密钥"目标就不对了——直接收起。
         setSecretEdit(undefined)
       },
     }, nodes)
@@ -608,9 +1329,10 @@ function SettingsView(props) {
     },
   }, value)
 
-  const checkbox = (key, label) => h('label', {
+  const checkbox = (key, label, titleText = undefined) => h('label', {
     key,
-    style: { display: 'flex', gap: 8, alignItems: 'center', ...TYPE.sub, color: C.boneDim, cursor: 'pointer', padding: '4px 0' },
+    title: titleText,
+    style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', ...TYPE.sub, color: C.boneDim, cursor: 'pointer', padding: '4px 0' },
   }, [
     h('input', {
       key: 'c',
@@ -619,22 +1341,16 @@ function SettingsView(props) {
       onChange: event => set(key, event.target.checked),
     }),
     h('span', { key: 's' }, label),
+    lockBadge(key),
   ])
 
   const section = (key, title, children) => h(Panel, { key, tone: 'plain', pad: 16 }, [
-    h('div', { key: 'h', style: { ...S.cardHead, marginBottom: 10 } }, [
+    h('div', { key: 'h', style: { ...S.cardHead, marginBottom: 12 } }, [
       h('span', { key: 't', style: S.cardTitle }, title),
     ]),
     ...children,
   ])
 
-  /**
-   * 外观：明暗用哪一套。
-   *
-   * 两条路只能选一条：自己选，或者完全跟随 DSH。勾了「跟随」之后，
-   * 页头的 ◐ 按钮会失效（点了会说明原因），这里的亮/暗也不再可点——
-   * 否则同一件事有两个入口，且其中一个不生效。
-   */
   const themeRow = () => {
     const themeChip = (value, label) => h('button', {
       key: value,
@@ -643,7 +1359,7 @@ function SettingsView(props) {
       disabled: themeFollow === true,
       style: {
         ...S.btn(themeFollow !== true && theme === value ? 'primary' : false, themeFollow === true),
-        padding: '7px 14px',
+        padding: '8px 16px',
         ...(themeFollow === true ? { opacity: 0.5 } : {}),
       },
       onClick: () => { if (themeFollow !== true) onChangeTheme?.(value) },
@@ -655,7 +1371,7 @@ function SettingsView(props) {
       title: '勾上之后，明暗完全由 DSH 决定；页头的切换按钮会失效',
       style: {
         ...S.btn(themeFollow === true ? 'primary' : false, false),
-        padding: '7px 14px', gap: 8,
+        padding: '8px 16px', gap: 8,
       },
       onClick: () => onChangeThemeFollow?.(themeFollow !== true),
     }, [
@@ -675,7 +1391,7 @@ function SettingsView(props) {
     ])
     return h('div', {
       key: 'appearance',
-      style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' },
+      style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
     }, [
       h(Meta, { key: 'l' }, '明暗'),
       themeChip('light', '亮色'),
@@ -688,24 +1404,48 @@ function SettingsView(props) {
     ])
   }
 
-  const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: 10 }
+  const grid = { display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))', gap: 12 }
 
-  /**
-   * 可用的面试官形象（来自包内 `assets/avatar/<id>/`）。
-   *
-   * **面板不硬编码形象列表**：Host 扫目录给清单，这里只渲染。
-   * 只有一份时不出下拉（见形象区注释）。
-   */
-  const avatarOptions = Array.isArray(data?.avatar?.avatars) ? data.avatar.avatars : []
+  // 虚拟面试官形象清单：优先读 `GET avatars`，回落 `data.avatar`。
+  const resolvedAvatarState = avatarsData ?? data.avatar ?? { avatars: [], selected: '' }
+  const avatarOptions = Array.isArray(resolvedAvatarState.avatars) ? resolvedAvatarState.avatars : []
+  const selectedAvatarId = form.interviewerStyle === undefined || form.interviewerStyle === ''
+    ? (resolvedAvatarState.selected || avatarOptions[0]?.id || '')
+    : form.interviewerStyle
+  const selectedAvatarObj = avatarOptions.find(item => item.id === selectedAvatarId)
+  const customAvatarList = avatarOptions.filter(isCustomAvatarOption)
+
+  // 助手模型目录：优先读 `GET agent/models`，回落 `data.agentModels`；models 为空时隐藏模型下拉。
+  const resolvedAgentCatalog = agentCatalog ?? data.agentModels ?? { models: [], presets: [] }
+  const agentModelsList = Array.isArray(resolvedAgentCatalog.models) ? resolvedAgentCatalog.models : []
+  const showAgentModels = agentModelsList.length > 0
+
+  const agentModelSelect = roleKey => {
+    const current = String(form[roleKey] ?? '')
+    const hasCurrent = current === '' || agentModelsList.some(item => item.id === current)
+    return h('select', {
+      key: 's',
+      style: S.input,
+      value: current,
+      onChange: event => set(roleKey, event.target.value),
+    }, [
+      h('option', { key: '__host_def', value: '' }, '宿主默认'),
+      ...agentModelsList.map(item => {
+        const base = item.name && item.name !== item.id ? `${item.name} · ${item.id}` : item.id
+        const label = item.supportsTools === false ? `${base}（不支持工具）` : base
+        return h('option', { key: item.id, value: item.id }, label)
+      }),
+      ...(!hasCurrent ? [h('option', { key: '__cur', value: current }, current)] : []),
+    ])
+  }
+
+  const chosenModelLacksTools = showAgentModels && [form.prepareModel, form.liveModel].some(chosen => {
+    if (typeof chosen !== 'string' || chosen === '') return false
+    return agentModelsList.find(item => item.id === chosen)?.supportsTools === false
+  })
 
   const actions = children => h('div', { key: 'b', style: { display: 'flex', gap: 8, marginTop: 12, flexWrap: 'wrap' } }, children)
 
-  /**
-   * 凭据行：已有凭据下拉 + 替换（粘贴）+ 清除。
-   *
-   * 密钥**永不回显**：输入框是 `type=password`、`autocomplete=off`，
-   * 保存成功后立刻清空；界面上只有「已配置 / 未配置 + 来源」。
-   */
   const credentialRow = (key, kind, label) => {
     const refKey = kind === 'asr' ? 'asrApiKeyEnv' : 'ttsApiKeyEnv'
     const selectedRef = kind === 'asr' ? asrRef : ttsRef
@@ -718,8 +1458,11 @@ function SettingsView(props) {
     if (selectedRef !== '' && !options.some(option => option.id === selectedRef)) {
       options.push({ id: selectedRef, label: selectedRef })
     }
-    return h('div', { key, style: { marginTop: 6 } }, [
-      h('div', { key: 'l', style: S.label }, label),
+    return h('div', { key, style: { marginTop: 8 } }, [
+      h('div', { key: 'l', style: { ...S.label, display: 'flex', alignItems: 'center' } }, [
+        h('span', { key: 't' }, label),
+        lockBadge(refKey),
+      ]),
       h('div', { key: 'row', style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } }, [
         h('select', {
           key: 'sel',
@@ -737,11 +1480,13 @@ function SettingsView(props) {
           status?.configured === true ? `已配置 · ${sourceLabel}` : '未配置'),
         h('button', {
           key: 'replace',
+          type: 'button',
           style: S.btn(false, false),
           onClick: () => setSecretEdit({ kind, ref: selectedRef, value: '' }),
         }, '替换…'),
         h('button', {
           key: 'clear',
+          type: 'button',
           style: S.btn(clearArm === kind ? 'tally' : false, false),
           onClick: () => clearCredential(kind, selectedRef),
         }, clearArm === kind ? '再次点击确认清除' : '清除'),
@@ -759,10 +1504,11 @@ function SettingsView(props) {
         }),
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'secret' || selectedRef === ''),
           onClick: saveSecret,
         }, busy === 'secret' ? '保存中…' : '写入凭据'),
-        h('button', { key: 'cancel', style: S.btn(false, false), onClick: () => setSecretEdit(undefined) }, '取消'),
+        h('button', { key: 'cancel', type: 'button', style: S.btn(false, false), onClick: () => setSecretEdit(undefined) }, '取消'),
       ]) : null,
     ])
   }
@@ -773,7 +1519,7 @@ function SettingsView(props) {
     return h('div', {
       key,
       style: {
-        marginTop: 10, paddingTop: 8, borderTop: `1px solid ${C.ruleSoft}`,
+        marginTop: 12, paddingTop: 8, borderTop: `1px solid ${C.ruleSoft}`,
         ...TYPE.sub, color: state.ok ? C.jade : C.amber, wordBreak: 'break-word',
       },
     }, [
@@ -790,12 +1536,11 @@ function SettingsView(props) {
     ])
   }
 
-  /** 识别区的一条出路：没走服务端时说清现在是什么、要自己的模型怎么配。 */
   const asrQuiet = asr.mode === 'server'
     ? undefined
     : asr.mode === 'none'
       ? '识别已关闭；需要时把服务改回「自动」。'
-      : '现在走浏览器识别；要自己的模型就选一个预设供应商（Qwen / MiMo / MiniMax，Token Plan 与直连二选一）并配好它对应的凭据。识别不通时用键盘输入，面试照常进行。'
+      : '现在走浏览器识别；要自己的模型就选一个预设供应商并配凭据。识别不通时用键盘输入，面试照常进行。'
 
   const ttsQuiet = tts.mode === 'server'
     ? undefined
@@ -803,8 +1548,6 @@ function SettingsView(props) {
       ? '播报已关闭；问题只以文字显示。'
       : '现在会用浏览器系统音色；要模型音色就选一个预设供应商并配凭据，也可以用免密钥的百度朗读。'
 
-  // 「现在用」只放**认得出是哪条链路**的最短一组词：
-  // 服务 → 协议 → 模型。端点已经在下面那一格填着了，再抄一遍是把一行撑成三段。
   const joinParts = parts => parts.filter(part => typeof part === 'string' && part.trim() !== '').join(' · ')
 
   const asrSummary = asr.mode === 'host'
@@ -821,8 +1564,6 @@ function SettingsView(props) {
       ? '已关闭'
       : '浏览器系统音色'
 
-  // 只有用得上的字段才出现。空着的格子不是"可选"，是噪音——
-  // 用户会以为必须填，或者以为填错了。
   const asrNeedsGroupId = (asrPreset?.protocol ?? '') === 'minimax'
   const ttsNeedsGroupId = (ttsPreset?.protocol ?? '') === 'minimax'
   const ttsNeedsStyle = (ttsPreset?.protocol ?? '') === 'chat-audio'
@@ -832,8 +1573,6 @@ function SettingsView(props) {
   const ttsKeyless = ttsPreset !== undefined ? ttsPreset.keyless === true : KEYLESS_PROVIDERS.has(form.ttsProvider)
   const asrDirty = isVoiceSectionDirty('asr', form, data.settings, effective)
   const ttsDirty = isVoiceSectionDirty('tts', form, data.settings, effective)
-  // 预设供应商 = 端点/协议/凭据名/模型已经配好的一对，只读；要自定义端点选
-  // 「OpenAI 兼容 · 自定义端点」。
   const asrLocked = asrPreset?.locked === true
   const ttsLocked = ttsPreset?.locked === true
   const ttsModels = Array.isArray(ttsPreset?.models) ? ttsPreset.models : []
@@ -844,7 +1583,6 @@ function SettingsView(props) {
         style: S.input,
         value: form.ttsModel,
         placeholder: effective.ttsModel || ttsPreset?.model || '留空用该服务默认',
-        // 换模型 = 换一组合法音色：把音色重置为默认，避免拿旧模型的音色去撞 411。
         onChange: event => { const value = event.target.value; setForm(previous => ({ ...previous, ttsModel: value, ttsVoice: '' })) },
       })
     }
@@ -860,30 +1598,94 @@ function SettingsView(props) {
     ])
   }
 
-  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 14 } }, [
+  return h('div', { style: { display: 'flex', flexDirection: 'column', gap: 16 } }, [
     section('appearance', '外观', [themeRow()]),
+
+    typeof DiagnosticsPanel === 'function'
+      ? h(DiagnosticsPanel, {
+        key: 'diagnostics',
+        sessionId,
+        config: props.config ?? effective,
+      })
+      : null,
+
+    section('defaults', '默认规格与助手', [
+      h('div', { key: 'g', style: grid }, [
+        field('interviewLevel', '默认难度', h('select', {
+          key: 's',
+          style: S.input,
+          value: form.interviewLevel,
+          onChange: event => set('interviewLevel', event.target.value),
+        }, [
+          h('option', { key: 'intern', value: 'intern' }, '实习'),
+          h('option', { key: 'junior', value: 'junior' }, '校招／初级'),
+          h('option', { key: 'senior', value: 'senior' }, '社招高级'),
+          h('option', { key: 'staff', value: 'staff' }, '资深／架构／专家'),
+        ])),
+        field('interviewStyle', '默认风格', h('select', {
+          key: 's',
+          style: S.input,
+          value: form.interviewStyle,
+          onChange: event => set('interviewStyle', event.target.value),
+        }, [
+          h('option', { key: 'coaching', value: 'coaching' }, '引导陪练'),
+          h('option', { key: 'standard', value: 'standard' }, '标准职场'),
+          h('option', { key: 'stress', value: 'stress' }, '高压深挖'),
+        ])),
+        field('interviewLanguage', '默认语种', h('select', {
+          key: 's',
+          style: S.input,
+          value: form.interviewLanguage,
+          onChange: event => set('interviewLanguage', event.target.value),
+        }, [
+          h('option', { key: 'zh', value: 'zh' }, '中文 (zh)'),
+          h('option', { key: 'en', value: 'en' }, '英文 (en)'),
+        ])),
+        showAgentModels ? field('prepareModel', '准备阶段模型', agentModelSelect('prepareModel')) : null,
+        showAgentModels ? field('liveModel', '面试阶段模型', agentModelSelect('liveModel')) : null,
+      ]),
+      actions([
+        h('button', {
+          key: 'save',
+          type: 'button',
+          style: S.btn('primary', busy === 'defaults'),
+          onClick: () => save({
+            interviewLevel: form.interviewLevel,
+            interviewStyle: form.interviewStyle,
+            interviewLanguage: form.interviewLanguage,
+            ...(showAgentModels ? { prepareModel: form.prepareModel, liveModel: form.liveModel } : {}),
+          }, 'defaults', { allowEmpty: true }),
+        }, busy === 'defaults' ? '保存中…' : '保存默认规格'),
+      ]),
+      chosenModelLacksTools
+        ? h(Quiet, { key: 'warn', tone: 'warn', style: { marginTop: 8, alignItems: 'flex-start' } },
+          '所选模型不支持工具调用，无法落盘底稿或记录话轮，运行时将沿用宿主会话默认模型。')
+        : null,
+    ]),
 
     section('asr', '语音识别', [
       nowRow('now', '现在用', asrSummary, asr.reason),
       h('div', { key: 'g', style: grid }, [
         field('asrProvider', '服务', presetSelect('asrProvider', asrPresets, ['asrBaseUrl', 'asrModel', 'asrGroupId', 'asrApiKeyEnv'])),
         asrLocked
-          ? field('asrFixed', '端点 · 模型', readonly('fixed', `${asrPreset?.baseUrl ?? ''} · ${asrPreset?.model ?? ''}`))
+          ? field('asrFixed', '端点 · 模型', readonly('fixed', `${asrPreset?.baseUrl ?? ''} · ${asrPreset?.model ?? ''}`), ['asrBaseUrl', 'asrModel'])
           : field('asrBaseUrl', '端点', input('asrBaseUrl', effective.asrBaseUrl || asrPreset?.baseUrl || '留空用该服务默认')),
         asrLocked
           ? null
           : field('asrModel', '模型', input('asrModel', effective.asrModel || asrPreset?.model || '留空用该服务默认')),
         field('asrLanguage', '语言', input('asrLanguage', effective.asrLanguage || 'zh')),
-        // Group ID 只有 MiniMax 的两套协议用得着。**别的服务上不显示这一格**——
-        // 一个永远空着的字段，用户会以为必须填，或者以为坏了。
         asrNeedsGroupId
           ? field('asrGroupId', 'Group ID（MiniMax 可选）', input('asrGroupId', effective.asrGroupId || '留空 = 不带 GroupId'))
           : null,
+      ]),
+      h('div', { key: 'rt', style: { marginTop: 8 } }, [
+        checkbox('asrRealtime', '准实时识别', '百炼识别下流式边说边出字，其他服务自动回落分段识别'),
       ]),
       asrKeyless ? null : credentialRow('cred', 'asr', '凭据'),
       actions([
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'asr'),
           onClick: () => save({
             asrProvider: form.asrProvider,
@@ -892,10 +1694,12 @@ function SettingsView(props) {
             asrApiKeyEnv: form.asrApiKeyEnv,
             asrGroupId: form.asrGroupId,
             asrLanguage: form.asrLanguage,
+            asrRealtime: form.asrRealtime,
           }, 'asr', { allowEmpty: true }),
         }, busy === 'asr' ? '保存中…' : '保存识别设置'),
         h('button', {
           key: 'test',
+          type: 'button',
           style: S.btn(false, busy === 'asr-test' || recording),
           onClick: testAsr,
         }, busy === 'asr-test' || recording ? '录音 2 秒…' : '测试识别'),
@@ -904,7 +1708,7 @@ function SettingsView(props) {
           : null,
       ]),
       testLine('test', asrTest),
-      asrQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } }, asrQuiet),
+      asrQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 8, alignItems: 'flex-start' } }, asrQuiet),
     ]),
 
     section('tts', '语音播报', [
@@ -912,7 +1716,7 @@ function SettingsView(props) {
       h('div', { key: 'g', style: grid }, [
         field('ttsProvider', '服务', presetSelect('ttsProvider', ttsPresets, ['ttsBaseUrl', 'ttsModel', 'ttsVoice', 'ttsGroupId', 'ttsApiKeyEnv', 'ttsStyle', 'ttsReferenceAudio'])),
         ttsLocked
-          ? field('ttsFixed', '端点（固定）', readonly('fixed', ttsPreset?.baseUrl ?? ''))
+          ? field('ttsFixed', '端点（固定）', readonly('fixed', ttsPreset?.baseUrl ?? ''), 'ttsBaseUrl')
           : field('ttsBaseUrl', '端点', input('ttsBaseUrl', effective.ttsBaseUrl || ttsPreset?.baseUrl || '留空用该服务默认')),
         field('ttsModel', '模型', ttsModelControl()),
         field('ttsVoice', '音色', voiceControl()),
@@ -937,9 +1741,11 @@ function SettingsView(props) {
           : null,
       ]),
       ttsKeyless ? null : credentialRow('cred', 'tts', '凭据'),
+      customVoicesBlock(),
       actions([
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'tts'),
           onClick: () => save({
             ttsProvider: form.ttsProvider,
@@ -956,15 +1762,17 @@ function SettingsView(props) {
         }, busy === 'tts' ? '保存中…' : '保存播报设置'),
         h('button', {
           key: 'test',
-          style: S.btn(false, busy === 'tts-test'),
+          type: 'button',
+          disabled: busy === 'tts-test' && !ttsPlaying,
+          style: S.btn(ttsPlaying ? 'tally' : false, busy === 'tts-test' && !ttsPlaying),
           onClick: testTts,
-        }, busy === 'tts-test' ? '合成中…' : '测试播报'),
+        }, ttsPlaying ? '停止试听' : (busy === 'tts-test' ? '合成中…' : '测试播报')),
         ttsDirty
-          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点测试将先自动保存')
+          ? h(Meta, { key: 'dirty', tone: 'amber', style: { alignSelf: 'center' } }, '未保存 · 点试听将先自动保存')
           : null,
       ]),
       testLine('test', ttsTest),
-      ttsQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } }, ttsQuiet),
+      ttsQuiet === undefined ? null : h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 8, alignItems: 'flex-start' } }, ttsQuiet),
     ]),
 
     section('camera', '摄像头', [
@@ -986,6 +1794,7 @@ function SettingsView(props) {
       actions([
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'camera'),
           onClick: () => save({
             cameraBackend: form.cameraBackend,
@@ -993,13 +1802,13 @@ function SettingsView(props) {
             chromiumPath: form.chromiumPath,
           }, 'camera'),
         }, busy === 'camera' ? '保存中…' : '保存摄像头设置'),
-        h('button', { key: 'diag', style: S.btn(false, busy === 'diagnose'), onClick: runDiagnose },
+        h('button', { key: 'diag', type: 'button', style: S.btn(false, busy === 'diagnose'), onClick: runDiagnose },
           busy === 'diagnose' ? '正在自检…' : '自检摄像头'),
       ]),
       diagnosis !== undefined
         ? h('div', {
           key: 'diag',
-          style: { paddingTop: 10, ...TYPE.sub, lineHeight: 1.8, color: diagnosis.ok ? C.jade : C.amber },
+          style: { paddingTop: 12, ...TYPE.sub, lineHeight: 1.8, color: diagnosis.ok ? C.jade : C.amber },
         }, [
           h('div', { key: 'a' }, diagnosis.ok ? `可用 · 后端 ${diagnosis.backend ?? '未知'}` : `不可用 · ${diagnosis.reason ?? ''}`),
           diagnosis.hint !== undefined && diagnosis.hint !== '' ? h('div', { key: 'b', style: { color: C.boneFaint } }, diagnosis.hint) : null,
@@ -1012,15 +1821,21 @@ function SettingsView(props) {
     section('privacy', '录像与录音', [
       checkbox('recordVideo', '允许录像（面试开始时自动开，暂停/结束自动收尾保存）'),
       checkbox('recordAudio', '允许录音（同上；桌面端宿主摄像头出的画面是静音的，声音由这一路录）'),
+      checkbox('autoMuxRecording', '录制后自动合成回放', '摄像头停录或录音收尾后，后台用 ffmpeg 自动合成带题号章节的单文件 MP4'),
       actions([
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'privacy'),
-          onClick: () => save({ recordVideo: form.recordVideo, recordAudio: form.recordAudio }, 'privacy'),
+          onClick: () => save({
+            recordVideo: form.recordVideo,
+            recordAudio: form.recordAudio,
+            autoMuxRecording: form.autoMuxRecording,
+          }, 'privacy'),
         }, busy === 'privacy' ? '保存中…' : '保存隐私设置'),
-        // 删除 / 重置 / 归档副本都收在「管理面试记录」里，设置页留一个入口。
         h('button', {
           key: 'records',
+          type: 'button',
           style: S.btn(false, false),
           title: '管理面试记录：勾选删除、重置这一轮、查看留副本的归档',
           onClick: () => props.onManageRecords?.(),
@@ -1028,8 +1843,6 @@ function SettingsView(props) {
       ]),
     ]),
 
-    // 回答节奏（docs/TURN-TAKING.md §4）：自动/手动是**用户拥有的开关**。
-    // 面试中随时可在「面试中」页快捷切换，这里是正式条目。
     section('turn', '回答节奏', [
       h('div', { key: 'g', style: grid }, [
         field('answerMode', '模式', h('select', {
@@ -1047,6 +1860,7 @@ function SettingsView(props) {
       actions([
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'turn'),
           onClick: () => save({ answerMode: form.answerMode, turnEndSilenceMs: form.turnEndSilenceMs }, 'turn'),
         }, busy === 'turn' ? '保存中…' : '保存回答节奏'),
@@ -1054,49 +1868,118 @@ function SettingsView(props) {
       h(Quiet, {
         key: 'q',
         tone: 'muted',
-        style: { marginTop: 6, alignItems: 'flex-start' },
+        style: { marginTop: 8, alignItems: 'flex-start' },
       }, '开关只管「自动判定与提交」：手动提交同样会唤醒面试官。自动判定需要宿主/服务端识别；提交前有 2 秒反悔窗口，重新开口即取消。'),
     ]),
 
-    // 虚拟面试官：舞台右上角那个会说话的形象。
-    //
-    // **为什么值得一个开关。** 有人就是不喜欢屏幕里有张脸；出问题时这也
-    // 是最快的止血开关（关掉 = 舞台上不挂，其他一律不变）。
-    //
-    // **形象下拉只在真有多份时才出现**：包里只有一份形象时摆一个
-    // 单选项下拉是纯噪声（AGENTS §10.0.1）——加一份形象（放目录）它就自己出来。
     section('avatar', '面试官形象', [
-      checkbox('interviewerAvatar', '在舞台上显示预置面试官（会跟着提问开口、听你说话时看着你）'),
-      avatarOptions.length > 1
-        ? h('div', { key: 'style', style: grid }, [
-          field('interviewerStyle', '形象', h('select', {
-            key: 's',
-            style: S.input,
-            value: form.interviewerStyle === undefined || form.interviewerStyle === ''
-              ? (data.avatar?.selected ?? avatarOptions[0].id)
-              : form.interviewerStyle,
-            onChange: event => set('interviewerStyle', event.target.value),
-          }, avatarOptions.map(option => h('option', { key: option.id, value: option.id }, option.name)))),
+      checkbox('interviewerAvatar', '在舞台上显示面试官形象'),
+      avatarOptions.length > 0
+        ? h('div', { key: 'style', style: { ...grid, marginTop: 8 } }, [
+          field('interviewerStyle', '形象', h('div', {
+            key: 'row',
+            style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', minWidth: 0 },
+          }, [
+            h('select', {
+              key: 's',
+              style: { ...S.input, flex: '1 1 200px', minWidth: 0 },
+              value: selectedAvatarId,
+              onChange: event => {
+                set('interviewerStyle', event.target.value)
+                setAvatarDeleteArm('')
+              },
+            }, avatarOptions.map(option => h('option', {
+              key: option.id,
+              value: option.id,
+            }, `${option.name}（${isCustomAvatarOption(option) ? '自定义' : '预置'}）`))),
+            isCustomAvatarOption(selectedAvatarObj)
+              ? h('button', {
+                key: 'del-sel',
+                type: 'button',
+                disabled: busy === 'avatar-delete',
+                style: S.btn(avatarDeleteArm === selectedAvatarObj.id ? 'tally' : false, busy === 'avatar-delete'),
+                onClick: () => { void removeCustomAvatar(selectedAvatarObj.id) },
+              }, avatarDeleteArm === selectedAvatarObj.id ? '确认删除' : '删除形象')
+              : null,
+            isCustomAvatarOption(selectedAvatarObj) && avatarDeleteArm === selectedAvatarObj.id
+              ? h('button', {
+                key: 'cancel-del',
+                type: 'button',
+                style: S.btn(false, false),
+                onClick: () => { clearAvatarArmTimer(); setAvatarDeleteArm('') },
+              }, '取消')
+              : null,
+          ])),
         ])
         : null,
+      customAvatarList.length > 0 && !isCustomAvatarOption(selectedAvatarObj)
+        ? h('div', {
+          key: 'custom-avatars',
+          style: { display: 'flex', flexDirection: 'column', gap: 4, marginTop: 8 },
+        }, customAvatarList.map(item => h('div', {
+          key: `ca:${item.id}`,
+          style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '4px 0' },
+        }, [
+          h('span', { key: 'n', style: { ...TYPE.sub, color: C.bone } }, item.name),
+          h(Pill, { key: 'p', tone: 'faint' }, '自定义'),
+          h('div', { key: 'sp', style: { flex: '1 1 auto' } }),
+          h('button', {
+            key: 'del',
+            type: 'button',
+            disabled: busy === 'avatar-delete',
+            style: {
+              ...S.btn(avatarDeleteArm === item.id ? 'tally' : false, busy === 'avatar-delete'),
+              padding: '4px 12px',
+              fontSize: TYPE.sub.fontSize,
+            },
+            onClick: () => { void removeCustomAvatar(item.id) },
+          }, avatarDeleteArm === item.id ? '确认删除' : '删除'),
+          avatarDeleteArm === item.id
+            ? h('button', {
+              key: 'cancel',
+              type: 'button',
+              style: { ...S.btn(false, false), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
+              onClick: () => { clearAvatarArmTimer(); setAvatarDeleteArm('') },
+            }, '取消')
+            : null,
+        ])))
+        : null,
+      h('input', {
+        key: 'avatar-file',
+        ref: avatarFileRef,
+        type: 'file',
+        accept: '.yxavatar,.zip',
+        style: { display: 'none' },
+        onChange: handleAvatarImport,
+      }),
       actions([
         h('button', {
           key: 'save',
+          type: 'button',
           style: S.btn('primary', busy === 'avatar'),
           onClick: () => save(
             {
               interviewerAvatar: form.interviewerAvatar === true ? 'on' : 'off',
-              // 只有真出现过下拉才写这个键：否则会用空值覆盖掉已存的形象选择。
-              ...(avatarOptions.length > 1 && form.interviewerStyle !== undefined
-                ? { interviewerStyle: form.interviewerStyle }
+              ...(avatarOptions.length > 0 && selectedAvatarId !== ''
+                ? { interviewerStyle: selectedAvatarId }
                 : {}),
             },
             'avatar',
           ),
         }, busy === 'avatar' ? '保存中…' : '保存形象设置'),
+        h('button', {
+          key: 'import',
+          type: 'button',
+          disabled: busy === 'avatar-import',
+          style: S.btn(false, busy === 'avatar-import'),
+          title: '支持 .yxavatar / .zip 格式，大小不超过 15 MB',
+          onClick: () => avatarFileRef.current?.click?.(),
+        }, busy === 'avatar-import' ? '导入中…' : '导入形象包'),
       ]),
-      // 一条出路，不是说明书：外放时面试官的声音会进麦克风。
-      h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 6, alignItems: 'flex-start' } },
+      avatarError !== ''
+        ? h('div', { key: 'err', style: { marginTop: 8, ...TYPE.sub, color: C.amber, wordBreak: 'break-word' } }, avatarError)
+        : null,
+      h(Quiet, { key: 'q', tone: 'muted', style: { marginTop: 8, alignItems: 'flex-start' } },
         '外放时建议戴耳机：扬声器里的提问会被麦克风收进去。'),
     ]),
 
@@ -1104,9 +1987,9 @@ function SettingsView(props) {
       checkbox('guardEnabled', '离开面试间前确认（关闭后直接释放设备，不再提示）'),
       line('gq', '退出提醒', data.settings?.guardQuiet === true ? '已关闭（以后不再提醒）' : '开启'),
       actions([
-        h('button', { key: 'save', style: S.btn('primary', busy === 'guard'), onClick: () => save({ guardEnabled: form.guardEnabled }, 'guard') },
+        h('button', { key: 'save', type: 'button', style: S.btn('primary', busy === 'guard'), onClick: () => save({ guardEnabled: form.guardEnabled }, 'guard') },
           busy === 'guard' ? '保存中…' : '保存保护设置'),
-        h('button', { key: 'reset', style: S.btn(false, data.settings?.guardQuiet !== true), onClick: () => save({ guardQuiet: false }, 'guard') }, '恢复退出提醒'),
+        h('button', { key: 'reset', type: 'button', style: S.btn(false, data.settings?.guardQuiet !== true), onClick: () => save({ guardQuiet: false }, 'guard') }, '恢复退出提醒'),
       ]),
       h(Hint, { key: 'note', label: '退出保护' },
         '面试中退出会强制二次确认；面板内切页签/切面试与侧栏切到其他面板都会被拦下。'),
@@ -1130,6 +2013,7 @@ function SettingsView(props) {
           actions([
             h('button', {
               key: 'purge',
+              type: 'button',
               style: S.btn(purgeArm ? 'tally' : 'primary', busy === 'purge'),
               onClick: purgeEmpty,
             }, busy === 'purge' ? '清理中…' : (purgeArm ? '再次点击确认清理' : `清理 ${data.emptySessions.length} 场空场次`)),
@@ -1139,7 +2023,7 @@ function SettingsView(props) {
         ])
         : null,
       actions([
-        h('button', { key: 'prep', style: S.btn(false, busy === 'model'), onClick: prepareModel }, busy === 'model' ? '正在准备…' : '准备语音模型'),
+        h('button', { key: 'prep', type: 'button', style: S.btn(false, busy === 'model'), onClick: prepareSpeechModel }, busy === 'model' ? '正在准备…' : '准备语音模型'),
       ]),
       session === undefined ? null : h('div', { key: 'session' }, [
         line('sid', '面试 id', data.session?.id ?? ''),
@@ -1164,7 +2048,7 @@ function asrPresetOrTtsDefaultLabel(kind, asrPreset, ttsPreset) {
 
 /** 将服务端真实生效值映射回设置表单字段类型（用于 ignored / invalid 锁定回填）。 */
 function formValueFromEffective(key, effective = {}, avatarData = undefined) {
-  if (key === 'recordVideo' || key === 'recordAudio' || key === 'guardEnabled') {
+  if (key === 'recordVideo' || key === 'recordAudio' || key === 'guardEnabled' || key === 'autoMuxRecording' || key === 'asrRealtime') {
     return (effective[key] ?? true) !== false
   }
   if (key === 'interviewerAvatar') return (effective.interviewerAvatar ?? 'on') !== 'off'
@@ -1177,6 +2061,9 @@ function formValueFromEffective(key, effective = {}, avatarData = undefined) {
     return effective[key] || 'auto'
   }
   if (key === 'answerMode') return effective.answerMode || 'manual'
+  if (key === 'interviewLevel') return effective.interviewLevel || 'senior'
+  if (key === 'interviewStyle') return effective.interviewStyle || 'standard'
+  if (key === 'interviewLanguage') return effective.interviewLanguage || 'zh'
   return String(effective[key] ?? '')
 }
 
@@ -1187,6 +2074,8 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
   if (kind === 'asr') {
     const savedProvider = settings.asrProvider ?? effective.asrProvider ?? 'auto'
     if (str(form.asrProvider || 'auto') !== str(savedProvider)) return true
+    const savedRealtime = (effective.asrRealtime ?? settings.asrRealtime ?? true) !== false
+    if (Boolean(form.asrRealtime) !== savedRealtime) return true
     for (const key of ['asrBaseUrl', 'asrModel', 'asrApiKeyEnv', 'asrGroupId', 'asrLanguage']) {
       if (str(form[key]) !== str(settings[key])) return true
     }
