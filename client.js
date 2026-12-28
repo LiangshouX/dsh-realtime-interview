@@ -805,10 +805,8 @@ window.__ModuleLoader__.load({
       head: {
         display: 'flex', alignItems: 'center', gap: 20, padding: '16px 28px 13px',
         flex: '0 0 auto', position: 'relative', zIndex: 3,
-        // **页头是磨砂的**：内容从它下面滚过去时，能看见"层"。
-        background: C.glass,
-        backdropFilter: 'blur(14px) saturate(1.15)',
-        WebkitBackdropFilter: 'blur(14px) saturate(1.15)',
+        // 页头与主区上下分栏（内容不从下方穿过），使用高不透明实底替代实时毛玻璃，免去滚动期每帧背景高斯模糊。
+        background: 'color-mix(in srgb, var(--iv-ink850) 94%, var(--iv-ink800))',
         borderBottom: `1px solid ${C.ruleSoft}`,
         boxShadow: `0 1px 0 ${C.hiSoft} inset, 0 10px 30px -24px ${C.shadow}`,
       },
@@ -845,18 +843,21 @@ window.__ModuleLoader__.load({
       },
       // 左栏是**凹进去的侧槽**：右边的内阴影让它读成"面板比里面低一层"。
       rail: {
-        width: 244, flex: '0 0 244px',
-        overflowY: 'auto', padding: '16px 12px',
+        width: 244, flex: '0 0 244px', position: 'relative',
+        overflowY: 'auto', overscrollBehaviorY: 'contain', padding: '16px 12px',
         background: C.surface3,
         boxShadow: `inset -1px 0 0 ${C.ruleSoft}, inset -18px 0 24px -24px ${C.shadow}`,
       },
-      main: { flex: '1 1 auto', minWidth: 0, overflowY: 'auto', padding: '18px 28px 48px' },
+      main: {
+        flex: '1 1 auto', minWidth: 0, position: 'relative',
+        overflowY: 'auto', overscrollBehaviorY: 'contain', padding: '18px 28px 48px',
+      },
 
       card: {
         ...surfaceStyle('plain'),
         padding: '20px 22px',
         marginBottom: 16,
-        transition: 'border-color 220ms var(--iv-ease), box-shadow 220ms var(--iv-ease)',
+        transition: 'border-color 160ms var(--iv-ease)',
       },
       panel: { ...surfaceStyle('raised'), padding: '16px 18px' },
       stageFrame: { ...surfaceStyle('stage') },
@@ -877,14 +878,14 @@ window.__ModuleLoader__.load({
         width: '100%', boxSizing: 'border-box', background: C.well, color: C.bone,
         border: `1px solid ${C.ruleSoft}`, borderRadius: RADIUS.md, padding: '9px 12px', fontSize: TYPE.body.fontSize,
         fontFamily: F.ui, outline: 'none', lineHeight: 1.5, boxShadow: C.inset,
-        transition: 'border-color 180ms var(--iv-ease), box-shadow 180ms var(--iv-ease), background 180ms var(--iv-ease)',
+        transition: 'border-color 150ms var(--iv-ease), background 150ms var(--iv-ease)',
       },
       textarea: {
         width: '100%', boxSizing: 'border-box', background: C.well, color: C.bone,
         border: `1px solid ${C.ruleSoft}`, borderRadius: RADIUS.md, padding: '13px 14px', fontSize: TYPE.body.fontSize,
         fontFamily: F.ui, outline: 'none', minHeight: 132, resize: 'vertical', lineHeight: 1.8,
         boxShadow: C.inset,
-        transition: 'border-color 180ms var(--iv-ease), box-shadow 180ms var(--iv-ease)',
+        transition: 'border-color 150ms var(--iv-ease)',
       },
       btn: (kind, disabled) => {
         // **长写边框，不用 `border` 简写。** React 在「上一次渲染是简写、
@@ -894,8 +895,8 @@ window.__ModuleLoader__.load({
           padding: '8px 15px', borderRadius: RADIUS.md, fontSize: TYPE.body.fontSize,
           cursor: disabled ? 'not-allowed' : 'pointer',
           fontFamily: F.ui, letterSpacing: '0.02em', lineHeight: 1.5,
-          transition: 'background 180ms var(--iv-ease), border-color 180ms var(--iv-ease), '
-            + 'color 180ms var(--iv-ease), transform 220ms var(--iv-ease), opacity 180ms var(--iv-ease), box-shadow 180ms var(--iv-ease)',
+          transition: 'background 140ms var(--iv-ease), border-color 140ms var(--iv-ease), '
+            + 'color 140ms var(--iv-ease), opacity 140ms var(--iv-ease)',
           borderWidth: 1, borderStyle: 'solid', borderColor: C.rule,
           display: 'inline-flex', alignItems: 'center', gap: 7, whiteSpace: 'nowrap',
         }
@@ -961,19 +962,15 @@ window.__ModuleLoader__.load({
     const THEME_CSS = `
       [data-iv-page] {
         --iv-ease: cubic-bezier(.2,.8,.2,1);
-        --iv-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E");
       }
       [data-iv-page] * { box-sizing: border-box; }
-      /* 背景氛围层：三团极淡的光斑，42s 缓慢漂移。 */
+      /* 背景氛围层：三团极淡的静态环境光（不做 background-position + blur 逐帧重绘，保证 0 后台重绘与满帧滚动）。 */
       [data-iv-page]::before {
         content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none;
-        background-size: 165% 165%; background-position: 12% 0%;
         background:
-          radial-gradient(40% 40% at 18% 12%, color-mix(in srgb, var(--iv-accent) 10%, transparent), transparent 70%),
-          radial-gradient(36% 36% at 88% 18%, color-mix(in srgb, var(--iv-tone-tally-text) 5%, transparent), transparent 70%),
-          radial-gradient(42% 42% at 42% 96%, color-mix(in srgb, var(--iv-tone-jade-text) 6%, transparent), transparent 70%);
-        filter: blur(10px);
-        animation: ivDrift 46s ease-in-out infinite alternate;
+          radial-gradient(46% 46% at 18% 12%, color-mix(in srgb, var(--iv-accent) 10%, transparent), transparent 72%),
+          radial-gradient(42% 42% at 88% 18%, color-mix(in srgb, var(--iv-tone-tally-text) 5%, transparent), transparent 72%),
+          radial-gradient(48% 48% at 42% 96%, color-mix(in srgb, var(--iv-tone-jade-text) 6%, transparent), transparent 72%);
       }
       /* **不要给每个直接子节点 z-index。**
          给了 z-index: 1，主区就变成了一个层叠上下文；弹窗是 fixed + z-index 120，
@@ -981,10 +978,6 @@ window.__ModuleLoader__.load({
          下面，顶部标题与按钮被页头切掉。去掉 z-index 后，主区不再自成层叠上下文，
          弹窗才真的浮在页头之上（页头自己的 z-index 写在 S.head 里）。 */
       [data-iv-page] > * { position: relative; }
-      @keyframes ivDrift {
-        from { background-position: 6% 0%; }
-        to { background-position: 94% 100%; }
-      }
 
       /* ── 点阵：科技感来自仪表，不是网格线 ───────────────────────────────
          24px 的点阵，只在页面上半部隐约可见（径向遮罩淡出）。
@@ -996,13 +989,6 @@ window.__ModuleLoader__.load({
         -webkit-mask-image: radial-gradient(120% 88% at 50% 0%, #000 0%, transparent 72%);
         mask-image: radial-gradient(120% 88% at 50% 0%, #000 0%, transparent 72%);
         opacity: .9;
-      }
-      /* 噪点：胶片颗粒。铺在表面之上的极薄一层，只为了让"平色块"
-         有一点点物理质感——看不出颗粒，只觉得不那么塑料。 */
-      [data-iv-page] .iv-grain::after {
-        content: ''; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
-        background-image: var(--iv-grain); background-size: 180px 180px;
-        opacity: .06; mix-blend-mode: overlay;
       }
 
       /* 暗角：屏幕四角收一点光。它让整块面板读成「一台设备」而不是
@@ -1029,14 +1015,12 @@ window.__ModuleLoader__.load({
       /* 入场用 backwards 而不是 both：动画结束后不保留样式，
          否则 keyframe 里的 "transform: none" 会把悬停的位移压掉。 */
       [data-iv-page] .iv-enter { animation: ivRise 320ms var(--iv-ease) backwards; animation-delay: calc(var(--iv-i, 0) * 40ms); }
-      /* 可点/可关注的卡片：悬停抬一档（elev-1 → elev-2），跟手。 */
-      [data-iv-page] .iv-lift { transition: box-shadow 240ms var(--iv-ease), transform 240ms var(--iv-ease), border-color 240ms var(--iv-ease); }
-      [data-iv-page] .iv-lift:hover { box-shadow: var(--iv-elev-2); transform: translateY(-1px); border-color: var(--iv-rule); }
-      [data-iv-page] button { transition: background 160ms var(--iv-ease), border-color 160ms var(--iv-ease), color 160ms var(--iv-ease), transform 200ms var(--iv-ease), opacity 160ms var(--iv-ease), box-shadow 200ms var(--iv-ease); }
-      /* 悬停抬 1px；按下**陷下去**（内阴影），这才是实体键的手感。 */
-      [data-iv-page] button:hover { transform: translateY(-1px); }
+      /* 可关注的卡片与按钮：悬停只做轻量的描边/底色过渡，不在滚动掠过指针时做多层大阴影补间或 translateY 抖动。 */
+      [data-iv-page] .iv-lift { transition: border-color 160ms var(--iv-ease); }
+      [data-iv-page] .iv-lift:hover { border-color: var(--iv-rule); }
+      [data-iv-page] button { transition: background 140ms var(--iv-ease), border-color 140ms var(--iv-ease), color 140ms var(--iv-ease), opacity 140ms var(--iv-ease); }
       [data-iv-page] button:active {
-        transform: translateY(0) scale(0.99);
+        transform: scale(0.99);
         box-shadow: inset 0 2px 5px rgba(0,0,0,0.35) !important;
       }
       [data-iv-page] button:disabled { transform: none; }
@@ -5944,8 +5928,9 @@ window.__ModuleLoader__.load({
     function Panel(props) {
       const pad = props.pad === undefined ? 20 : props.pad
       return h('div', {
-        className: `iv-s${props.tone === 'raised' ? '2' : props.tone === 'stage' ? '3' : '1'} iv-grain${props.className === undefined ? '' : ` ${props.className}`}`,
+        className: `iv-s${props.tone === 'raised' ? '2' : props.tone === 'stage' ? '3' : '1'}${props.className === undefined ? '' : ` ${props.className}`}`,
         style: {
+          position: 'relative',
           borderRadius: props.tone === 'stage' ? RADIUS.xl : RADIUS.lg,
           padding: pad,
           ...(props.style ?? {}),
@@ -9520,10 +9505,6 @@ window.__ModuleLoader__.load({
                 }, [
                   h('div', {
                     key: 'list',
-                    style: {
-                      maxHeight: 'min(56vh, 520px)', overflowY: 'auto',
-                      paddingRight: 6, overscrollBehavior: 'contain',
-                    },
                   }, checklist.map(item => h(ChecklistRow, { key: item.id, item }))),
                 ]),
               // loading / 失败：Host 给 waiting 或 failed（带 reason + hint）。
@@ -13244,7 +13225,7 @@ window.__ModuleLoader__.load({
                 className: 'iv-well',
                 style: {
                   marginTop: 12, padding: '12px 16px', borderRadius: RADIUS.md,
-                  overflowX: 'auto', overflowY: 'auto', maxHeight: 420,
+                  overflowX: 'auto',
                 },
               }, h('pre', {
                 key: 'pre',
@@ -13297,7 +13278,6 @@ window.__ModuleLoader__.load({
               : null,
             h('div', {
               key: 'tlist',
-              style: { maxHeight: 480, overflowY: 'auto', paddingRight: 4 },
             }, timedTurns.map(item => {
               const { row, seqKey, seekSec, seekLabel } = item
               const asked = row.role === 'interviewer'
@@ -14281,7 +14261,7 @@ function DiagnosticsPanel({ sessionId, config }) {
           'data-iv-scratchpad': '1',
           role: 'region',
           'aria-label': t('aria.scratchpad'),
-          className: 'iv-s2 iv-grain',
+          className: 'iv-s2',
           style: {
             position: 'absolute',
             top: 0,
@@ -14646,6 +14626,54 @@ function isCustomAvatarOption(item) {
   return item?.source === 'custom' || item?.removable === true
 }
 
+/** 独立叶子语速滑块：拖动期间本地即时回显，低优先级同步至父表单，避免拖动每帧重绘整张设置页。 */
+function VoiceRateSlider(props) {
+  const { value, onCommit } = props
+  const [draft, setDraft] = useState(value)
+  const draggingRef = useRef(false)
+
+  useEffect(() => {
+    if (!draggingRef.current) setDraft(value)
+  }, [value])
+
+  const shown = Number.isFinite(draft) ? draft : 1
+  const flush = nextStr => {
+    if (typeof React.startTransition === 'function') {
+      React.startTransition(() => onCommit(nextStr))
+    } else {
+      onCommit(nextStr)
+    }
+  }
+
+  return h('div', {
+    style: { ...S.input, display: 'flex', alignItems: 'center', gap: 10 },
+  }, [
+    h('input', {
+      key: 'rng',
+      type: 'range',
+      min: 0.5,
+      max: 2,
+      step: 0.05,
+      value: shown,
+      style: { flex: '1 1 auto', minWidth: 0, cursor: 'pointer' },
+      onPointerDown: () => { draggingRef.current = true },
+      onPointerUp: () => { draggingRef.current = false },
+      onPointerCancel: () => { draggingRef.current = false },
+      onBlur: () => { draggingRef.current = false },
+      onChange: event => {
+        const raw = event.target.value
+        const num = Number(raw)
+        if (Number.isFinite(num)) setDraft(num)
+        flush(raw)
+      },
+    }),
+    h('span', {
+      key: 'val',
+      style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize, color: C.bone, flex: '0 0 auto', minWidth: 40, textAlign: 'right' },
+    }, `${shown.toFixed(2).replace(/\.?0+$/, '')}x`),
+  ])
+}
+
 function SettingsView(props) {
   const { session, notify, theme, themeFollow, hostScheme, onChangeTheme, onChangeThemeFollow, onChanged } = props
   const sessionId = session?.session?.id
@@ -14653,7 +14681,23 @@ function SettingsView(props) {
     () => apiGet('settings', sessionId === undefined ? undefined : { session: sessionId }),
     5000,
     [sessionId],
-    val => (val === undefined ? undefined : JSON.stringify(val)),
+    val => (val === undefined
+      ? undefined
+      : JSON.stringify({
+        s: val.settings,
+        e: val.effective,
+        x: val.explicit,
+        v: val.voice,
+        c: val.credentials,
+        cam: val.camera,
+        b: val.backends,
+        m: val.speechModel,
+        av: val.avatar?.selected,
+        avLen: val.avatar?.avatars?.length,
+        emp: val.emptySessions?.length,
+        reg: val.workspaceRegistration?.registered,
+        art: val.session?.artifacts?.map(a => `${a.name}:${a.bytes}`),
+      })),
   )
   const data = snapshot.data
   const [busy, setBusy] = useState('')
@@ -15437,6 +15481,54 @@ function SettingsView(props) {
     }
   }, [form, data, save, recordTestSample])
 
+  const memoVoiceCompute = useMemo(() => {
+    if (data === undefined || form === undefined) {
+      return { ttsVoiceOptions: [], customVoiceList: [], mergedVoiceEntries: [] }
+    }
+    const eff = data.effective ?? {}
+    const allP = Array.isArray(data.presets) ? data.presets : []
+    const tPreset = allP.find(preset => preset.kind === 'tts' && preset.id === form.ttsProvider)
+    const sameEffProvider = form.ttsProvider === eff.ttsProvider
+    const modelId = form.ttsModel !== ''
+      ? form.ttsModel
+      : (tPreset?.model || (sameEffProvider ? eff.ttsModel : '') || '')
+    const vendorId = tPreset?.vendor ?? form.ttsProvider
+    const table = data.voices ?? { models: {}, providers: {} }
+    let opts = []
+    if (remoteVoices !== undefined && remoteVoices.model === modelId && remoteVoices.provider === vendorId && remoteVoices.known) {
+      opts = remoteVoices.voices
+    } else {
+      const byModel = table.models?.[String(modelId ?? '').trim()]
+      const byProvider = table.providers?.[String(vendorId ?? '').trim()]
+      opts = Array.isArray(byModel) && byModel.length > 0
+        ? byModel
+        : (Array.isArray(byProvider) && byProvider.length > 0 ? byProvider : [])
+    }
+    const cList = Array.isArray(customVoices)
+      ? customVoices
+      : (Array.isArray(data.customVoices) ? data.customVoices : [])
+    return {
+      ttsVoiceOptions: opts,
+      customVoiceList: cList,
+      mergedVoiceEntries: buildGroupedVoices(opts, cList, modelId),
+    }
+  }, [
+    data?.effective?.ttsProvider,
+    data?.effective?.ttsModel,
+    data?.presets,
+    data?.voices,
+    data?.customVoices,
+    form?.ttsProvider,
+    form?.ttsModel,
+    remoteVoices,
+    customVoices,
+  ])
+
+  const filteredVoiceGroups = useMemo(
+    () => filterVoiceGroups(memoVoiceCompute.mergedVoiceEntries, voiceQuery),
+    [memoVoiceCompute.mergedVoiceEntries, voiceQuery],
+  )
+
   if (data === undefined || form === undefined) {
     return h('div', { style: { ...S.card, padding: '16px 20px', color: C.boneFaint, ...TYPE.sub } },
       snapshot.error === undefined ? '正在读取…' : `读不到设置：${snapshot.error}`)
@@ -15534,33 +15626,12 @@ function SettingsView(props) {
     onChange: event => set(key, event.target.value),
   })
 
-  // 音色真源：优先读 `GET voice/voices?model=&provider=`，未返回时回落快照内的 `data.voices`。
-  const voiceTableData = data.voices ?? { models: {}, providers: {} }
-  const lookupVoices = (modelId, vendorId) => {
-    const byModel = voiceTableData.models?.[String(modelId ?? '').trim()]
-    if (Array.isArray(byModel) && byModel.length > 0) return byModel
-    const byProvider = voiceTableData.providers?.[String(vendorId ?? '').trim()]
-    if (Array.isArray(byProvider) && byProvider.length > 0) return byProvider
-    return []
-  }
+  // 音色真源：优先读 `GET voice/voices?model=&provider=`，未返回时回落快照内的 `data.voices`（已由 memoVoiceCompute 缓存）。
   const sameEffectiveTtsProvider = form.ttsProvider === effective.ttsProvider
   const currentTtsModel = form.ttsModel !== ''
     ? form.ttsModel
     : (ttsPreset?.model || (sameEffectiveTtsProvider ? effective.ttsModel : '') || '')
-  const currentTtsVendor = ttsPreset?.vendor ?? form.ttsProvider
-  const ttsVoiceOptions = remoteVoices !== undefined
-    && remoteVoices.model === currentTtsModel
-    && remoteVoices.provider === currentTtsVendor
-    && remoteVoices.known
-    ? remoteVoices.voices
-    : lookupVoices(currentTtsModel, currentTtsVendor)
-
-  const customVoiceList = Array.isArray(customVoices)
-    ? customVoices
-    : (Array.isArray(data.customVoices) ? data.customVoices : [])
-
-  const mergedVoiceEntries = buildGroupedVoices(ttsVoiceOptions, customVoiceList, currentTtsModel)
-  const filteredVoiceGroups = filterVoiceGroups(mergedVoiceEntries, voiceQuery)
+  const { ttsVoiceOptions, customVoiceList, mergedVoiceEntries } = memoVoiceCompute
 
   /** 可搜索、分组（自定义置顶 + 字段/首字母分组）音色组合框 + 一键试听/停止。 */
   const voiceControl = () => {
@@ -16664,25 +16735,11 @@ function SettingsView(props) {
         : h('div', { key: 'voice-core', style: { ...grid, marginTop: 12 } }, [
           ttsHasModelChoice ? field('ttsModel', '播报模型', ttsModelControl()) : null,
           ttsHasVoices ? field('ttsVoice', '面试官音色', voiceControl()) : null,
-          field('ttsRate', '播报语速', h('div', {
+          field('ttsRate', '播报语速', h(VoiceRateSlider, {
             key: 'rate-ctrl',
-            style: { ...S.input, display: 'flex', alignItems: 'center', gap: 10 },
-          }, [
-            h('input', {
-              key: 'rng',
-              type: 'range',
-              min: 0.5,
-              max: 2,
-              step: 0.05,
-              value: parsedRate,
-              style: { flex: '1 1 auto', minWidth: 0, cursor: 'pointer' },
-              onChange: event => set('ttsRate', event.target.value),
-            }),
-            h('span', {
-              key: 'val',
-              style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize, color: C.bone, flex: '0 0 auto', minWidth: 40, textAlign: 'right' },
-            }, `${parsedRate.toFixed(2).replace(/\.?0+$/, '')}x`),
-          ])),
+            value: parsedRate,
+            onCommit: val => set('ttsRate', val),
+          })),
           ttsNeedsStyle
             ? field('ttsStyle', '风格指令（可选）', input('ttsStyle', effective.ttsStyle || '例如：语速偏慢、沉稳知性'))
             : null,
@@ -17406,7 +17463,12 @@ function isVoiceSectionDirty(kind, form, settings = {}, effective = {}) {
       }, [])
 
       useEffect(() => () => { clearPendingDeleteTimer() }, [clearPendingDeleteTimer])
-      const settingsPoll = usePoll(() => apiGet('settings'), 8000, [])
+      const settingsPoll = usePoll(
+        () => apiGet('settings'),
+        8000,
+        [],
+        val => (val === undefined ? undefined : `${val.settings?.guardQuiet === true}:${val.settings?.guardEnabled !== false}`),
+      )
       const guardQuiet = settingsPoll.data?.settings?.guardQuiet === true
       // 保护总开关：关掉后不再弹确认，但**设备仍然在离开时释放**。
       const guardEnabled = settingsPoll.data?.settings?.guardEnabled !== false

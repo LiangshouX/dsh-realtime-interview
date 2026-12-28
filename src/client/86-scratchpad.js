@@ -520,7 +520,7 @@
           'data-iv-scratchpad': '1',
           role: 'region',
           'aria-label': t('aria.scratchpad'),
-          className: 'iv-s2 iv-grain',
+          className: 'iv-s2',
           style: {
             position: 'absolute',
             top: 0,

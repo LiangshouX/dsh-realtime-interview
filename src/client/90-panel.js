@@ -332,7 +332,12 @@
       }, [])
 
       useEffect(() => () => { clearPendingDeleteTimer() }, [clearPendingDeleteTimer])
-      const settingsPoll = usePoll(() => apiGet('settings'), 8000, [])
+      const settingsPoll = usePoll(
+        () => apiGet('settings'),
+        8000,
+        [],
+        val => (val === undefined ? undefined : `${val.settings?.guardQuiet === true}:${val.settings?.guardEnabled !== false}`),
+      )
       const guardQuiet = settingsPoll.data?.settings?.guardQuiet === true
       // 保护总开关：关掉后不再弹确认，但**设备仍然在离开时释放**。
       const guardEnabled = settingsPoll.data?.settings?.guardEnabled !== false

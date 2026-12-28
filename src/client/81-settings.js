@@ -102,6 +102,54 @@ function isCustomAvatarOption(item) {
   return item?.source === 'custom' || item?.removable === true
 }
 
+/** 独立叶子语速滑块：拖动期间本地即时回显，低优先级同步至父表单，避免拖动每帧重绘整张设置页。 */
+function VoiceRateSlider(props) {
+  const { value, onCommit } = props
+  const [draft, setDraft] = useState(value)
+  const draggingRef = useRef(false)
+
+  useEffect(() => {
+    if (!draggingRef.current) setDraft(value)
+  }, [value])
+
+  const shown = Number.isFinite(draft) ? draft : 1
+  const flush = nextStr => {
+    if (typeof React.startTransition === 'function') {
+      React.startTransition(() => onCommit(nextStr))
+    } else {
+      onCommit(nextStr)
+    }
+  }
+
+  return h('div', {
+    style: { ...S.input, display: 'flex', alignItems: 'center', gap: 10 },
+  }, [
+    h('input', {
+      key: 'rng',
+      type: 'range',
+      min: 0.5,
+      max: 2,
+      step: 0.05,
+      value: shown,
+      style: { flex: '1 1 auto', minWidth: 0, cursor: 'pointer' },
+      onPointerDown: () => { draggingRef.current = true },
+      onPointerUp: () => { draggingRef.current = false },
+      onPointerCancel: () => { draggingRef.current = false },
+      onBlur: () => { draggingRef.current = false },
+      onChange: event => {
+        const raw = event.target.value
+        const num = Number(raw)
+        if (Number.isFinite(num)) setDraft(num)
+        flush(raw)
+      },
+    }),
+    h('span', {
+      key: 'val',
+      style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize, color: C.bone, flex: '0 0 auto', minWidth: 40, textAlign: 'right' },
+    }, `${shown.toFixed(2).replace(/\.?0+$/, '')}x`),
+  ])
+}
+
 function SettingsView(props) {
   const { session, notify, theme, themeFollow, hostScheme, onChangeTheme, onChangeThemeFollow, onChanged } = props
   const sessionId = session?.session?.id
@@ -109,7 +157,23 @@ function SettingsView(props) {
     () => apiGet('settings', sessionId === undefined ? undefined : { session: sessionId }),
     5000,
     [sessionId],
-    val => (val === undefined ? undefined : JSON.stringify(val)),
+    val => (val === undefined
+      ? undefined
+      : JSON.stringify({
+        s: val.settings,
+        e: val.effective,
+        x: val.explicit,
+        v: val.voice,
+        c: val.credentials,
+        cam: val.camera,
+        b: val.backends,
+        m: val.speechModel,
+        av: val.avatar?.selected,
+        avLen: val.avatar?.avatars?.length,
+        emp: val.emptySessions?.length,
+        reg: val.workspaceRegistration?.registered,
+        art: val.session?.artifacts?.map(a => `${a.name}:${a.bytes}`),
+      })),
   )
   const data = snapshot.data
   const [busy, setBusy] = useState('')
@@ -893,6 +957,54 @@ function SettingsView(props) {
     }
   }, [form, data, save, recordTestSample])
 
+  const memoVoiceCompute = useMemo(() => {
+    if (data === undefined || form === undefined) {
+      return { ttsVoiceOptions: [], customVoiceList: [], mergedVoiceEntries: [] }
+    }
+    const eff = data.effective ?? {}
+    const allP = Array.isArray(data.presets) ? data.presets : []
+    const tPreset = allP.find(preset => preset.kind === 'tts' && preset.id === form.ttsProvider)
+    const sameEffProvider = form.ttsProvider === eff.ttsProvider
+    const modelId = form.ttsModel !== ''
+      ? form.ttsModel
+      : (tPreset?.model || (sameEffProvider ? eff.ttsModel : '') || '')
+    const vendorId = tPreset?.vendor ?? form.ttsProvider
+    const table = data.voices ?? { models: {}, providers: {} }
+    let opts = []
+    if (remoteVoices !== undefined && remoteVoices.model === modelId && remoteVoices.provider === vendorId && remoteVoices.known) {
+      opts = remoteVoices.voices
+    } else {
+      const byModel = table.models?.[String(modelId ?? '').trim()]
+      const byProvider = table.providers?.[String(vendorId ?? '').trim()]
+      opts = Array.isArray(byModel) && byModel.length > 0
+        ? byModel
+        : (Array.isArray(byProvider) && byProvider.length > 0 ? byProvider : [])
+    }
+    const cList = Array.isArray(customVoices)
+      ? customVoices
+      : (Array.isArray(data.customVoices) ? data.customVoices : [])
+    return {
+      ttsVoiceOptions: opts,
+      customVoiceList: cList,
+      mergedVoiceEntries: buildGroupedVoices(opts, cList, modelId),
+    }
+  }, [
+    data?.effective?.ttsProvider,
+    data?.effective?.ttsModel,
+    data?.presets,
+    data?.voices,
+    data?.customVoices,
+    form?.ttsProvider,
+    form?.ttsModel,
+    remoteVoices,
+    customVoices,
+  ])
+
+  const filteredVoiceGroups = useMemo(
+    () => filterVoiceGroups(memoVoiceCompute.mergedVoiceEntries, voiceQuery),
+    [memoVoiceCompute.mergedVoiceEntries, voiceQuery],
+  )
+
   if (data === undefined || form === undefined) {
     return h('div', { style: { ...S.card, padding: '16px 20px', color: C.boneFaint, ...TYPE.sub } },
       snapshot.error === undefined ? '正在读取…' : `读不到设置：${snapshot.error}`)
@@ -990,33 +1102,12 @@ function SettingsView(props) {
     onChange: event => set(key, event.target.value),
   })
 
-  // 音色真源：优先读 `GET voice/voices?model=&provider=`，未返回时回落快照内的 `data.voices`。
-  const voiceTableData = data.voices ?? { models: {}, providers: {} }
-  const lookupVoices = (modelId, vendorId) => {
-    const byModel = voiceTableData.models?.[String(modelId ?? '').trim()]
-    if (Array.isArray(byModel) && byModel.length > 0) return byModel
-    const byProvider = voiceTableData.providers?.[String(vendorId ?? '').trim()]
-    if (Array.isArray(byProvider) && byProvider.length > 0) return byProvider
-    return []
-  }
+  // 音色真源：优先读 `GET voice/voices?model=&provider=`，未返回时回落快照内的 `data.voices`（已由 memoVoiceCompute 缓存）。
   const sameEffectiveTtsProvider = form.ttsProvider === effective.ttsProvider
   const currentTtsModel = form.ttsModel !== ''
     ? form.ttsModel
     : (ttsPreset?.model || (sameEffectiveTtsProvider ? effective.ttsModel : '') || '')
-  const currentTtsVendor = ttsPreset?.vendor ?? form.ttsProvider
-  const ttsVoiceOptions = remoteVoices !== undefined
-    && remoteVoices.model === currentTtsModel
-    && remoteVoices.provider === currentTtsVendor
-    && remoteVoices.known
-    ? remoteVoices.voices
-    : lookupVoices(currentTtsModel, currentTtsVendor)
-
-  const customVoiceList = Array.isArray(customVoices)
-    ? customVoices
-    : (Array.isArray(data.customVoices) ? data.customVoices : [])
-
-  const mergedVoiceEntries = buildGroupedVoices(ttsVoiceOptions, customVoiceList, currentTtsModel)
-  const filteredVoiceGroups = filterVoiceGroups(mergedVoiceEntries, voiceQuery)
+  const { ttsVoiceOptions, customVoiceList, mergedVoiceEntries } = memoVoiceCompute
 
   /** 可搜索、分组（自定义置顶 + 字段/首字母分组）音色组合框 + 一键试听/停止。 */
   const voiceControl = () => {
@@ -2120,25 +2211,11 @@ function SettingsView(props) {
         : h('div', { key: 'voice-core', style: { ...grid, marginTop: 12 } }, [
           ttsHasModelChoice ? field('ttsModel', '播报模型', ttsModelControl()) : null,
           ttsHasVoices ? field('ttsVoice', '面试官音色', voiceControl()) : null,
-          field('ttsRate', '播报语速', h('div', {
+          field('ttsRate', '播报语速', h(VoiceRateSlider, {
             key: 'rate-ctrl',
-            style: { ...S.input, display: 'flex', alignItems: 'center', gap: 10 },
-          }, [
-            h('input', {
-              key: 'rng',
-              type: 'range',
-              min: 0.5,
-              max: 2,
-              step: 0.05,
-              value: parsedRate,
-              style: { flex: '1 1 auto', minWidth: 0, cursor: 'pointer' },
-              onChange: event => set('ttsRate', event.target.value),
-            }),
-            h('span', {
-              key: 'val',
-              style: { fontFamily: F.mono, fontSize: TYPE.sub.fontSize, color: C.bone, flex: '0 0 auto', minWidth: 40, textAlign: 'right' },
-            }, `${parsedRate.toFixed(2).replace(/\.?0+$/, '')}x`),
-          ])),
+            value: parsedRate,
+            onCommit: val => set('ttsRate', val),
+          })),
           ttsNeedsStyle
             ? field('ttsStyle', '风格指令（可选）', input('ttsStyle', effective.ttsStyle || '例如：语速偏慢、沉稳知性'))
             : null,

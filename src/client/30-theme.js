@@ -525,10 +525,8 @@
       head: {
         display: 'flex', alignItems: 'center', gap: 20, padding: '16px 28px 13px',
         flex: '0 0 auto', position: 'relative', zIndex: 3,
-        // **页头是磨砂的**：内容从它下面滚过去时，能看见"层"。
-        background: C.glass,
-        backdropFilter: 'blur(14px) saturate(1.15)',
-        WebkitBackdropFilter: 'blur(14px) saturate(1.15)',
+        // 页头与主区上下分栏（内容不从下方穿过），使用高不透明实底替代实时毛玻璃，免去滚动期每帧背景高斯模糊。
+        background: 'color-mix(in srgb, var(--iv-ink850) 94%, var(--iv-ink800))',
         borderBottom: `1px solid ${C.ruleSoft}`,
         boxShadow: `0 1px 0 ${C.hiSoft} inset, 0 10px 30px -24px ${C.shadow}`,
       },
@@ -565,18 +563,21 @@
       },
       // 左栏是**凹进去的侧槽**：右边的内阴影让它读成"面板比里面低一层"。
       rail: {
-        width: 244, flex: '0 0 244px',
-        overflowY: 'auto', padding: '16px 12px',
+        width: 244, flex: '0 0 244px', position: 'relative',
+        overflowY: 'auto', overscrollBehaviorY: 'contain', padding: '16px 12px',
         background: C.surface3,
         boxShadow: `inset -1px 0 0 ${C.ruleSoft}, inset -18px 0 24px -24px ${C.shadow}`,
       },
-      main: { flex: '1 1 auto', minWidth: 0, overflowY: 'auto', padding: '18px 28px 48px' },
+      main: {
+        flex: '1 1 auto', minWidth: 0, position: 'relative',
+        overflowY: 'auto', overscrollBehaviorY: 'contain', padding: '18px 28px 48px',
+      },
 
       card: {
         ...surfaceStyle('plain'),
         padding: '20px 22px',
         marginBottom: 16,
-        transition: 'border-color 220ms var(--iv-ease), box-shadow 220ms var(--iv-ease)',
+        transition: 'border-color 160ms var(--iv-ease)',
       },
       panel: { ...surfaceStyle('raised'), padding: '16px 18px' },
       stageFrame: { ...surfaceStyle('stage') },
@@ -597,14 +598,14 @@
         width: '100%', boxSizing: 'border-box', background: C.well, color: C.bone,
         border: `1px solid ${C.ruleSoft}`, borderRadius: RADIUS.md, padding: '9px 12px', fontSize: TYPE.body.fontSize,
         fontFamily: F.ui, outline: 'none', lineHeight: 1.5, boxShadow: C.inset,
-        transition: 'border-color 180ms var(--iv-ease), box-shadow 180ms var(--iv-ease), background 180ms var(--iv-ease)',
+        transition: 'border-color 150ms var(--iv-ease), background 150ms var(--iv-ease)',
       },
       textarea: {
         width: '100%', boxSizing: 'border-box', background: C.well, color: C.bone,
         border: `1px solid ${C.ruleSoft}`, borderRadius: RADIUS.md, padding: '13px 14px', fontSize: TYPE.body.fontSize,
         fontFamily: F.ui, outline: 'none', minHeight: 132, resize: 'vertical', lineHeight: 1.8,
         boxShadow: C.inset,
-        transition: 'border-color 180ms var(--iv-ease), box-shadow 180ms var(--iv-ease)',
+        transition: 'border-color 150ms var(--iv-ease)',
       },
       btn: (kind, disabled) => {
         // **长写边框，不用 `border` 简写。** React 在「上一次渲染是简写、
@@ -614,8 +615,8 @@
           padding: '8px 15px', borderRadius: RADIUS.md, fontSize: TYPE.body.fontSize,
           cursor: disabled ? 'not-allowed' : 'pointer',
           fontFamily: F.ui, letterSpacing: '0.02em', lineHeight: 1.5,
-          transition: 'background 180ms var(--iv-ease), border-color 180ms var(--iv-ease), '
-            + 'color 180ms var(--iv-ease), transform 220ms var(--iv-ease), opacity 180ms var(--iv-ease), box-shadow 180ms var(--iv-ease)',
+          transition: 'background 140ms var(--iv-ease), border-color 140ms var(--iv-ease), '
+            + 'color 140ms var(--iv-ease), opacity 140ms var(--iv-ease)',
           borderWidth: 1, borderStyle: 'solid', borderColor: C.rule,
           display: 'inline-flex', alignItems: 'center', gap: 7, whiteSpace: 'nowrap',
         }
@@ -681,19 +682,15 @@
     const THEME_CSS = `
       [data-iv-page] {
         --iv-ease: cubic-bezier(.2,.8,.2,1);
-        --iv-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='180' height='180'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.82' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='180' height='180' filter='url(%23n)' opacity='0.5'/%3E%3C/svg%3E");
       }
       [data-iv-page] * { box-sizing: border-box; }
-      /* 背景氛围层：三团极淡的光斑，42s 缓慢漂移。 */
+      /* 背景氛围层：三团极淡的静态环境光（不做 background-position + blur 逐帧重绘，保证 0 后台重绘与满帧滚动）。 */
       [data-iv-page]::before {
         content: ''; position: absolute; inset: 0; z-index: 0; pointer-events: none;
-        background-size: 165% 165%; background-position: 12% 0%;
         background:
-          radial-gradient(40% 40% at 18% 12%, color-mix(in srgb, var(--iv-accent) 10%, transparent), transparent 70%),
-          radial-gradient(36% 36% at 88% 18%, color-mix(in srgb, var(--iv-tone-tally-text) 5%, transparent), transparent 70%),
-          radial-gradient(42% 42% at 42% 96%, color-mix(in srgb, var(--iv-tone-jade-text) 6%, transparent), transparent 70%);
-        filter: blur(10px);
-        animation: ivDrift 46s ease-in-out infinite alternate;
+          radial-gradient(46% 46% at 18% 12%, color-mix(in srgb, var(--iv-accent) 10%, transparent), transparent 72%),
+          radial-gradient(42% 42% at 88% 18%, color-mix(in srgb, var(--iv-tone-tally-text) 5%, transparent), transparent 72%),
+          radial-gradient(48% 48% at 42% 96%, color-mix(in srgb, var(--iv-tone-jade-text) 6%, transparent), transparent 72%);
       }
       /* **不要给每个直接子节点 z-index。**
          给了 z-index: 1，主区就变成了一个层叠上下文；弹窗是 fixed + z-index 120，
@@ -701,10 +698,6 @@
          下面，顶部标题与按钮被页头切掉。去掉 z-index 后，主区不再自成层叠上下文，
          弹窗才真的浮在页头之上（页头自己的 z-index 写在 S.head 里）。 */
       [data-iv-page] > * { position: relative; }
-      @keyframes ivDrift {
-        from { background-position: 6% 0%; }
-        to { background-position: 94% 100%; }
-      }
 
       /* ── 点阵：科技感来自仪表，不是网格线 ───────────────────────────────
          24px 的点阵，只在页面上半部隐约可见（径向遮罩淡出）。
@@ -716,13 +709,6 @@
         -webkit-mask-image: radial-gradient(120% 88% at 50% 0%, #000 0%, transparent 72%);
         mask-image: radial-gradient(120% 88% at 50% 0%, #000 0%, transparent 72%);
         opacity: .9;
-      }
-      /* 噪点：胶片颗粒。铺在表面之上的极薄一层，只为了让"平色块"
-         有一点点物理质感——看不出颗粒，只觉得不那么塑料。 */
-      [data-iv-page] .iv-grain::after {
-        content: ''; position: absolute; inset: 0; pointer-events: none; border-radius: inherit;
-        background-image: var(--iv-grain); background-size: 180px 180px;
-        opacity: .06; mix-blend-mode: overlay;
       }
 
       /* 暗角：屏幕四角收一点光。它让整块面板读成「一台设备」而不是
@@ -749,14 +735,12 @@
       /* 入场用 backwards 而不是 both：动画结束后不保留样式，
          否则 keyframe 里的 "transform: none" 会把悬停的位移压掉。 */
       [data-iv-page] .iv-enter { animation: ivRise 320ms var(--iv-ease) backwards; animation-delay: calc(var(--iv-i, 0) * 40ms); }
-      /* 可点/可关注的卡片：悬停抬一档（elev-1 → elev-2），跟手。 */
-      [data-iv-page] .iv-lift { transition: box-shadow 240ms var(--iv-ease), transform 240ms var(--iv-ease), border-color 240ms var(--iv-ease); }
-      [data-iv-page] .iv-lift:hover { box-shadow: var(--iv-elev-2); transform: translateY(-1px); border-color: var(--iv-rule); }
-      [data-iv-page] button { transition: background 160ms var(--iv-ease), border-color 160ms var(--iv-ease), color 160ms var(--iv-ease), transform 200ms var(--iv-ease), opacity 160ms var(--iv-ease), box-shadow 200ms var(--iv-ease); }
-      /* 悬停抬 1px；按下**陷下去**（内阴影），这才是实体键的手感。 */
-      [data-iv-page] button:hover { transform: translateY(-1px); }
+      /* 可关注的卡片与按钮：悬停只做轻量的描边/底色过渡，不在滚动掠过指针时做多层大阴影补间或 translateY 抖动。 */
+      [data-iv-page] .iv-lift { transition: border-color 160ms var(--iv-ease); }
+      [data-iv-page] .iv-lift:hover { border-color: var(--iv-rule); }
+      [data-iv-page] button { transition: background 140ms var(--iv-ease), border-color 140ms var(--iv-ease), color 140ms var(--iv-ease), opacity 140ms var(--iv-ease); }
       [data-iv-page] button:active {
-        transform: translateY(0) scale(0.99);
+        transform: scale(0.99);
         box-shadow: inset 0 2px 5px rgba(0,0,0,0.35) !important;
       }
       [data-iv-page] button:disabled { transform: none; }

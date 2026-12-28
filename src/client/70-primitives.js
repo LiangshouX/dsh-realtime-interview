@@ -16,8 +16,9 @@
     function Panel(props) {
       const pad = props.pad === undefined ? 20 : props.pad
       return h('div', {
-        className: `iv-s${props.tone === 'raised' ? '2' : props.tone === 'stage' ? '3' : '1'} iv-grain${props.className === undefined ? '' : ` ${props.className}`}`,
+        className: `iv-s${props.tone === 'raised' ? '2' : props.tone === 'stage' ? '3' : '1'}${props.className === undefined ? '' : ` ${props.className}`}`,
         style: {
+          position: 'relative',
           borderRadius: props.tone === 'stage' ? RADIUS.xl : RADIUS.lg,
           padding: pad,
           ...(props.style ?? {}),

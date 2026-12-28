@@ -1646,10 +1646,6 @@
                 }, [
                   h('div', {
                     key: 'list',
-                    style: {
-                      maxHeight: 'min(56vh, 520px)', overflowY: 'auto',
-                      paddingRight: 6, overscrollBehavior: 'contain',
-                    },
                   }, checklist.map(item => h(ChecklistRow, { key: item.id, item }))),
                 ]),
               // loading / 失败：Host 给 waiting 或 failed（带 reason + hint）。

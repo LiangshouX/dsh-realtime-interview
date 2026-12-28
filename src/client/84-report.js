@@ -830,7 +830,7 @@
                 className: 'iv-well',
                 style: {
                   marginTop: 12, padding: '12px 16px', borderRadius: RADIUS.md,
-                  overflowX: 'auto', overflowY: 'auto', maxHeight: 420,
+                  overflowX: 'auto',
                 },
               }, h('pre', {
                 key: 'pre',
@@ -883,7 +883,6 @@
               : null,
             h('div', {
               key: 'tlist',
-              style: { maxHeight: 480, overflowY: 'auto', paddingRight: 4 },
             }, timedTurns.map(item => {
               const { row, seqKey, seekSec, seekLabel } = item
               const asked = row.role === 'interviewer'
