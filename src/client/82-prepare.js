@@ -1,4 +1,172 @@
     // ── prepare view ──────────────────────────────────────────────────────
+    const PREP_LEVEL_OPTIONS = [
+      { value: 'intern', label: '实习', title: '基础概念落地、项目真实参与度、学习潜力（25–30 分钟）' },
+      { value: 'junior', label: '校招·初级', title: '工程基本功、模块边界、排障思路（35–40 分钟）' },
+      { value: 'senior', label: '社招高级', title: '架构取舍、线上指标、复杂故障（45 分钟）' },
+      { value: 'staff', label: '资深·专家', title: '跨团队技术规划、系统演进 ROI、极端边界（50–60 分钟）' },
+    ]
+    const PREP_STYLE_OPTIONS = [
+      { value: 'coaching', label: '引导陪练', title: '肯定具体思路，卡壳时拆小问题或给思考方向' },
+      { value: 'standard', label: '标准', title: '客观专业，自然承接后追问细节与取舍' },
+      { value: 'stress', label: '高压深挖', title: '节奏紧凑，核对简历数据漏洞，追问替代方案与故障兜底' },
+    ]
+    const PREP_LANGUAGE_OPTIONS = [
+      { value: 'zh', label: '中文', title: '中文提问、承接、清单与报告' },
+      { value: 'en', label: 'English', title: '全程英文提问、承接、清单与报告' },
+    ]
+
+    function normalizePrepOption(raw, options, fallback) {
+      const value = typeof raw === 'string' ? raw.trim().toLowerCase() : ''
+      return options.some(item => item.value === value) ? value : fallback
+    }
+
+    function normalizePrepRound(raw) {
+      const num = typeof raw === 'string' && /^\d+$/.test(raw.trim()) ? Number(raw.trim()) : raw
+      return Number.isSafeInteger(num) && num >= 1 ? num : 1
+    }
+
+    /** 紧凑分段选择器：凹槽 + 浮起选中键。 */
+    function PrepSegmented(props) {
+      const { label, value, options, disabled, onChange } = props
+      return h('div', {
+        style: { display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', minWidth: 0, maxWidth: '100%' },
+      }, [
+        label === undefined ? null : h(Meta, { key: 'l' }, label),
+        h('div', {
+          key: 'track',
+          role: 'group',
+          'aria-label': label,
+          style: {
+            display: 'inline-flex', flexWrap: 'wrap', gap: 2, padding: 3, maxWidth: '100%',
+            background: C.well, borderRadius: RADIUS.md,
+            border: `1px solid ${C.ruleSoft}`, boxShadow: C.inset,
+          },
+        }, options.map(option => {
+          const active = value === option.value
+          return h('button', {
+            key: option.value,
+            type: 'button',
+            'aria-pressed': active,
+            disabled: disabled === true,
+            title: option.title,
+            style: {
+              padding: '4px 10px', borderRadius: RADIUS.sm,
+              cursor: disabled === true ? 'not-allowed' : 'pointer',
+              fontFamily: F.ui, fontSize: TYPE.sub.fontSize, lineHeight: 1.5,
+              fontWeight: active ? 600 : 400,
+              background: active ? C.surface2 : 'transparent',
+              color: active ? C.bone : C.boneDim,
+              borderWidth: 1, borderStyle: 'solid',
+              borderColor: active ? C.rule : 'transparent',
+              boxShadow: active ? C.elev1 : 'none',
+              opacity: disabled === true ? 0.5 : 1,
+              whiteSpace: 'nowrap',
+              transition: 'background 160ms var(--iv-ease), color 160ms var(--iv-ease), box-shadow 160ms var(--iv-ease)',
+            },
+            onClick: () => {
+              if (disabled === true || active) return
+              onChange(option.value)
+            },
+          }, option.label)
+        })),
+      ])
+    }
+
+    /** 开始第 N+1 面的紧凑确认浮层：默认沿用当前规格，支持一键难度升一级。 */
+    function NextRoundDialog(props) {
+      const { roundIndex, initialLevel, initialStyle, initialLanguage, busy, onCancel, onConfirm } = props
+      const [level, setLevel] = useState(initialLevel)
+      const [style, setStyle] = useState(initialStyle)
+      const [language, setLanguage] = useState(initialLanguage)
+      const nextRound = roundIndex + 1
+      const levelOrder = PREP_LEVEL_OPTIONS.map(item => item.value)
+      const levelPos = levelOrder.indexOf(level)
+      const canBump = levelPos >= 0 && levelPos < levelOrder.length - 1
+      const nextLevelMeta = canBump ? PREP_LEVEL_OPTIONS[levelPos + 1] : undefined
+
+      useEffect(() => {
+        if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return undefined
+        const onKey = event => {
+          if (event.key === 'Escape' && !busy) onCancel()
+        }
+        window.addEventListener('keydown', onKey)
+        return () => window.removeEventListener('keydown', onKey)
+      }, [busy, onCancel])
+
+      return h('div', {
+        style: S.overlay,
+        role: 'dialog',
+        'aria-modal': 'true',
+        'aria-label': `开始第 ${nextRound} 面`,
+        onClick: event => { if (!busy && event.target === event.currentTarget) onCancel() },
+      }, h('div', {
+        key: 'card',
+        style: {
+          ...S.modal,
+          width: 'min(480px, 100%)',
+          display: 'flex', flexDirection: 'column', gap: 16,
+        },
+      }, [
+        h('div', {
+          key: 'head',
+          style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12, flexWrap: 'wrap' },
+        }, [
+          h('div', { key: 't', style: S.cardTitle }, `开始第 ${nextRound} 面`),
+          h('button', {
+            key: 'bump',
+            type: 'button',
+            disabled: !canBump || busy,
+            title: canBump ? `升至「${nextLevelMeta.label}」` : '已是最高难度',
+            style: {
+              ...S.btn(false, !canBump || busy),
+              padding: '4px 12px',
+              fontSize: TYPE.sub.fontSize,
+            },
+            onClick: () => {
+              if (canBump && !busy) setLevel(levelOrder[levelPos + 1])
+            },
+          }, '难度升一级 ↑'),
+        ]),
+        h(Quiet, { key: 'from' }, `沿用第 ${roundIndex} 面的简历、JD 与岗位档案`),
+        h('div', {
+          key: 'fields',
+          style: { display: 'flex', flexDirection: 'column', gap: 12 },
+        }, [
+          h('div', { key: 'lvl', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+            h(Meta, { key: 'l' }, '职级难度'),
+            h(PrepSegmented, { key: 'c', value: level, options: PREP_LEVEL_OPTIONS, disabled: busy, onChange: setLevel }),
+          ]),
+          h('div', { key: 'sty', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+            h(Meta, { key: 'l' }, '面试官风格'),
+            h(PrepSegmented, { key: 'c', value: style, options: PREP_STYLE_OPTIONS, disabled: busy, onChange: setStyle }),
+          ]),
+          h('div', { key: 'lng', style: { display: 'flex', flexDirection: 'column', gap: 8 } }, [
+            h(Meta, { key: 'l' }, '语种'),
+            h(PrepSegmented, { key: 'c', value: language, options: PREP_LANGUAGE_OPTIONS, disabled: busy, onChange: setLanguage }),
+          ]),
+        ]),
+        h('div', {
+          key: 'act',
+          style: { display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginTop: 4 },
+        }, [
+          h('button', {
+            key: 'cancel',
+            type: 'button',
+            disabled: busy,
+            style: S.btn(false, busy),
+            onClick: onCancel,
+          }, '取消'),
+          h('button', {
+            key: 'ok',
+            type: 'button',
+            disabled: busy,
+            style: S.btn('primary', busy),
+            onClick: () => onConfirm({ level, style, language }),
+          }, busy ? '创建中…' : `创建第 ${nextRound} 面`),
+        ]),
+      ]))
+    }
+
     /** The preparation view: résumé, JD, and the interviewer's notes. */
     function PrepareView(props) {
       const { session, config, onChanged, notify } = props
@@ -22,6 +190,12 @@
       const deleteArmTimerRef = useRef(undefined)
       // 这场面试叫什么、在哪家、什么岗位——用户可以直接改。
       const [identity, setIdentity] = useState({ title: '', company: '', position: '' })
+      // 面试规格与角色模型的即时乐观覆盖（失败立即回滚）。
+      const [specOptimistic, setSpecOptimistic] = useState(undefined)
+      const [specBusy, setSpecBusy] = useState(false)
+      // 下一面确认浮层。
+      const [nextRoundOpen, setNextRoundOpen] = useState(false)
+      const [nextRoundBusy, setNextRoundBusy] = useState(false)
 
       const clearRegenArmTimer = useCallback(() => {
         if (regenArmTimerRef.current !== undefined) {
@@ -54,8 +228,115 @@
         [],
         data => (data?.resumes ?? []).map(row => `${row.id}:${row.updatedAt}:${row.title}:${row.chars}`).join(','),
       )
+      // 宿主助手模型与预设目录：按需加载一次，不轮询；404 或列表为空时整块隐藏。
+      const agentModelsPoll = usePoll(
+        () => apiGet('agent/models').catch(() => null),
+        undefined,
+        [],
+      )
 
       const sessionId = session?.session?.id
+      const sessionIdRef = useRef(sessionId)
+      sessionIdRef.current = sessionId
+
+      const serverLevel = normalizePrepOption(
+        session?.session?.level ?? config?.interviewLevel,
+        PREP_LEVEL_OPTIONS,
+        'senior',
+      )
+      const serverStyle = normalizePrepOption(
+        session?.session?.style ?? config?.interviewStyle,
+        PREP_STYLE_OPTIONS,
+        'standard',
+      )
+      const serverLanguage = normalizePrepOption(
+        session?.session?.language ?? config?.interviewLanguage,
+        PREP_LANGUAGE_OPTIONS,
+        'zh',
+      )
+      const serverPrepareModel = typeof session?.session?.agentModels?.prepare === 'string'
+        ? session.session.agentModels.prepare.trim()
+        : ''
+      const serverLiveModel = typeof session?.session?.agentModels?.live === 'string'
+        ? session.session.agentModels.live.trim()
+        : ''
+
+      const activeSpecPatch = specOptimistic?.sessionId === sessionId ? specOptimistic : undefined
+      const currentLevel = activeSpecPatch?.level ?? serverLevel
+      const currentStyle = activeSpecPatch?.style ?? serverStyle
+      const currentLanguage = activeSpecPatch?.language ?? serverLanguage
+      const currentPrepareModel = activeSpecPatch?.prepareModel ?? serverPrepareModel
+      const currentLiveModel = activeSpecPatch?.liveModel ?? serverLiveModel
+      const roundIndex = normalizePrepRound(session?.session?.roundIndex)
+      const parentSessionId = typeof session?.session?.parentSessionId === 'string'
+        ? session.session.parentSessionId.trim()
+        : ''
+      const canStartNextRound = session?.session?.status === 'done'
+        || String(session?.report ?? '').trim() !== ''
+
+      useEffect(() => {
+        setNextRoundOpen(false)
+      }, [sessionId])
+
+      useEffect(() => {
+        setSpecOptimistic(prev => {
+          if (prev === undefined) return undefined
+          if (prev.sessionId !== sessionId) return undefined
+          const next = { sessionId }
+          let kept = false
+          if (prev.level !== undefined && prev.level !== serverLevel) { next.level = prev.level; kept = true }
+          if (prev.style !== undefined && prev.style !== serverStyle) { next.style = prev.style; kept = true }
+          if (prev.language !== undefined && prev.language !== serverLanguage) { next.language = prev.language; kept = true }
+          if (prev.prepareModel !== undefined && prev.prepareModel !== serverPrepareModel) { next.prepareModel = prev.prepareModel; kept = true }
+          if (prev.liveModel !== undefined && prev.liveModel !== serverLiveModel) { next.liveModel = prev.liveModel; kept = true }
+          return kept ? next : undefined
+        })
+      }, [sessionId, serverLevel, serverStyle, serverLanguage, serverPrepareModel, serverLiveModel])
+
+      const agentCatalogInfo = useMemo(() => {
+        const rawModels = Array.isArray(agentModelsPoll.data?.models) ? agentModelsPoll.data.models : []
+        const rawPresets = Array.isArray(agentModelsPoll.data?.presets) ? agentModelsPoll.data.presets : []
+        const byId = new Map()
+        const modelItems = []
+        const presetItems = []
+        const nameCounts = new Map()
+        for (const entry of [...rawModels, ...rawPresets]) {
+          const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+          if (id === '') continue
+          const name = typeof entry?.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : id
+          nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1)
+        }
+        const toItem = (entry, kind) => {
+          const id = typeof entry?.id === 'string' ? entry.id.trim() : ''
+          if (id === '' || byId.has(id)) return undefined
+          const name = typeof entry?.name === 'string' && entry.name.trim() !== '' ? entry.name.trim() : id
+          const warn = (typeof entry?.warning === 'string' && entry.warning.trim() !== '') || entry?.supportsTools === false
+          const warning = warn
+            ? (typeof entry?.warning === 'string' && entry.warning.trim() !== ''
+              ? entry.warning.trim()
+              : '该模型不支持工具调用，无法记录面试话轮与落盘底稿')
+            : ''
+          const baseLabel = name !== id && (nameCounts.get(name) ?? 0) > 1 ? `${name} (${id})` : name
+          const item = { id, name, baseLabel, warn, warning, kind }
+          byId.set(id, item)
+          return item
+        }
+        for (const entry of rawModels) {
+          const item = toItem(entry, 'model')
+          if (item !== undefined) modelItems.push(item)
+        }
+        for (const entry of rawPresets) {
+          const item = toItem(entry, 'preset')
+          if (item !== undefined) presetItems.push(item)
+        }
+        return {
+          hasAny: modelItems.length > 0 || presetItems.length > 0,
+          byId,
+          modelItems,
+          presetItems,
+          roles: agentModelsPoll.data?.roles,
+        }
+      }, [agentModelsPoll.data])
 
       // 元信息只认**显式写入**：助手用 `interview_prepare` 写，用户在这三格里写。
       // 占位值（`新建公司 2026-11-17` / `新建岗位 2026-11-17` / 老默认的
@@ -490,6 +771,195 @@
         }
       }, [sessionId, identity, onChanged, notify])
 
+      /** 立即保存单项面试规格（level / style / language），失败回滚并说明原因。 */
+      const updateSpecField = useCallback(async (field, nextValue) => {
+        const targetId = sessionId
+        if (targetId === undefined) return
+        const prevMap = {
+          level: currentLevel,
+          style: currentStyle,
+          language: currentLanguage,
+        }
+        const serverMap = {
+          level: serverLevel,
+          style: serverStyle,
+          language: serverLanguage,
+        }
+        const previousValue = prevMap[field]
+        if (previousValue === nextValue) return
+        setSpecOptimistic(prev => ({
+          ...(prev?.sessionId === targetId ? prev : { sessionId: targetId }),
+          [field]: nextValue,
+        }))
+        setSpecBusy(true)
+        try {
+          await apiPost(`sessions/${targetId}`, { [field]: nextValue })
+          onChanged()
+        } catch (failure) {
+          setSpecOptimistic(prev => {
+            if (prev?.sessionId !== targetId) return prev
+            const next = { ...prev }
+            if (previousValue === serverMap[field]) delete next[field]
+            else next[field] = previousValue
+            const hasRemaining = ['level', 'style', 'language', 'prepareModel', 'liveModel']
+              .some(key => next[key] !== undefined)
+            return hasRemaining ? next : undefined
+          })
+          notify('规格没存上', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          if (sessionIdRef.current === targetId) setSpecBusy(false)
+        }
+      }, [sessionId, currentLevel, currentStyle, currentLanguage, serverLevel, serverStyle, serverLanguage, onChanged, notify])
+
+      /** 立即保存阶段助手模型（agentModels: { prepare, live }），失败回滚并说明原因。 */
+      const updateRoleModel = useCallback(async (role, rawValue) => {
+        const targetId = sessionId
+        if (targetId === undefined) return
+        const nextValue = String(rawValue ?? '').trim()
+        const field = role === 'prepare' ? 'prepareModel' : 'liveModel'
+        const previousPrepare = currentPrepareModel
+        const previousLive = currentLiveModel
+        const previousValue = role === 'prepare' ? previousPrepare : previousLive
+        const serverValue = role === 'prepare' ? serverPrepareModel : serverLiveModel
+        if (previousValue === nextValue) return
+        const nextAgentModels = role === 'prepare'
+          ? { prepare: nextValue, live: previousLive }
+          : { prepare: previousPrepare, live: nextValue }
+        setSpecOptimistic(prev => ({
+          ...(prev?.sessionId === targetId ? prev : { sessionId: targetId }),
+          [field]: nextValue,
+        }))
+        setSpecBusy(true)
+        try {
+          await apiPost(`sessions/${targetId}`, { agentModels: nextAgentModels })
+          onChanged()
+        } catch (failure) {
+          setSpecOptimistic(prev => {
+            if (prev?.sessionId !== targetId) return prev
+            const next = { ...prev }
+            if (previousValue === serverValue) delete next[field]
+            else next[field] = previousValue
+            const hasRemaining = ['level', 'style', 'language', 'prepareModel', 'liveModel']
+              .some(key => next[key] !== undefined)
+            return hasRemaining ? next : undefined
+          })
+          notify('模型没存上', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          if (sessionIdRef.current === targetId) setSpecBusy(false)
+        }
+      }, [sessionId, currentPrepareModel, currentLiveModel, serverPrepareModel, serverLiveModel, onChanged, notify])
+
+      /** 切换到指定场次：优先走面板回调，未注入时复用左侧场次栏选中入口。 */
+      const selectSessionById = useCallback(async targetId => {
+        const id = String(targetId ?? '').trim()
+        if (id === '') return
+        if (typeof props.onSelectSession === 'function') {
+          props.onSelectSession(id)
+          return
+        }
+        onChanged()
+        if (typeof document === 'undefined') return
+        let rows = []
+        try {
+          const result = await apiGet('sessions')
+          rows = Array.isArray(result?.sessions) ? result.sessions : []
+        } catch (failure) {
+          notify('切换场次失败', failure instanceof Error ? failure.message : String(failure), 'error')
+          return
+        }
+        const targetRow = rows.find(row => row.id === id)
+        if (targetRow === undefined) {
+          notify('找不到上一面', '对应场次可能已被删除。', 'warn')
+          return
+        }
+        for (let attempt = 0; attempt < 12; attempt += 1) {
+          const rail = document.querySelector('[data-iv-sessions]')
+          if (rail !== null) {
+            const direct = rail.querySelector(`[data-session-id="${id}"]`)
+            if (direct !== null && typeof direct.click === 'function') {
+              direct.click()
+              return
+            }
+            if (targetRow.archived === true) {
+              const showArchBtn = rail.querySelector('button[aria-label^="显示已归档的"]')
+              if (showArchBtn !== null) {
+                showArchBtn.click()
+                await new Promise(resolve => setTimeout(resolve, 40))
+              }
+            }
+            const showingArchived = rail.querySelector('button[aria-label="收起已归档的场次"]') !== null
+            const visible = showingArchived ? rows : rows.filter(row => row.archived !== true)
+            const wideBtns = rail.querySelectorAll('.iv-row > button:first-child')
+            if (wideBtns.length > 0) {
+              const groups = groupSessions(visible)
+              const rawComp = typeof targetRow.company === 'string' ? targetRow.company.trim() : ''
+              const compLabel = isPlaceholderCompany(rawComp) || rawComp === '' ? '未整理' : rawComp
+              const expandBtn = Array.from(rail.querySelectorAll('button[aria-expanded="false"]'))
+                .find(btn => btn.getAttribute('title') === `展开「${compLabel}」`)
+              if (expandBtn !== undefined) {
+                expandBtn.click()
+                await new Promise(resolve => setTimeout(resolve, 40))
+              }
+              const collapsedLabels = new Set(
+                Array.from(rail.querySelectorAll('button[aria-expanded="false"]'))
+                  .map(btn => {
+                    const matched = /^展开「(.*)」$/.exec(btn.getAttribute('title') ?? '')
+                    return matched !== null ? matched[1] : ''
+                  })
+                  .filter(Boolean),
+              )
+              const renderedRows = groups
+                .filter(group => !collapsedLabels.has(group.label))
+                .flatMap(group => group.items)
+              const currentBtns = rail.querySelectorAll('.iv-row > button:first-child')
+              const idx = renderedRows.findIndex(row => row.id === id)
+              if (idx >= 0 && currentBtns.length === renderedRows.length && currentBtns[idx] !== undefined) {
+                currentBtns[idx].click()
+                return
+              }
+            } else {
+              const listEl = rail.children[1]
+              const cardBtns = listEl !== undefined && listEl !== null
+                ? listEl.querySelectorAll(':scope > div > button:first-child')
+                : []
+              const idx = visible.findIndex(row => row.id === id)
+              if (idx >= 0 && cardBtns.length === visible.length && cardBtns[idx] !== undefined) {
+                cardBtns[idx].click()
+                return
+              }
+            }
+          }
+          await new Promise(resolve => setTimeout(resolve, 45))
+        }
+      }, [props.onSelectSession, onChanged, notify])
+
+      /** 新建下一面（继承当前简历 / JD / 公司 / 岗位 / 档案）并自动切过去。 */
+      const createNextRound = useCallback(async nextSpecs => {
+        if (sessionId === undefined) return
+        setNextRoundBusy(true)
+        try {
+          const identitySaved = await flushIdentityIfDirty()
+          if (!identitySaved) return
+          const result = await apiPost('sessions', {
+            parentSessionId: sessionId,
+            level: nextSpecs.level,
+            style: nextSpecs.style,
+            language: nextSpecs.language,
+          })
+          const created = result?.session
+          setNextRoundOpen(false)
+          onChanged()
+          if (typeof created?.id === 'string' && created.id !== '') {
+            notify(`第 ${normalizePrepRound(created.roundIndex ?? roundIndex + 1)} 面已建好`, undefined, 'ok')
+            await selectSessionById(created.id)
+          }
+        } catch (failure) {
+          notify('建不了下一面', failure instanceof Error ? failure.message : String(failure), 'error')
+        } finally {
+          setNextRoundBusy(false)
+        }
+      }, [sessionId, roundIndex, flushIdentityIfDirty, onChanged, notify, selectSessionById])
+
       // ── 让助手去抓 JD ────────────────────────────────────────────────
       //
       // **直连抓网页看着简单，实际最常挂在三件事上：** 登录墙、验证码、
@@ -817,6 +1287,95 @@
           onSave: saveNaming,
         })
 
+      const nextRoundDialogNode = !nextRoundOpen
+        ? null
+        : h(NextRoundDialog, {
+          key: 'next-round',
+          roundIndex,
+          initialLevel: currentLevel,
+          initialStyle: currentStyle,
+          initialLanguage: currentLanguage,
+          busy: nextRoundBusy,
+          onCancel: () => setNextRoundOpen(false),
+          onConfirm: specs => { void createNextRound(specs) },
+        })
+
+      const renderRoleModelSelect = (role, label, currentVal) => {
+        const defaultModelId = role === 'prepare'
+          ? String(config?.prepareModel ?? '').trim()
+          : String(config?.liveModel ?? '').trim()
+        const activeItem = currentVal !== ''
+          ? agentCatalogInfo.byId.get(currentVal)
+          : (defaultModelId !== '' ? agentCatalogInfo.byId.get(defaultModelId) : undefined)
+        const roleFallbackSpec = currentVal === '' && agentCatalogInfo.roles?.[role]?.source !== 'session'
+          ? agentCatalogInfo.roles?.[role]
+          : undefined
+        const activeWarning = activeItem?.warn === true
+          ? activeItem.warning
+          : (typeof roleFallbackSpec?.warning === 'string' ? roleFallbackSpec.warning.trim() : '')
+        const formatOptionLabel = item => (item.warn ? `${item.baseLabel} · 不支持工具调用` : item.baseLabel)
+        const bothGroups = agentCatalogInfo.modelItems.length > 0 && agentCatalogInfo.presetItems.length > 0
+        const optionNodes = [
+          h('option', { key: '__default', value: '' }, '沿用默认'),
+        ]
+        if (bothGroups) {
+          optionNodes.push(
+            h('optgroup', { key: 'grp-models', label: '模型' },
+              agentCatalogInfo.modelItems.map(item => h('option', {
+                key: item.id,
+                value: item.id,
+              }, formatOptionLabel(item)))),
+            h('optgroup', { key: 'grp-presets', label: '预设' },
+              agentCatalogInfo.presetItems.map(item => h('option', {
+                key: item.id,
+                value: item.id,
+              }, formatOptionLabel(item)))),
+          )
+        } else {
+          for (const item of [...agentCatalogInfo.modelItems, ...agentCatalogInfo.presetItems]) {
+            optionNodes.push(h('option', {
+              key: item.id,
+              value: item.id,
+            }, formatOptionLabel(item)))
+          }
+        }
+        if (currentVal !== '' && !agentCatalogInfo.byId.has(currentVal)) {
+          optionNodes.push(h('option', { key: '__current', value: currentVal }, currentVal))
+        }
+        return h('div', { key: role, style: { minWidth: 0 } }, [
+          h('div', {
+            key: 'head',
+            style: {
+              display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap',
+              marginBottom: 8, minWidth: 0,
+            },
+          }, [
+            h('label', {
+              key: 'l',
+              htmlFor: `iv-role-model-${role}`,
+              style: { ...S.label, marginBottom: 0 },
+            }, label),
+            activeWarning !== ''
+              ? h(Pill, {
+                key: 'warn',
+                tone: 'amber',
+                title: activeWarning,
+                style: { alignSelf: 'center' },
+              }, '不支持工具调用')
+              : null,
+          ]),
+          h('select', {
+            key: 'sel',
+            id: `iv-role-model-${role}`,
+            'aria-label': label,
+            disabled: busy || specBusy,
+            value: currentVal,
+            style: { ...S.input, padding: '8px 12px', fontSize: TYPE.sub.fontSize },
+            onChange: event => { void updateRoleModel(role, event.target.value) },
+          }, optionNodes),
+        ])
+      }
+
       // 岗位链接那一行：抓取、请助手去抓。**没有说明文字**——
       // 按钮的 title 里有完整解释，抓不到时的出路写在下面的提示条里。
       const jdLinkRow = h('div', {
@@ -900,6 +1459,7 @@
       return h('div', { style: { maxWidth: 1180 } }, [
         docDialogNode,
         namingNode,
+        nextRoundDialogNode,
         h(FlowSpine, { key: 'spine', current: flowStep }),
 
         // ── 这场面试叫什么 ────────────────────────────────────────────
@@ -911,11 +1471,16 @@
           // 那一大片正是「薄纸感」的来源。
           extra: h('div', {
             key: 'x',
-            style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', justifyContent: 'flex-end' },
+            style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' },
           }, [
             session?.session?.archived === true
               ? h(Pill, { key: 'a', tone: 'amber' }, '已归档')
               : null,
+            h(Pill, {
+              key: 'round',
+              tone: roundIndex > 1 ? 'jade' : 'faint',
+              title: parentSessionId !== '' ? `承接自上一面（${parentSessionId}）` : '首轮面试',
+            }, `第 ${roundIndex} 面`),
             ...agentChips,
             h('button', { key: 'b', style: S.btn('primary', busy), onClick: saveIdentity }, '保存'),
           ]),
@@ -949,6 +1514,80 @@
               onChange: value => { identityTouched.current = true; setIdentity(previous => ({ ...previous, title: value })) },
             }),
           ]),
+          // ── 面试规格与递进链 ──────────────────────────────────────────
+          h('div', {
+            key: 'specs',
+            style: {
+              marginTop: 8, paddingTop: 12,
+              borderTop: `1px solid ${C.ruleSoft}`,
+              display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap',
+            },
+          }, [
+            h(PrepSegmented, {
+              key: 'level',
+              label: '难度',
+              value: currentLevel,
+              options: PREP_LEVEL_OPTIONS,
+              disabled: busy || specBusy,
+              onChange: value => { void updateSpecField('level', value) },
+            }),
+            h(PrepSegmented, {
+              key: 'style',
+              label: '风格',
+              value: currentStyle,
+              options: PREP_STYLE_OPTIONS,
+              disabled: busy || specBusy,
+              onChange: value => { void updateSpecField('style', value) },
+            }),
+            h(PrepSegmented, {
+              key: 'language',
+              label: '语种',
+              value: currentLanguage,
+              options: PREP_LANGUAGE_OPTIONS,
+              disabled: busy || specBusy,
+              onChange: value => { void updateSpecField('language', value) },
+            }),
+            parentSessionId !== '' || canStartNextRound
+              ? h('div', {
+                key: 'chain',
+                style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginLeft: 'auto' },
+              }, [
+                parentSessionId !== ''
+                  ? h('button', {
+                    key: 'prev',
+                    type: 'button',
+                    title: `跳回上一面（${parentSessionId}）`,
+                    style: { ...S.btn(false, busy || nextRoundBusy), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
+                    onClick: () => { void selectSessionById(parentSessionId) },
+                  }, '← 上一面')
+                  : null,
+                canStartNextRound
+                  ? h('button', {
+                    key: 'next',
+                    type: 'button',
+                    title: `基于本场新建第 ${roundIndex + 1} 面（自动继承简历、JD 与岗位信息）`,
+                    style: { ...S.btn(false, busy || nextRoundBusy), padding: '4px 12px', fontSize: TYPE.sub.fontSize },
+                    onClick: () => setNextRoundOpen(true),
+                  }, `开始第 ${roundIndex + 1} 面`)
+                  : null,
+              ])
+              : null,
+          ]),
+          // ── 助手模型（宿主无模型目录时整块隐藏） ───────────────────────
+          agentCatalogInfo.hasAny
+            ? h('div', {
+              key: 'agent-models',
+              style: {
+                marginTop: 12, paddingTop: 12,
+                borderTop: `1px solid ${C.ruleSoft}`,
+                display: 'grid', gap: 12,
+                gridTemplateColumns: 'repeat(auto-fit, minmax(min(220px, 100%), 1fr))',
+              },
+            }, [
+              renderRoleModelSelect('prepare', '准备阶段模型', currentPrepareModel),
+              renderRoleModelSelect('live', '面试阶段模型', currentLiveModel),
+            ])
+            : null,
         ]),
 
         h('div', {
